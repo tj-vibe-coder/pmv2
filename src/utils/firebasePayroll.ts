@@ -4,7 +4,7 @@
  */
 
 import { API_BASE } from '../config/api';
-import { Employee, PayrollRun, DTREntry, Payslip } from '../types/Payroll';
+import { Employee, PayrollRun, DTREntry, Payslip, ThirteenthMonthPayout } from '../types/Payroll';
 
 const BASE = `${API_BASE}/api/payroll`;
 
@@ -154,6 +154,36 @@ export async function getPayslipsForRun(runId: string): Promise<Payslip[]> {
 export async function getOfficePayrollBreakdown(runId: string): Promise<Payslip[]> {
   const res = await fetch(`${BASE}/runs/${runId}/office-breakdown`, { headers: getAuthHeader() });
   return handleResponse<Payslip[]>(res);
+}
+
+// ─── 13th-Month Payouts ──────────────────────────────────────────────────────
+
+export async function getThirteenthMonthPayouts(year: number): Promise<ThirteenthMonthPayout[]> {
+  const res = await fetch(`${BASE}/thirteenth-month/payouts?year=${year}`, { headers: getAuthHeader() });
+  return handleResponse<ThirteenthMonthPayout[]>(res);
+}
+
+// Records (or re-records) what was paid; one entry per employee, overwrites that employee's year.
+export async function saveThirteenthMonthPayouts(
+  year: number,
+  payouts: Omit<ThirteenthMonthPayout, 'id' | 'year' | 'recordedBy' | 'recordedAt' | 'firstRecordedAt'>[],
+): Promise<ThirteenthMonthPayout[]> {
+  const res = await fetch(`${BASE}/thirteenth-month/payouts/${year}`, {
+    method: 'PUT',
+    headers: getAuthHeader(),
+    body: JSON.stringify({ payouts }),
+  });
+  const data = await handleResponse<{ payouts: ThirteenthMonthPayout[] }>(res);
+  return data.payouts;
+}
+
+// Superadmin only (server-enforced).
+export async function deleteThirteenthMonthPayout(year: number, employeeId: string): Promise<void> {
+  const res = await fetch(`${BASE}/thirteenth-month/payouts/${year}/${encodeURIComponent(employeeId)}`, {
+    method: 'DELETE',
+    headers: getAuthHeader(),
+  });
+  await handleResponse<void>(res);
 }
 
 // ─── Contribution Settings ────────────────────────────────────────────────

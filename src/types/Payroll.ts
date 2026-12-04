@@ -190,3 +190,23 @@ export interface DTRInput {
   regularHolidayRestDayOTHours?: number;
   specialHolidayRestDayOTHours?: number;
 }
+
+/** What was actually paid as 13th-month pay to one employee for one year (`thirteenth_month_payouts`). */
+export interface ThirteenthMonthPayout {
+  id?: string;            // `${year}_${employeeId}`
+  year: number;
+  employeeId: string;
+  employeeName: string;
+  employeeNumber?: string;
+  designation?: string;
+  employeeType?: string;
+  amount: number;          // amount handed over
+  computedAmount?: number | null; // what the 13th Month tab showed when it was recorded
+  basicEarned?: number | null;    // basic salary for the year behind computedAmount (includes estimatedBasic)
+  estimatedBasic?: number | null; // part of basicEarned that was still an estimate (rest of the year) when recorded
+  payDate: string;         // YYYY-MM-DD
+  note?: string;
+  recordedBy?: string;
+  recordedAt?: string;
+  firstRecordedAt?: string;
+}
