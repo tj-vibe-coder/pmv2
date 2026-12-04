@@ -4266,6 +4266,9 @@ app.post('/api/payroll/holidays/bulk', async (req, res) => {
   } catch (err) { res.status(500).json({ error: 'Failed to bulk save holidays' }); }
 });
 
+// ── 13th-month pay payouts (what was actually paid per employee per year) ──
+app.use(require('./server/thirteenthMonthPayouts').createThirteenthMonthPayoutsRouter({ db, requirePayrollAccess }));
+
 // ========== CALCSHEET ==========
 // Collections: calcsheet_projects, calcsheet_quotations, calcsheet_clients, calcsheet_presets
 

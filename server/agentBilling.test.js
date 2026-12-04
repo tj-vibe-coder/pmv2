@@ -48,14 +48,15 @@ async function run(fn) {
   try { await fn(call, db); } finally { server.close(); }
 }
 
-const inv = { invoice_no: 'SI-014', type: 'down payment', amount: 300000, date: '2026-11-01' };
+// Dates sit far in the future so the invoice never turns 'overdue' as real time passes.
+const inv = { invoice_no: 'SI-014', type: 'down payment', amount: 300000, date: '2099-11-01' };
 
 test('billing creates an invoice and moves the project totals', async () => {
   await run(async (call, db) => {
     const r = await call('POST', '/api/agent/projects/p1/billing', inv);
     assert.equal(r.status, 201);
     assert.equal(r.body.invoice.status, 'unpaid');
-    assert.equal(r.body.invoice.due_date, '2026-12-01');
+    assert.equal(r.body.invoice.due_date, '2099-12-01');
     assert.equal(db.store.get('projects/p1').contract_billed, 300000);
     assert.equal(db.store.get('projects/p1').updated_contract_balance_net, 700000);
   });
@@ -87,7 +88,7 @@ test('payments accumulate, dedupe by payment_ref and cannot overpay', async () =
   await run(async (call) => {
     assert.equal((await call('POST', '/api/agent/projects/p1/payments', { invoice_no: 'SI-014', amount: 1 })).status, 404);
     await call('POST', '/api/agent/projects/p1/billing', inv);
-    const p1 = await call('POST', '/api/agent/projects/p1/payments', { invoice_no: 'si-014', amount: 100000, date: '2026-11-20', payment_ref: 'OR-1' });
+    const p1 = await call('POST', '/api/agent/projects/p1/payments', { invoice_no: 'si-014', amount: 100000, date: '2099-11-20', payment_ref: 'OR-1' });
     assert.equal(p1.status, 201);
     assert.equal(p1.body.invoice.status, 'partial');
     const dup = await call('POST', '/api/agent/projects/p1/payments', { invoice_no: 'SI-014', amount: 100000, payment_ref: 'OR-1' });
