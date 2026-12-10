@@ -1,4 +1,4 @@
-import { Document, Page, Text, View, Image, StyleSheet, pdf } from '@react-pdf/renderer';
+import { Document, Page, Text, View, Image, StyleSheet, Font, pdf } from '@react-pdf/renderer';
 import { saveAs } from 'file-saver';
 import { format } from 'date-fns';
 import { PDFDocument, StandardFonts, rgb } from 'pdf-lib';
@@ -13,6 +13,14 @@ import { quotationRefNo } from './codes';
 import { quotationPdfScale, type QuotationPdfLayout } from './quotationPdfLayout';
 import { subheaderBefore } from './subheaders';
 import { componentExportDetails } from './componentExportDetails';
+
+// Keep words whole — react-pdf hyphenates by default ("trans-port"), which
+// reads badly in item descriptions.
+Font.registerHyphenationCallback((word) => [word]);
+
+// Section titles carry minPresenceAhead={70} and table header rows {40}, so a
+// title + column header never sit alone at the bottom of a page — they move to
+// the next page with at least the first item row.
 
 // ─── Branding ────────────────────────────────────────────────────────────────
 const PRIMARY = '#2c5aa0';
@@ -31,7 +39,7 @@ const ISSUER_INFO = {
     ],
     tin: 'TIN: 697-029-976-00000',
     // Icon-only mark (no "IO Control Technologie" wordmark). Wordmark version is at /logo-ioct.png.
-    logo: '/logo-ioct-only.png',
+    logo: '/logo-ioct-only-tight.png', // icon cropped to the mark (no white padding)
     footer: 'IO Control Technologie, OPC',
   },
   ACTI: {
@@ -96,6 +104,28 @@ function groupedLotDisplayIndex(rowCount: number): number {
   return Math.max(0, Math.floor((rowCount - 1) / 2));
 }
 
+// Helvetica (regular) advance widths, 1/1000 em — enough to measure the ref
+// no. / date / validity strings so the plain-format title can be sized to span
+// exactly from the start of "Ref No." to the end of the longest value.
+const HELV_UPPER = [667, 667, 722, 722, 667, 611, 778, 722, 278, 500, 667, 556, 833, 722, 778, 667, 778, 722, 667, 611, 722, 667, 944, 667, 667, 611];
+const HELV_LOWER = [556, 556, 500, 556, 556, 278, 556, 556, 222, 222, 500, 222, 833, 556, 556, 556, 556, 333, 500, 278, 556, 500, 722, 500, 500, 500];
+function helveticaWidth(text: string, size: number): number {
+  let units = 0;
+  for (const ch of text) {
+    const c = ch.charCodeAt(0);
+    if (c >= 65 && c <= 90) units += HELV_UPPER[c - 65];
+    else if (c >= 97 && c <= 122) units += HELV_LOWER[c - 97];
+    else if (c >= 48 && c <= 57) units += 556;
+    else if (ch === '-') units += 333;
+    else if (ch === ' ' || ch === '.' || ch === ',') units += 278;
+    else if (ch === '/') units += 278;
+    else units += 556;
+  }
+  return (units / 1000) * size;
+}
+// "QUOTATION" in Helvetica-Bold is exactly 6.000 em wide.
+const QUOTATION_BOLD_EM = 6.0;
+
 function quotationDate(value: string | undefined): Date {
   const dateOnly = (value || format(new Date(), 'yyyy-MM-dd')).slice(0, 10);
   return new Date(`${dateOnly}T00:00:00`);
@@ -108,11 +138,11 @@ function quotationDate(value: string | undefined): Date {
 // scales font sizes, paddings, and margins down uniformly so the whole
 // document is more likely to fit on a single A4 page. `compactionScale()`
 // below picks the scale tier from the item-row count; 1 = no compaction.
-function buildStyles(scale: number) {
+function buildStyles(scale: number, plain = false) {
   // Round to 2dp so react-pdf gets clean numbers, not float noise.
   const s = (n: number) => Math.round(n * scale * 100) / 100;
 
-  return StyleSheet.create({
+  const base = {
     page: {
       paddingTop: s(36), paddingBottom: s(50), paddingHorizontal: s(36),
       fontSize: s(9), fontFamily: 'Helvetica', color: TEXT, lineHeight: 1.3,
@@ -135,9 +165,10 @@ function buildStyles(scale: number) {
     recipientName: { fontSize: s(10), fontWeight: 700, marginBottom: 1 },
     recipientLine: { fontSize: s(9) },
 
-    projectRow: { flexDirection: 'row', marginBottom: s(10) },
+    projectRow: { flexDirection: 'row', marginBottom: 2 },
     projectLabel: { fontSize: s(9.5), fontWeight: 700, color: PRIMARY, width: s(56) },
     projectName: { fontSize: s(9.5), color: PRIMARY, fontWeight: 700, flex: 1 },
+    projectBlock: { marginBottom: s(10) },
 
     greeting: { fontSize: s(9), marginBottom: s(4) },
     intro: { fontSize: s(9), marginBottom: s(8) },
@@ -268,6 +299,118 @@ function buildStyles(scale: number) {
       position: 'absolute', bottom: 27, left: 36, right: 36,
       fontSize: 8.5, color: TEXT, textAlign: 'center',
     },
+    // Wrappers for the sub-total / grand-total amounts. In the navy (ACTI)
+    // style the whole band is tinted; in the plain (IOCT) style only the
+    // label + amount carry a top rule, like a hand-ruled total line.
+    subInner: { flexDirection: 'row' },
+    // Non-last member of a grouped LOT — no rule until the group ends.
+    trGroupCont: {},
+    sumTotalInner: { flexDirection: 'row' },
+  } as const;
+
+  if (!plain) return StyleSheet.create(base);
+
+  // ─── IOCT plain style ──────────────────────────────────────────────────────
+  // Monochrome document: bold black section titles (no colour bars), light
+  // gray table header, thin rules between item rows, totals ruled only under
+  // the amount columns, no footer rule. Matches the PCS2612150 Lear/Ebecor
+  // proposal TJ uses as the reference format.
+  const BOX = '#808080';
+  // Column divider on each cell. Rows overlap by ROW_OVERLAP so the per-row
+  // segments run into each other — butt-ended segments that merely touch show
+  // hairline seams in PDF viewers.
+  const colRule = `0.75px solid ${BOX}`;
+  const ROW_OVERLAP = 0.6;
+  const HEAD_BG = '#d9d9d9';
+  const sectionTitle = {
+    color: TEXT, fontWeight: 700, fontSize: s(10),
+    marginTop: s(10), marginBottom: s(3), padding: 0, backgroundColor: undefined,
+  };
+  return StyleSheet.create({
+    ...base,
+    logo: { width: s(46), height: s(28.3), objectFit: 'contain', marginBottom: s(3) },
+    brandName: { fontSize: s(9), color: TEXT, marginBottom: 0 },
+    brandLine: { fontSize: s(9), color: TEXT, lineHeight: 1.3 },
+    headerRight: { width: '45%', alignItems: 'flex-end' },
+    qTitle: { fontSize: s(16), fontWeight: 700, color: TEXT, marginBottom: s(6), lineHeight: 1 },
+    metaRow: { flexDirection: 'row', fontSize: s(9), marginBottom: 1 },
+    metaLabel: { width: s(56), textAlign: 'left', color: TEXT },
+    metaValue: { width: s(110), textAlign: 'left' },
+
+    recipient: { marginBottom: s(8), marginTop: s(2) },
+    recipientName: { fontSize: s(9) },
+    recipientLine: { fontSize: s(9) },
+
+    projectRow: { flexDirection: 'row', marginBottom: 1 },
+    projectLabel: { fontSize: s(9), color: TEXT, width: s(70) },
+    projectName: { fontSize: s(9), color: TEXT, flex: 1 },
+    projectBlock: { marginBottom: s(10) },
+
+    sectionBar: sectionTitle,
+    sectionBarGray: sectionTitle,
+    summaryBar: { ...sectionTitle, marginTop: 0 },
+
+    trHeader: {
+      flexDirection: 'row', backgroundColor: '#f2f2f2', padding: `${s(3)} ${s(6)}`,
+    },
+    cHeaderLabel: { fontSize: s(8.5), fontWeight: 700, color: TEXT },
+    trChildHeader: {
+      flexDirection: 'row', padding: `${s(2.5)} ${s(6)}`, paddingLeft: s(18),
+    },
+    cChildHeaderLabel: { fontSize: s(8.5), fontStyle: 'italic', color: TEXT },
+
+    th: { flexDirection: 'row', backgroundColor: HEAD_BG, fontSize: s(9) },
+    // One box around each item table (header + all deliverables) — no rules
+    // between individual items.
+    tableWrap: { border: `0.75px solid ${BOX}` },
+    sumWrap: { border: `0.75px solid ${BOX}` },
+    tr: { flexDirection: 'row', fontSize: s(9), marginTop: -ROW_OVERLAP },
+    trGroupCont: {},
+    inlineSubheader: {
+      color: TEXT, fontWeight: 700, fontSize: s(8.5), padding: `${s(3)} ${s(4)} ${s(1)}`,
+    },
+    trSub: { flexDirection: 'row', justifyContent: 'flex-end', fontSize: s(9), marginTop: s(2) },
+    subInner: {
+      flexDirection: 'row', width: '35%', justifyContent: 'space-between',
+      padding: `${s(3)} ${s(4)}`,
+    },
+
+    cItem: { width: '10%', paddingLeft: s(4), paddingTop: s(3) + ROW_OVERLAP, paddingBottom: s(3), borderRight: colRule },
+    cDesc: { width: '48%', paddingLeft: s(6), paddingRight: s(4), paddingTop: s(3) + ROW_OVERLAP, paddingBottom: s(3), borderRight: colRule },
+    cQty: { width: '8%', paddingTop: s(3) + ROW_OVERLAP, paddingBottom: s(3), textAlign: 'center', borderRight: colRule },
+    cUom: { width: '8%', paddingTop: s(3) + ROW_OVERLAP, paddingBottom: s(3), textAlign: 'center', borderRight: colRule },
+    cUnit: { width: '13%', paddingRight: s(4), paddingTop: s(3) + ROW_OVERLAP, paddingBottom: s(3), textAlign: 'right', borderRight: colRule },
+    cTotal: { width: '13%', paddingRight: s(4), paddingTop: s(3) + ROW_OVERLAP, paddingBottom: s(3), textAlign: 'right' },
+
+    summaryBlock: { marginTop: s(10) },
+    sumTh: { flexDirection: 'row', backgroundColor: HEAD_BG, color: TEXT, fontSize: s(9) },
+    sumRow: { flexDirection: 'row', fontSize: s(9), marginTop: -ROW_OVERLAP },
+    sumItem: { flex: 1, paddingLeft: s(4), paddingTop: s(3) + ROW_OVERLAP, paddingBottom: s(3), borderRight: colRule },
+    sumQty: { width: '10%', paddingTop: s(3) + ROW_OVERLAP, paddingBottom: s(3), textAlign: 'center', borderRight: colRule },
+    sumUom: { width: '10%', paddingTop: s(3) + ROW_OVERLAP, paddingBottom: s(3), textAlign: 'center', borderRight: colRule },
+    sumPrice: { width: '20%', paddingRight: s(4), paddingTop: s(3) + ROW_OVERLAP, paddingBottom: s(3), textAlign: 'right' },
+    sumFooterRow: { flexDirection: 'row', justifyContent: 'flex-end', padding: `${s(3)} ${s(4)}`, fontSize: s(9) },
+    sumTotalRow: { padding: 0, marginTop: s(2) },
+    sumTotalInner: {
+      flexDirection: 'row', justifyContent: 'flex-end',
+      padding: `${s(3)} ${s(4)}`,
+    },
+    sumFooterLabel: { marginRight: s(16) },
+    sumFooterValue: { width: s(110), textAlign: 'right' },
+
+    terms: { marginTop: s(12) },
+    termsTitle: { fontWeight: 700, fontSize: s(12), marginBottom: s(2) },
+    termSubtitle: { fontWeight: 700, marginTop: s(6), marginBottom: s(1), fontSize: s(10) },
+    termText: { fontSize: s(8.5), lineHeight: 1.35 },
+
+    closing: { marginTop: s(10), fontSize: s(9) },
+    signatures: { flexDirection: 'row', marginTop: s(12), gap: s(32) },
+    sigHeader: { fontSize: s(9), marginBottom: s(32) },
+    sigName: { fontSize: s(9) },
+    sigSub: { fontSize: s(9) },
+    sigEmail: { fontSize: s(9), color: TEXT, marginTop: 0 },
+
+    footerRule: { display: 'none' },
   });
 }
 
@@ -306,7 +449,13 @@ function QuotationDoc({ quotation, project, recipient, customer, salesContacts, 
     to0.scopeOfWork, to0.exclusions, to0.basisOfProposal, to0.deliveryLines, to0.warrantyExclusion,
   ].reduce((sum, t) => sum + (t?.length || 0), 0);
   const scale = quotationPdfScale({ totalRows, termsCharCount, layout });
-  const styles = buildStyles(scale);
+  // IOCT proposals use the plain monochrome format; ACTI keeps its navy letterhead style.
+  const plain = quotation.kind === 'IOCT';
+  const styles = buildStyles(scale, plain);
+  const amountColor = plain ? TEXT : PRIMARY;
+  // Row that carries a grouped LOT's code-less price: first row in the plain
+  // format (reads top-down like the reference), middle row in the navy format.
+  const lotRowIndex = (n: number) => (plain ? 0 : groupedLotDisplayIndex(n));
   const refNo = quotationRefNo(project.code, recipient?.code, quotation.revision);
   const logoUrl = typeof window !== 'undefined' ? `${window.location.origin}${issuer.logo}` : issuer.logo;
   const dateSent = quotationDate(quotation.dateSent);
@@ -373,7 +522,8 @@ function QuotationDoc({ quotation, project, recipient, customer, salesContacts, 
       <Page size="A4" style={styles.page}>
         <View style={styles.footerRule} fixed />
         <Text style={styles.footerLeft} fixed>{issuer.name}</Text>
-        <Text style={styles.footerCenter} fixed>QTN Ref: {refNo}</Text>
+        {/* Ref no. is already in the header; the plain (IOCT) footer leaves it out. */}
+        {!plain && <Text style={styles.footerCenter} fixed>QTN Ref: {refNo}</Text>}
 
 
 
@@ -389,19 +539,34 @@ function QuotationDoc({ quotation, project, recipient, customer, salesContacts, 
             {issuer.tin && <Text style={styles.brandLine}>{issuer.tin}</Text>}
           </View>
           <View style={styles.headerRight}>
-            <Text style={styles.qTitle}>QUOTATION</Text>
-            <View style={styles.metaRow}>
-              <Text style={styles.metaLabel}>Ref No.</Text>
-              <Text style={styles.metaValue}>{refNo}</Text>
-            </View>
-            <View style={styles.metaRow}>
-              <Text style={styles.metaLabel}>Date</Text>
-              <Text style={styles.metaValue}>{format(dateSent, 'd MMMM yyyy')}</Text>
-            </View>
-            <View style={styles.metaRow}>
-              <Text style={styles.metaLabel}>Validity</Text>
-              <Text style={styles.metaValue}>{quotation.validityDays} days</Text>
-            </View>
+            {(() => {
+              const dateText = format(dateSent, 'd MMMM yyyy');
+              const validityText = `${quotation.validityDays} days`;
+              // Plain format: "QUOTATION" is sized to span exactly the meta
+              // block — from the start of "Ref No." to the end of the longest
+              // value — and the block sits flush right.
+              const labelW = Math.round(56 * scale * 100) / 100;
+              const valueW = Math.max(...[refNo, dateText, validityText].map((t) => helveticaWidth(t, 9 * scale))) + 1;
+              const blockW = labelW + valueW;
+              const metaValue = plain ? [styles.metaValue, { width: valueW }] : styles.metaValue;
+              return (
+                <View style={plain ? { width: blockW } : undefined}>
+                  <Text style={plain ? [styles.qTitle, { fontSize: blockW / QUOTATION_BOLD_EM }] : styles.qTitle}>QUOTATION</Text>
+                  <View style={styles.metaRow}>
+                    <Text style={styles.metaLabel}>Ref No.</Text>
+                    <Text style={metaValue}>{refNo}</Text>
+                  </View>
+                  <View style={styles.metaRow}>
+                    <Text style={styles.metaLabel}>Date</Text>
+                    <Text style={metaValue}>{dateText}</Text>
+                  </View>
+                  <View style={styles.metaRow}>
+                    <Text style={styles.metaLabel}>Validity</Text>
+                    <Text style={metaValue}>{validityText}</Text>
+                  </View>
+                </View>
+              );
+            })()}
           </View>
         </View>
 
@@ -416,9 +581,21 @@ function QuotationDoc({ quotation, project, recipient, customer, salesContacts, 
         </View>
 
         {/* ─── PROJECT LINE ─── */}
-        <View style={styles.projectRow}>
-          <Text style={styles.projectLabel}>Project</Text>
-          <Text style={styles.projectName}>{project.name}</Text>
+        <View style={styles.projectBlock}>
+          <View style={styles.projectRow}>
+            <Text style={styles.projectLabel}>Project</Text>
+            <Text style={styles.projectName}>{project.name}</Text>
+          </View>
+          {/* End user: the project's customer, when the quotation is addressed
+              to someone else (e.g. a contractor or system integrator). */}
+          {customer && customer.name && customer.name !== recipient?.name && (
+            <View style={styles.projectRow}>
+              <Text style={styles.projectLabel}>End User</Text>
+              <Text style={styles.projectName}>
+                {customer.name}{customer.address ? ` – ${customer.address}` : ''}
+              </Text>
+            </View>
+          )}
         </View>
 
         {/* ─── GREETING ─── */}
@@ -432,21 +609,34 @@ function QuotationDoc({ quotation, project, recipient, customer, salesContacts, 
         {/* ─── SECTION A — GENERAL REQUIREMENTS ─── */}
         {hasA && (
           <>
-            <Text style={styles.sectionBar}>General Requirements</Text>
+            <Text style={styles.sectionBar} minPresenceAhead={70}>General Requirements</Text>
             <View style={styles.tableWrap}>
-            <View style={styles.th}>
+            <View style={styles.th} minPresenceAhead={40}>
               <Text style={styles.cItem}>Item No.</Text>
               <Text style={styles.cDesc}>Description</Text>
               <Text style={styles.cQty}>QTY</Text>
               <Text style={styles.cUom}>UOM</Text>
               <Text style={styles.cUnit}>Unit Price</Text>
-              <Text style={styles.cTotal}>Total , PhP</Text>
+              <Text style={styles.cTotal}>Total, PhP</Text>
             </View>
-            {exportGeneralReqtsAsLot ? (
+            {exportGeneralReqtsAsLot && plain ? (
+              // Plain format: the whole section is one item (A-0010) with every
+              // line stacked in its description cell and the lot price on top.
+              <View style={styles.tr} wrap={false}>
+                <Text style={styles.cItem}>{codesA.get(quotation.generalReqts[0].id)}</Text>
+                <View style={styles.cDesc}>
+                  {quotation.generalReqts.map((l) => <Text key={l.id}>{l.description}</Text>)}
+                </View>
+                <Text style={styles.cQty}>{NUM(generalReqtsExportQty)}</Text>
+                <Text style={styles.cUom}>LOT</Text>
+                <Text style={styles.cUnit}>{NUM(generalReqtsExportUnitPrice)}</Text>
+                <Text style={styles.cTotal}>{NUM(totals.generalReqtsSubtotal)}</Text>
+              </View>
+            ) : exportGeneralReqtsAsLot ? (
               quotation.generalReqts.map((l, i) => {
                 const showLotTotal = i === groupedLotDisplayIndex(quotation.generalReqts.length);
                 return (
-                  <View style={styles.tr} key={l.id}>
+                  <View style={styles.tr} wrap={false} key={l.id}>
                     <Text style={styles.cItem}>{codesA.get(l.id)}</Text>
                     <Text style={styles.cDesc}>{l.description}</Text>
                     <Text style={styles.cQty}>{showLotTotal ? NUM(generalReqtsExportQty) : ''}</Text>
@@ -458,7 +648,7 @@ function QuotationDoc({ quotation, project, recipient, customer, salesContacts, 
               })
             ) : (
               quotation.generalReqts.map((l) => (
-                <View style={styles.tr} key={l.id}>
+                <View style={styles.tr} wrap={false} key={l.id}>
                   <Text style={styles.cItem}>{codesA.get(l.id)}</Text>
                   <Text style={styles.cDesc}>{l.description}</Text>
                   <Text style={styles.cQty}>{NUM(l.qty)}</Text>
@@ -470,8 +660,10 @@ function QuotationDoc({ quotation, project, recipient, customer, salesContacts, 
             )}
             </View>
             <View style={styles.trSub}>
-              <Text style={{ fontWeight: 500 }}>sub total (vat-ex)</Text>
-              <Text style={{ fontWeight: 700, marginLeft: 12, color: PRIMARY }}>{PHP(totals.generalReqtsSubtotal)}</Text>
+              <View style={styles.subInner}>
+                <Text style={{ fontWeight: plain ? 400 : 500 }}>sub total (vat-ex)</Text>
+                <Text style={{ fontWeight: plain ? 400 : 700, marginLeft: 12, color: amountColor }}>{PHP(totals.generalReqtsSubtotal)}</Text>
+              </View>
             </View>
           </>
         )}
@@ -489,15 +681,15 @@ function QuotationDoc({ quotation, project, recipient, customer, salesContacts, 
             });
             return (
               <>
-                <Text style={styles.sectionBar}>Supply of Components</Text>
+                <Text style={styles.sectionBar} minPresenceAhead={70}>Supply of Components</Text>
                 <View style={styles.tableWrap}>
-                <View style={styles.th}>
+                <View style={styles.th} minPresenceAhead={40}>
                   <Text style={styles.cItem}>Item No.</Text>
                   <Text style={styles.cDesc}>Description</Text>
                   <Text style={styles.cQty}>QTY</Text>
                   <Text style={styles.cUom}>UOM</Text>
                   <Text style={styles.cUnit}>Unit Price</Text>
-                  <Text style={styles.cTotal}>Total , PhP</Text>
+                  <Text style={styles.cTotal}>Total, PhP</Text>
                 </View>
                 {contractComponents.map((l, index) => {
                   if (l.isHeader || l.isChildHeader) {
@@ -510,9 +702,10 @@ function QuotationDoc({ quotation, project, recipient, customer, salesContacts, 
                   const subheader = subheaderBefore(contractComponents, index);
                   if (l.group) {
                     const members = compGroups.get(l.group)!;
-                    const midIdx = groupedLotDisplayIndex(members.length);
+                    const midIdx = lotRowIndex(members.length);
                     const isMid = members[midIdx].id === l.id;
                     const isFirst = members[0].id === l.id;
+                    const isLast = members[members.length - 1].id === l.id;
                     const groupTotal = isMid
                       ? members.reduce((s, m) => s + componentLineTotal(m, quotation.productMarkupPct, ewtPct), 0)
                       : 0;
@@ -522,7 +715,7 @@ function QuotationDoc({ quotation, project, recipient, customer, salesContacts, 
                     const itemized = quotation.componentGroupDisplay?.[l.group] === 'itemized';
                     return <View key={l.id}>
                       {subheader && <Text style={styles.inlineSubheader}>{subheader}</Text>}
-                      <View style={styles.tr}>
+                      <View style={isLast ? styles.tr : [styles.tr, styles.trGroupCont]} wrap={false}>
                         <Text style={styles.cItem}>{isFirst ? codesB.get(l.id) : ''}</Text>
                         <ComponentDesc l={l} styles={styles} hidePartNumbers={!!quotation.hidePartNumbersInPdf} />
                         <Text style={styles.cQty}>{itemized ? NUM(l.qty) : (isMid ? NUM(1) : '')}</Text>
@@ -534,7 +727,7 @@ function QuotationDoc({ quotation, project, recipient, customer, salesContacts, 
                   }
                   return <View key={l.id}>
                     {subheader && <Text style={styles.inlineSubheader}>{subheader}</Text>}
-                    <View style={styles.tr}>
+                    <View style={styles.tr} wrap={false}>
                       <Text style={styles.cItem}>{codesB.get(l.id)}</Text>
                       <ComponentDesc l={l} styles={styles} hidePartNumbers={!!quotation.hidePartNumbersInPdf} />
                       <Text style={styles.cQty}>{NUM(l.qty)}</Text>
@@ -546,8 +739,10 @@ function QuotationDoc({ quotation, project, recipient, customer, salesContacts, 
                 })}
                 </View>
                 <View style={styles.trSub}>
-                  <Text style={{ fontWeight: 500 }}>sub total (vat-ex)</Text>
-                  <Text style={{ fontWeight: 700, marginLeft: 12, color: PRIMARY }}>{PHP(totals.componentsSubtotal)}</Text>
+                  <View style={styles.subInner}>
+                    <Text style={{ fontWeight: plain ? 400 : 500 }}>sub total (vat-ex)</Text>
+                    <Text style={{ fontWeight: plain ? 400 : 700, marginLeft: 12, color: amountColor }}>{PHP(totals.componentsSubtotal)}</Text>
+                  </View>
                 </View>
               </>
             );
@@ -557,7 +752,7 @@ function QuotationDoc({ quotation, project, recipient, customer, salesContacts, 
         {/* ─── SECTION C — ENGINEERING SERVICES ─── */}
         {hasC && (
           <>
-            <Text style={styles.sectionBar}>Engineering Services</Text>
+            <Text style={styles.sectionBar} minPresenceAhead={70}>Engineering Services</Text>
             <View style={styles.tableWrap}>
             {quotation.servicesPerLinePricing ? (
               (() => {
@@ -575,13 +770,13 @@ function QuotationDoc({ quotation, project, recipient, customer, salesContacts, 
                 });
                 return (
                   <>
-                    <View style={styles.th}>
+                    <View style={styles.th} minPresenceAhead={40}>
                       <Text style={styles.cItem}>Item No.</Text>
                       <Text style={styles.cDesc}>Description</Text>
                       <Text style={styles.cQty}>QTY</Text>
                       <Text style={styles.cUom}>UOM</Text>
                       <Text style={styles.cUnit}>Unit Price</Text>
-                      <Text style={styles.cTotal}>Total , PhP</Text>
+                      <Text style={styles.cTotal}>Total, PhP</Text>
                     </View>
                     {/* Render items; grouped items show pricing on the middle row */}
                     {(() => {
@@ -603,12 +798,13 @@ function QuotationDoc({ quotation, project, recipient, customer, salesContacts, 
                         const lineUom = (l.uom || 'lot').toUpperCase();
                         if (l.group) {
                           const members = groups.get(l.group)!;
-                          const midIdx = groupedLotDisplayIndex(members.length);
+                          const midIdx = lotRowIndex(members.length);
                           const isMid = members[midIdx].id === l.id;
                           const isFirst = members[0].id === l.id;
+                          const isLast = members[members.length - 1].id === l.id;
                           const groupTotal = isMid ? members.reduce((s, m) => s + (m.amount || 0), 0) : 0;
                           rendered.push(
-                            <View style={styles.tr} key={l.id}>
+                            <View style={isLast ? styles.tr : [styles.tr, styles.trGroupCont]} wrap={false} key={l.id}>
                               <Text style={styles.cItem}>{isFirst ? codesC.get(l.id) : ''}</Text>
                               <Text style={styles.cDesc}>{l.description}</Text>
                               <Text style={styles.cQty}>{itemized ? NUM(lineQty) : (isMid ? NUM(1) : '')}</Text>
@@ -621,7 +817,7 @@ function QuotationDoc({ quotation, project, recipient, customer, salesContacts, 
                           // Real QTY/UOM, with unit price derived from amount ÷ qty
                           // so unit × qty still reconciles to the printed total.
                           rendered.push(
-                            <View style={styles.tr} key={l.id}>
+                            <View style={styles.tr} wrap={false} key={l.id}>
                               <Text style={styles.cItem}>{codesC.get(l.id)}</Text>
                               <Text style={styles.cDesc}>{l.description}</Text>
                               <Text style={styles.cQty}>{NUM(lineQty)}</Text>
@@ -633,7 +829,7 @@ function QuotationDoc({ quotation, project, recipient, customer, salesContacts, 
                         } else {
                           // Ungrouped: show as individual 1 LOT line
                           rendered.push(
-                            <View style={styles.tr} key={l.id}>
+                            <View style={styles.tr} wrap={false} key={l.id}>
                               <Text style={styles.cItem}>{codesC.get(l.id)}</Text>
                               <Text style={styles.cDesc}>{l.description}</Text>
                               <Text style={styles.cQty}>{NUM(1)}</Text>
@@ -651,13 +847,13 @@ function QuotationDoc({ quotation, project, recipient, customer, salesContacts, 
               })()
             ) : (
               <>
-                <View style={styles.th}>
+                <View style={styles.th} minPresenceAhead={40}>
                   <Text style={styles.cItem}>Item No.</Text>
                   <Text style={styles.cDesc}>Description</Text>
                   <Text style={styles.cQty}>QTY</Text>
                   <Text style={styles.cUom}>UOM</Text>
                   <Text style={styles.cUnit}>Unit Price</Text>
-                  <Text style={styles.cTotal}>Total , PhP</Text>
+                  <Text style={styles.cTotal}>Total, PhP</Text>
                 </View>
                 {quotation.servicesFromManpower ? (
                   (() => {
@@ -678,7 +874,7 @@ function QuotationDoc({ quotation, project, recipient, customer, salesContacts, 
                       return (
                         <View key={l.id}>
                           {subheaderBefore(quotation.services, i) && <Text style={styles.inlineSubheader}>{subheaderBefore(quotation.services, i)}</Text>}
-                          <View style={styles.tr}>
+                          <View style={styles.tr} wrap={false}>
                             <Text style={styles.cItem}>{codesC.get(l.id)}</Text>
                             <Text style={styles.cDesc}>{l.description}</Text>
                             <Text style={styles.cQty}>{showLotTotal ? NUM(engineeringServicesQty) : ''}</Text>
@@ -702,7 +898,7 @@ function QuotationDoc({ quotation, project, recipient, customer, salesContacts, 
                     return (
                       <View key={l.id}>
                         {subheaderBefore(quotation.services, index) && <Text style={styles.inlineSubheader}>{subheaderBefore(quotation.services, index)}</Text>}
-                      <View style={styles.tr}>
+                      <View style={styles.tr} wrap={false}>
                         <Text style={styles.cItem}>{codesC.get(l.id)}</Text>
                         <Text style={styles.cDesc}>{l.description}</Text>
                         <Text style={styles.cQty}>{NUM(1)}</Text>
@@ -718,8 +914,10 @@ function QuotationDoc({ quotation, project, recipient, customer, salesContacts, 
             )}
             </View>
             <View style={styles.trSub}>
-              <Text style={{ fontWeight: 500 }}>sub total (vat-ex)</Text>
-              <Text style={{ fontWeight: 700, marginLeft: 12, color: PRIMARY }}>{PHP(totals.servicesSubtotal)}</Text>
+              <View style={styles.subInner}>
+                <Text style={{ fontWeight: plain ? 400 : 500 }}>sub total (vat-ex)</Text>
+                <Text style={{ fontWeight: plain ? 400 : 700, marginLeft: 12, color: amountColor }}>{PHP(totals.servicesSubtotal)}</Text>
+              </View>
             </View>
           </>
         )}
@@ -760,8 +958,10 @@ function QuotationDoc({ quotation, project, recipient, customer, salesContacts, 
           )}
           </View>
           <View style={[styles.sumFooterRow, styles.sumTotalRow]}>
-            <Text style={styles.sumFooterLabel}>TOTAL PRICE, PhP (VAT-EX)</Text>
-            <Text style={styles.sumFooterValue}>{PHP(totals.subtotal)}</Text>
+            <View style={styles.sumTotalInner}>
+              <Text style={[styles.sumFooterLabel, { fontWeight: 700 }]}>TOTAL PRICE, PhP (VAT-EX)</Text>
+              <Text style={[styles.sumFooterValue, { fontWeight: 700 }]}>{PHP(totals.subtotal)}</Text>
+            </View>
           </View>
           {quotation.discountPct > 0 && (
             <>
@@ -796,31 +996,32 @@ function QuotationDoc({ quotation, project, recipient, customer, salesContacts, 
           )}
           {(quotation.vatPct > 0 || (totals.deliveryTotal ?? 0) > 0) && (
             <View style={styles.sumFooterRow}>
-              <Text style={styles.sumFooterLabel}>TOTAL PRICE, PhP{quotation.vatPct > 0 ? ' (VAT-IN)' : ''}</Text>
-              <Text style={styles.sumFooterValue}>{PHP(totals.grandTotal)}</Text>
+              <Text style={[styles.sumFooterLabel, { fontWeight: 700 }]}>TOTAL PRICE, PhP{quotation.vatPct > 0 ? ' (VAT-IN)' : ''}</Text>
+              <Text style={[styles.sumFooterValue, { fontWeight: 700 }]}>{PHP(totals.grandTotal)}</Text>
             </View>
           )}
         </View>
 
         {/* ─── OPTIONAL ITEMS (priced for reference, not in contract total) ─── */}
         {hasOptional && (
-          <View style={styles.tableWrap} wrap={false}>
+          <View wrap={false}>
             <Text style={styles.sectionBarGray}>Optional Items</Text>
             <Text style={[styles.termText, { marginBottom: 4, fontStyle: 'italic' }]}>
               The items below are optional and are NOT included in the total contract price above. They may be availed separately at the prices indicated.
             </Text>
-            <View style={styles.th}>
+            <View style={styles.tableWrap}>
+            <View style={styles.th} minPresenceAhead={40}>
               <Text style={styles.cItem}>Item No.</Text>
               <Text style={styles.cDesc}>Description</Text>
               <Text style={styles.cQty}>QTY</Text>
               <Text style={styles.cUom}>UOM</Text>
               <Text style={styles.cUnit}>Unit Price</Text>
-              <Text style={styles.cTotal}>Total , PhP</Text>
+              <Text style={styles.cTotal}>Total, PhP</Text>
             </View>
             {optionalComponents.map((l, index) => (
               <View key={l.id}>
                 {subheaderBefore(optionalComponents, index) && <Text style={styles.inlineSubheader}>{subheaderBefore(optionalComponents, index)}</Text>}
-              <View style={styles.tr}>
+              <View style={styles.tr} wrap={false}>
                 <Text style={styles.cItem}>{codesOpt.get(l.id)}</Text>
                 <ComponentDesc l={l} styles={styles} hidePartNumbers={!!quotation.hidePartNumbersInPdf} />
                 <Text style={styles.cQty}>{NUM(l.qty)}</Text>
@@ -830,9 +1031,12 @@ function QuotationDoc({ quotation, project, recipient, customer, salesContacts, 
               </View>
               </View>
             ))}
+            </View>
             <View style={styles.trSub}>
-              <Text style={{ fontWeight: 500 }}>optional total (vat-ex)</Text>
-              <Text style={{ fontWeight: 700, marginLeft: 12, color: PRIMARY }}>{PHP(totals.componentsOptionalSubtotal ?? 0)}</Text>
+              <View style={styles.subInner}>
+                <Text style={{ fontWeight: plain ? 400 : 500 }}>optional total (vat-ex)</Text>
+                <Text style={{ fontWeight: plain ? 400 : 700, marginLeft: 12, color: amountColor }}>{PHP(totals.componentsOptionalSubtotal ?? 0)}</Text>
+              </View>
             </View>
           </View>
         )}
@@ -890,7 +1094,7 @@ function QuotationDoc({ quotation, project, recipient, customer, salesContacts, 
         </Text>
 
         {/* ─── SIGNATURES ─── */}
-        <View style={styles.signatures}>
+        <View style={styles.signatures} wrap={false}>
           <View style={styles.sigBlock}>
             <Text style={styles.sigHeader}>Prepared by:</Text>
             {prepName ? (
@@ -953,12 +1157,14 @@ export async function exportQuotationPdf(
   for (let i = 0; i < totalPages; i++) {
     const page = pages[i];
     const { width } = page.getSize();
-    const text = `Page ${i + 1} of ${totalPages}`;
+    // IOCT plain format prints just "Page N" (matches the reference proposal).
+    const text = quotation.kind === 'IOCT' ? `Page ${i + 1}` : `Page ${i + 1} of ${totalPages}`;
     const size = 8.5;
     const textWidth = font.widthOfTextAtSize(text, size);
     page.drawText(text, {
       x: width - 36 - textWidth,
-      y: 27,
+      // Baseline lifted to sit level with the react-pdf footer text (bottom: 27).
+      y: 30,
       size,
       font,
       color: rgb(0.133, 0.133, 0.133),
