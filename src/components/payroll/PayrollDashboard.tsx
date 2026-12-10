@@ -16,6 +16,7 @@ import PayrollRegister from './PayrollRegister';
 import EmployeeList from './EmployeeList';
 import PayrollRunForm from './PayrollRunForm';
 import GovernmentContribTable from './GovernmentContribTable';
+import ThirteenthMonthPay from './ThirteenthMonthPay';
 import PayslipCard from './PayslipCard';
 import PayrollSettings from './PayrollSettings';
 import HolidayManager from './HolidayManager';
@@ -43,7 +44,7 @@ const KPICard: React.FC<KPICardProps> = ({ icon, label, value, color }) => (
   </Paper>
 );
 
-type TabView = 'register' | 'employees' | 'new_run' | 'edit_run' | 'view_run' | 'view_dtr' | 'view_hours' | 'gov_contrib' | 'holidays' | 'settings' | 'sites';
+type TabView = 'register' | 'employees' | 'new_run' | 'edit_run' | 'view_run' | 'view_dtr' | 'view_hours' | 'gov_contrib' | 'thirteenth' | 'holidays' | 'settings' | 'sites';
 
 const PayrollDashboard: React.FC = () => {
   const { user } = useAuth();
@@ -91,7 +92,7 @@ const PayrollDashboard: React.FC = () => {
 
   const PIE_COLORS = ['#2853c0', '#4f7bc8', '#82b1ff', '#f44336'];
 
-  const TAB_VIEWS: TabView[] = ['register', 'employees', 'gov_contrib', 'holidays', 'settings', 'sites'];
+  const TAB_VIEWS: TabView[] = ['register', 'employees', 'gov_contrib', 'thirteenth', 'holidays', 'settings', 'sites'];
 
   const handleTabChange = (_: React.SyntheticEvent, val: number) => {
     setTab(val);
@@ -193,6 +194,7 @@ const PayrollDashboard: React.FC = () => {
           <Tab label="Payroll Runs" />
           <Tab label="Employees" />
           <Tab label="Gov't Remittances" />
+          <Tab label="13th Month Pay" />
           <Tab label="Holidays" />
           <Tab label="Settings" />
           <Tab label="Work Sites" />
@@ -210,9 +212,10 @@ const PayrollDashboard: React.FC = () => {
             onViewDashboard={(emp) => { setSelectedEmployee(emp); setView('view_hours'); }}
           />}
           {tab === 2 && <GovernmentContribTable />}
-          {tab === 3 && <HolidayManager />}
-          {tab === 4 && <PayrollSettings />}
-          {tab === 5 && <WorkSitesManager />}
+          {tab === 3 && <ThirteenthMonthPay />}
+          {tab === 4 && <HolidayManager />}
+          {tab === 5 && <PayrollSettings />}
+          {tab === 6 && <WorkSitesManager />}
         </Box>
       </Paper>
     </Box>

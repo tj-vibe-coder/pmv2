@@ -1,5 +1,255 @@
 # Task Log
 
+## 2026-10-15 — Review and release candidate for liquidation numbering and finance fixes
+
+- Consolidated local finance fixes for canonical BIR2307 upload folders/one extension, Gemini receipt crop preview, default chronological liquidation sorting, scroll chaining, expanded Particulars, and persistent row-ID physical item references across forms, receipts and exports. Separated crop model selection from the general receipt parser environment setting, so production crop detection uses the 3.5 Flash-Lite default even when receipt parsing stays on3.1; `GEMINI_CROP_MODEL` remains an explicit override. Updated direct jsPDF dependency from4.1.0 to patched4.2.1 after release audit identified a critical advisory.
+- Release checks on clean `npm ci`: 165 Node tests and566 React tests pass; TypeScript and focused ESLint pass with existing warnings; optimized production build and Functions packaging pass. `npm audit --omit=dev` still reports five critical transitive findings and132 total on the existing dependency tree; four criticals have nonbreaking fixes but are inherited, while `tar` currently suggests a major sqlite3 update. The direct jsPDF critical is fixed. This audit baseline is documented for review; no broad dependency rewrite included.
+- Tab3’s actual production validation for LQ016 is complete: all27 baseline references frozen; physical Item7 remains Item7 after its authorized June29 correction;16 receipt links, ₱13,828 total, row IDs/order and pending status preserved. Linked expense/reimbursement effects and one revision audit were inventoried; guard restored. Actual browser/XLSX/PDF numbering/table/caption checks pass. Twelve JPGs were not embedded in local PDF export due to OneDrive configuration; do not describe it as a complete receipt-image pack. Full Finance report/evidence links are in the LQ016 handoff.
+- Tab2’s prior real SI013 BIR2307 upload into the canonical LBI folder had exact source hash/size, a single `.pdf`, typed-link persistence and idempotent retry. Do not create a duplicate test upload; verify the existing linked item after deployment. SI008 still needs an explicit legacy folder mapping.
+- PR144 is already merged at main63dfb33. This follow-up release must branch from current main and use a new PR. Main merge auto-deploys Firebase Hosting and Functions. No broad Firestore backfill; no deployment until release checks and PR review pass.
+
+## 2026-10-15 — Fixed liquidation physical item references; LQ016 protected locally
+
+- RJ delegated via Tab2 `n-9a135b3b`; date correction held until stable physical references can be persisted. Added server-owned versioned `physical_item_numbering` ledger, transport physicalItemNo, immutable row-ID references, retained deleted/reserved numbers and monotonic nextItemNo. Legacy baseline is saved pre-correction chronology, not stored array index; all27 supplied LQ016 references match, including target physical7/stored4.
+- Both APIs preview numbers without GET writes; active owner/admin metadata-only initialize endpoint requires exact saved-content hash/full mapping and rejects stale data/pending revisions. Transactional reservations cover draft/proposal/application paths before accounting side effects; concurrent/stale number claims reject and gaps can remain after failed/abandoned proposals. Initializer/reservations preserve raw saved row content and review hash; actual content edits retain existing review/payment behavior. Existing broader financial revision workflow remains as-is, not newly transactional.
+- Updated desktop/mobile item cells, row-specific accessible labels, PDF/XLSX item numbers, receipt captions/QR labels, known-item new filenames and reimbursement line labels. New-row allocation keeps a local high-water mark; same-form XLSX import can retain row IDs by fixed item reference. No cloud rename or historical row-ID replacement. ADR-0005/migration004 document additive schema and an explicit-ID offline planner; no direct apply/rollback/backfill.
+-74 Node tests (13 numbering/initializer/public-route/migration/Functions cases, two actual PDF/XLSX generator cases, plus workflow/reimbursement/evidence),33 focused React tests, TypeScript, focused lint, syntax/diff and build pass. Initial build caught a TypeScript test/helper return-type issue, corrected before successful final build. Existing build/nested-button warnings remain.
+- Actual Chrome LQ01627-row read matches baseline. Unsaved06-29 preview moves the 600 line first but keeps Item7/all1–27; add/delete28 then add creates29. Actual XLSX preview shows7,1,2,3 and all27 stable numbers. Preview `/tmp/ioct-lq016-unsaved-date-preview.xlsx`, also generated in Downloads, is UNSAVED ONLY. Added actual jsPDF/autoTable and XLSX generator regression fixtures proving all27 numbers, corrected-date Item7 and PDF receipt caption; fixture PDF `/tmp/ioct-lq016-fixed-numbering-fixture.pdf`. Browser PDF export with original receipt images remains untested. Canceled scratch edits and closed only scratch tab. Original evidence/PDF and pending BIR recovery preserved.
+- Fresh Firestore read05:07UTC confirms saved-content hash unchanged, numberingPersisted=false,27 rows,total13828,targetDate2026-08-10. Guarded3305 restarted with new backend/build; initializer remains403-blocked, AI-only receipt preview calls remain allowed. No production metadata/date/receipt/business writes, deployment/push/merge. All source changes remain local/uncommitted in isolated `/tmp/ioct-finance-evidence-release`; original workspace source preserved.
+- Handoff contract `docs/agent/LQ016_PHYSICAL_NUMBERING_HANDOFF_2026-10-15.md`; exact dry-run body `/tmp/ioct-lq016-physical-numbering-manifest.json`. Queued Tab2 note `n-e957b86d` (reply_note could not find delivered note in this MCP session). Delivery/readiness acknowledgment and live metadata freeze/readback pending; freeze/readback BEFORE date save through corrected API, with existing accounting-sync side effects separately reviewed.
+
+## 2026-10-15 — Missing LQ009 read-only finding
+
+- Independently read production Firestore: no LQ26-009 match and migrated document `0UQNejKRDq4LDS92fZGt` is absent. Form-number migration maps it to old LQ-0032/Kim. This is database absence, not a dropdown-only filter.
+- Read Tab2's completed hash-verified backup/report: presentAug27, absentSep29; filed2100/four rows (unapproved4934 revision is separate). All four filed expenses match LQ016 under new IDs, suggesting re-filing; actor/reason and ledger duplication remain unproven. Surviving source expense references require overlap reconciliation before any restoration. Report `/Users/reuelrivera/IOCT CoWork/IOCT Finance/docs/agent/memory/log/2026-10-15-kim-lq009-missing-record.md`. No restoration, payable changes or deletion.
+
+
+## 2026-10-15 — Chronological liquidation rows and automatic receipt row names
+
+- RJ requested date oldest-to-newest and automatic correct-row receipt naming; confirmed Both (new uploads) in the clarification. New/loaded forms default to ascending date; equal dates remain stable and undated rows follow dated rows. Existing manual date/amount sort remains available. Display sorting copies rows rather than rewriting saved row order/review fingerprints.
+- Corrected receipt gallery/phone QR labels to use the current sorted row order plus Particulars, and PDF receipt captions to use PDF export order. Receipt links stay bound to stable row IDs. PDF/spreadsheet exports retain chronological sorting through the shared helper.
+- New row attachments, desktop scans/batches and phone single/batch delivery use form/date/row-description filenames with a bounded, sanitized unique suffix and one extension. Metadata matches actual upload filename. Names capture details at upload time; mutable row numbers stay in live labels. Existing cloud filenames/originals/pending uploads are preserved; no rename/backfill or schema changes.
+- Checks:20 focused React/helper tests (including immutable/stable chronology, reordered label identity, safe/unique names and phone upload/link filename consistency), TypeScript, focused ESLint, diff and production build pass with existing warnings. Actual authenticated Chrome read-only LQ26-014-RJR review:9 rows open oldest-first; all9 receipt labels match row Particulars under both ascending/descending. Evidence `/tmp/ioct-row-order-browser.json`. New cloud filename behavior is covered by mocked upload/link checks, not another live upload.
+- Rebuilt local3305 frontend; close only scratch test tab, preserve user's tabs/drafts. No DB/OneDrive writes, deployment or pushes. Code remains local/uncommitted in `/tmp/ioct-finance-evidence-release`; original workspace source untouched. Requirement/memory updated; technical notes in isolated release `docs/architecture/LIQUIDATION_RECEIPT_LABELS.md`.
+
+
+## 2026-10-15 — Fix liquidation table wheel scroll trap
+
+- RJ reported vertical scrolling only worked with pointer outside the liquidation table. Actual Chrome showed table overscrollY/X both contain, despite no inner vertical overflow (height851/client851). Global index.css applies overscroll containment to every MUI TableContainer, preventing scroll chaining to the page.
+- Scoped `overscrollBehaviorY: auto` to liquidation table; horizontal containment/overflow and other dialogs/tables unchanged. Native Chrome wheel reproduction with actual global CSS: page stayed0px before fix, moved200px after; horizontal wheel moved table200px with pageX0. Rebuilt actual3305 UI computed styles confirm vertical auto, horizontal contain/auto overflow. Evidence `/tmp/ioct-liquidation-scroll-check.json` and script alongside it.
+- Focused lint, TypeScript, diff and production build pass (existing warnings). Only isolated local release source/frontend changed; original user tabs/drafts and pending recovery preserved. Closed only Tab3's synthetic scratch tab. No database/OneDrive writes, deployment or dependency changes. Refresh the existing user review tab to load corrected styles.
+
+
+## 2026-10-15 — Gemini crop suggestions and current Flash-Lite receipt model
+
+- RJ requested easier receipt upload/scanning through Gemini crop suggestions and asked whether Flash-Lite was current. Confirmed Assist chat already defaulted to3.5, but receipts/cropping still used3.1. Checked Google's official model list and updated both API copies' receipt/crop defaults to `gemini-3.5-flash-lite`, preserving env overrides and Live settings. Real API call with synthetic receipt returned valid whole-paper corners using3.5; no real customer image sent in this probe.
+- Added shared crop suggestion service across single-photo expense/liquidation/phone scans and batches. Smaller preview, 12second request abort, validated geometry, local/full-photo fallback. Existing editable cropper now offers Full photo; batch retry says Suggest again. Row photo attachments now queue a confirmation preview before upload; PDFs retain direct attachment. No new dependencies/schema or dual-original archive.
+- Checks:36 Node tests including both crop API functions/geometry/Functions packaging plus existing evidence regressions,16 React tests including AI/local/full fallbacks/PDF/timeout/batch confirmation/row attachment, TypeScript, focused ESLint, syntax/diff and build pass; existing ScanBatch nested-button/build warnings remain. Actual authenticated Chrome synthetic attachment preview returned200 in4seconds, valid corners, Full photo reset and zero OneDrive uploads; canceled afterward. Evidence `/tmp/ioct-receipt-crop-browser.json` and `/tmp/ioct-receipt-crop-gemini-probe.json`. Real photos/employee roles/Safari hardware remain untested.
+- Rebuilt isolated release frontend and restarted reviewer on3305 to load new receipt defaults. Temporary wrapper allows authenticated AI-only detect-crop/parse POSTs; upload/evidence guards still403, crop unauth401, health200. Previous wrapper backup `/tmp/ioct-live-review-before-crop-assist-20261015.cjs`; startup seeding disabled. No business/OneDrive writes or deployment. Existing tabs/pending recovery preserved. All application changes remain local/uncommitted in `/tmp/ioct-finance-evidence-release`; original workspace source untouched.
+
+
+## 2026-10-15 — Restore Particulars readability in finance review checkout
+
+- RJ observed Particulars had returned to a small textbox while reviewing liquidations. Confirmed Chrome liquidation page is localhost3305 and isolated release source retained a single-line desktop input/160px header; the original workspace's 360px/three-line improvement was uncommitted and excluded from release integration as unrelated dirty work.
+- Ported only the intended desktop readability change into release LiquidationFormPage: 360px minimum, three visible lines, 1.5 line height, automatic growth and row-specific accessible name, preserving warning adornment/edit behavior. Phone card now also starts at three lines without forcing desktop width. Original workspace source untouched.
+- TypeScript, focused ESLint, diff check and production build pass (existing warnings). Rebuilt served release/build; separate authenticated Chrome tab/unsaved UI row confirms Particulars textarea height72px at 24px line-height (three lines), 360px control minimum. No database/OneDrive writes, deployment or restart; existing review tabs/drafts and pending upload preserved. Refresh existing review tab to load updated frontend.
+
+
+## 2026-10-15 — Tab 2 real BIR2307 fix validation passed
+
+- Received note `n-804699d9`; read Finance report `/Users/reuelrivera/IOCT CoWork/IOCT Finance/docs/agent/memory/log/2026-10-15-bir2307-corrected-live-validation.md` and machine evidence `Invoice/audit/bir2307-fixed-validation-2026-10-15.json`. Independently compared saved before/after snapshots: all nine invoices, CAs, liquidations and reimbursements unchanged; SI013 is the sole changed invoice-evidence response. Browser/service results below are attributed to Tab 2, not rerun here.
+- One actual authenticated SI013 upload succeeded into existing `IOCT2606001-LBI RCS Cabuyao Additional Room Integration/Sales Invoice`, filename has one .pdf; downloaded 1,306,584 bytes/SHA256 match source. New item `01DAS753QCBOZ7IUFMVBG3OWOSKUHDEQKU` and one active BIR2307 document/link intentionally remain. UI link persisted after panel refresh/close/reopen; exact API retry retained revision 1 and one history event each, with one upload total. No certificate review or financial/status writes.
+- Original pending item `01DAS753RFBFISMRB2HVHKHPL65NNRB2EE`, sessionStorage and original canonical file preserved. Original reviewer/frontend restored on3305; guard POST403 verified by Tab 2. No deployment/push/merge; fix remains local/uncommitted.
+- Historical read-only gap: SI008/project_3 lacks explicit execution ID/Calcsheet mapping and IOCT2602001-prefix folder, despite existing ACTI2512-02-RPP legacy folder. Explicit mapping is needed before upload; no SI008 upload or mapping write performed. Alternate years/pagination/ambiguous-stale mappings/child creation remain automated-only; staff roles/certificate saves and full-page post-restart reload are outside this live check.
+
+
+## 2026-10-15 — Tab 2 real-service fix validation delegated
+
+- RJ requested delegation of real hands-on testing to Tab 2 (IOCT Finance). Queued Bayanihan note `n-4d901066` with local source/build locations, restart/guard instructions, exact acceptance checks and source evidence. Delivery follows Bayanihan's note approval/auto-delivery mechanism; no acknowledgment or test results yet.
+- Scope: narrowly controlled genuine BIR2307 upload/evidence-link persistence against actual Firestore/OneDrive, invoice baseline comparison, filename/folder/hash checks and refresh/reopen recovery. Preserve original SI013 pending item/sessionStorage and all artifacts; no deployment, financial-record writes, certificate review or deletion/move. Restore guarded reviewer after test. Tab 3 did not perform new live uploads/writes in this delegation turn.
+
+
+## 2026-10-15 — BIR2307 project folder and filename correction
+
+- Implemented delegated SI013 upload fixes in isolated `/tmp/ioct-finance-evidence-release` (base `32bddf3`), retaining unrelated original-workspace source changes. Local changes are uncommitted; no push, merge or deployment.
+- Documents upload sends invoice identity and configured execution root instead of cached project title/current year. Both API copies resolve the current Project List execution ID, then linked Calcsheet ID; unmapped projects search flat/all-year folders with pagination and canonical PCS customer suffix preference. Missing/ambiguous/stale mappings stop the upload. Only Sales Invoice child creation is allowed, addressed by parent item ID; no execution project creation/rename/move.
+- Strip extension before truncating stem; collapse repeated terminal extension, retaining timestamp/random prefix and original extension case. SessionStorage pending-upload recovery is unchanged; regression now closes/reopens after failed link before retrying once.
+- Checks: 32 Node finance evidence/folder/upload tests (including Functions packaging and both API handlers), 13 focused React tests, `tsc --noEmit`, focused ESLint, Node syntax and `git diff --check` pass. Production build passes to separate `/tmp/ioct-bir2307-build-20261015`; existing CRA lint/Browserslist/Node/bundle warnings remain. No lint/typecheck package scripts exist; invoked installed binaries. Dependencies already installed; no install/schema/migration needed.
+- No browser actions, live uploads or business writes performed. `/tmp/ioct-live-review.cjs`, served build/port3305 and pending/unlinked test item `01DAS753RFBFISMRB2HVHKHPL65NNRB2EE` were not changed. Tab 2's earlier upload/hash and nine-record baseline results remain attributed to its report; no successful real typed-link persistence or post-fix real upload claimed. Preserve pending metadata; do not re-upload, move or delete the test copy.
+
+
+## 2026-10-15 — PR144 marked ready at RJ request
+
+- Confirmed isolated release worktree clean and local/remote release heads synchronized at `7f7a50f`; GitHub reported mergeable draft targeting main.
+- Marked PR144 ready for review and updated PR/project memory. Committed/pushed readiness documentation on release branch only; preserved unrelated original-workspace changes. Prior 137 backend/28 UI/type/lint/build and independent actual-data read/UI checks remain attributed to their recorded runs; no application changes requiring rerun.
+- Known inherited mobile CA Edit and real-service persistence/upload limitations retained. No merge, deployment or production business-data changes.
+
+## 2026-10-15 — Record Tab 2 actual-production-data local review
+
+- Read the independent report and verified inherited CA mobile Edit omission against actual source/main diff. Recorded successful desktop/phone Documents/2307 entry, review API, reimbursement scope/paid-open and unchanged baseline checks, attributed to Tab 2.
+- Recorded P2 F1 in Known Issues and preserved the reviewer’s limits: zero typed links, no linked-certificate editor/history or writes, only legitimate RJR role and Chromium responsive viewports. No source fix, production mutation or deployment. Updated draft PR144 review evidence; no application tests rerun for documentation only.
+- Report: `/Users/reuelrivera/IOCT CoWork/IOCT Finance/docs/agent/memory/log/2026-10-15-pm-local-real-data-check.md`. Server3305 remains running with business-write guard.
+
+## 2026-10-15 — Integrate missing invoice Documents / 2307 release with current main
+
+- Worked in isolated `release/finance-evidence-2307` from fetched main `90a2def`; cherry-picked reviewed feature `5f961ad`, preserving both task-log histories. Original dirty workspace/private artifacts remain excluded.
+- Consulted the local Graphify map and checked actual UI/API code. Fixed the semantic mobile integration gaps: invoice Documents replaces removed scan-upload handlers in both phone invoice lists; paid-open reimbursement cards show zero cash due, original paid amount, workflow status and payment history. Preserved desktop actions and current main's mobile layouts.
+- Added two mobile invoice Documents regressions and a mobile paid-open reimbursement regression; repaired the existing Collections auth test fixture and used accessible card groups for targeted checks.
+- Passed all 137 backend tests and 28 focused React/WHT tests, TypeScript, focused ESLint, both API syntax checks and diff check. Final React command used `--runInBand --testTimeout=20000` after initial default-timeout failures; missing test auth was corrected. Dependencies/lockfiles unchanged; reused installed dependencies. `NODE_OPTIONS=--max-old-space-size=6144 npm run build` passed with lint, Browserslist, Node deprecation and bundle-size warnings.
+- No main merge, deployment, production data writes, real uploads or backfill. Real-service and deployed checks remain pending; opened draft PR #144 (https://github.com/tj-vibe-coder/pmv2/pull/144), confirmed draft/main target and mergeable state. Prior Chrome fixture reviews remain attributed to their reports, not rerun here.
+
+## 2026-10-15 — Resolve PR #137 project-history conflict
+
+- Merged current `origin/main` into `rj/dev` in an isolated worktree, preserving unrelated dirty finance/project changes in the original workspace.
+- Resolved the sole textual conflict in `docs/PROJECT_HISTORY.md` by retaining the October 7 ACTI-fronting entry and all October 8–12 mobile-interface entries in chronological order. Verified every nonempty line from both source versions is retained and no conflict markers/unmerged index entries remain.
+- Backend ACTI-fronting/cash-advance editing suite: 19 tests passed. TypeScript and focused CA lint passed. UI regression suites: 10 tests passed when run without a simultaneous build; initial parallel runs timed out finding the owner Edit button. No source/test change was needed.
+- `NODE_OPTIONS=--max-old-space-size=6144 npm run build` — passed using main's documented memory setting; existing build warnings remain. Default-heap build was stopped while still compiling before this successful run. `git diff --check` and staged diff checks passed.
+- No deployment or production data changes. Main's existing mobile changes merge normally; no manual application-code edits were made for this resolution.
+## 2026-10-15 — Finance release prepared for PR
+
+- RJ authorized commit/push after independent F1–F3 and W1/W2 closure. Prepared an isolated feature branch from rj/dev, excluding unrelated workspace edits and private tmp artifacts.
+- Verified the exact staged tree in an isolated directory: 96 Node +22 React/WHT tests, TypeScript, focused lint, both API syntax checks, production build and staged diff check passed. Prior independent Chrome fixture checks remain attributed to the reviewer. Real-service gates remain pending; no deployment or production writes.
+
+## 2026-10-15 — Independent W1/W2 fix recheck
+
+- Reviewed builder corrections and restarted only isolated preview. Original public-router unknown-settlement reproduction now returns source_review_required without source changes. Independent settlement matrix covers unknown/invalid/zero/CA-covered/pending/historical paid controls.
+- Actual Chrome STAFF handover with nonempty note → RJR return confirms prominent return reason/authenticated actor/actual time and separate original handover. Fixture payment statuses/amounts unchanged; history retained. Screenshot and logs under `/tmp/ioct-workflow-recheck-*`.
+- Independently passed 96 Node +22 React/WHT tests, TypeScript, focused review component/test lint, both API syntax checks and diff check. No repeated build during focused recheck; corrected static build exercised in Chrome, build success remains attributed to builder.
+- Appended independent closure to review report and updated known issues/state. No application changes, production/OneDrive mutations or deployment; real-service release gates remain.
+
+## 2026-10-14 — Independent workflow findings W1/W2 corrected (Tab 4)
+
+- Verified the independent report against current code; preserved unrelated workspace changes and original review findings.
+- W1: no reimbursement document no longer implies settlement. Closure requires explicit paid history or valid zero-due accounting provenance (zero total or matching recorded CA coverage). Missing/null/blank/non-numeric/negative/inconsistent settlement stays open as source_review_required; known pending/positive liability remains awaiting payment. Added original public-router handover/review reproduction and a settlement matrix in both API variants, asserting unchanged financial source records.
+- W2: main summary displays RJ return reason, authenticated name/ID and actual return timestamp prominently, with original staff handover date/actor/note separately labeled. Return API captures a name snapshot; older events use the recorded actor ID without borrowing staff identity. Added nonempty-note/return-reason and old-ID-only UI regressions, plus API return metadata assertions.
+- Updated ADR-0004, schema/migration-003 policy docs, review follow-up, known issues and current status. No historical backfill, production/OneDrive mutation or deployment.
+- Checks: 96 Node +22 React/WHT tests passed, TypeScript/focused ESLint and both API syntax/diff checks passed. `npm run build` passed with existing Browserslist/fs.F_OK/bundle-size notices; focused Tab 3 correction recheck queued, delivery/independent result pending.
+
+
+## 2026-10-14 — Hands-on physical receipts/RJ review/payment workflow
+
+- Read workflow/ADRs/migrations and current code/memory; restarted the isolated preview only. Actual Chrome exercised STAFF handover, OTHER restrictions, RJR review and closure, normal blocked payout, urgent paid-open/zero due/history, withdrawal/return, fresh reviewed-unpaid normal payout, and Open/Closed/All views. Visually confirmed top-aligned itemized controls beside multiline Particulars.
+- Independently passed 92 Node tests, 20 React/WHT tests, TypeScript, focused lint, both API syntax checks, production build and diff check. Additional simultaneous line/remaining/batch probes in both API copies produced exactly one payment and funding sync.
+- Wrote `docs/agent/LIQUIDATION_WORKFLOW_REVIEW_2026-10-14.md` with two reproduced P2 findings: premature closure when settlement metadata is unknown; returned-copy summary hiding RJ's reason/showing original handover details. Updated known issues/state; Tab 4 remains implementation owner.
+- All write tests used isolated fixtures; reset fixture state between urgent and normal browser scenarios. No production/OneDrive writes or deployment. Real service integration gates remain open; no release approval implied.
+
+## 2026-10-14 — Physical receipt handover, RJ review and conditional closure
+
+- Implemented RJ's clarified answers: staff may record physical handover; urgently needed earlier reimbursement is allowed with a recorded reason. Normal payment follows current RJ review; earlier urgent payout does not close documentary follow-up.
+- Added versioned physical submission (date/actor/notes), RJ-only possession confirmation/review/return/withdrawal and immutable history. Current form/submission versions and global revision guard against stale/concurrent actions. Prior generic admin reviews are retained without implying RJ confirmation.
+- Derived liquidation/reimbursement workflow status independently of payment: awaiting physical, awaiting RJ, changed/review required, pending edit, awaiting payment or closed. Paid historical records stay paid; paid-but-open claims are visible at zero due, cannot be selected again, and expose payment history/urgent reasons. Added open/closed/all reimbursement views while preserving default pending-only API compatibility.
+- Enforced normal/urgent rules on line/shared-transfer, whole-form, batch and legacy status-toggle APIs in both copies. Whole/remaining/batch payments now plan reads before transaction writes to prevent duplicate settlement/races with per-line payments. Preserved proofRef, transferId, funding mirror IDs and unpaid-only CA-excess restoration. Legacy toggles retain actor/time/exception history.
+- Added ADR-0004, migration 003 (offline empty-write manifest/no inferred historical submission/review), product/schema/state/issues updates and an expanded in-memory fixture using actual reimbursement handlers. No production/OneDrive mutation or deployment; unrelated edits preserved.
+- Verification: 92 Node API/migration/regression tests and 20 React/WHT tests passed. Initial test-only TypeScript/lint problems were corrected; final TypeScript, focused ESLint, syntax and diff checks passed. Isolated HTTP fixture smoke passed staff→RJ→closed and urgent paid-but-open paths. Final `npm run build` passed with existing Browserslist/fs.F_OK/bundle-size notices. Consulted local Graphify map (Liquidation mapped; Reimbursement absent), verified against actual code. Expanded Tab 3 hands-on brief queued after checks.
+
+
+## 2026-10-14 — Physical receipts/RJ review closure extension requested
+
+- Held the requested Tab 3 testing handoff when RJ added physical receipt submission and RJ review as conditions of liquidation/reimbursement closure.
+- Inspected existing manual-review, liquidation and reimbursement/payment paths. Current reimbursement GET is pending-only; paid-but-not-documentarily-closed claims must remain visible without resetting cash due/payment history. CA Close & Settle moves cash/write-offs and must not be reused for documentary closure.
+- Captured confirmed scope, proposed workflow, affected paths and acceptance cases in `docs/product/LIQUIDATION_RECEIPT_WORKFLOW.md`. Asked whether payment can precede RJ review and who records physical submission; dependent policy implementation awaits answers. No business-rule/app changes, production mutation or deployment in this extension-planning step.
+
+
+## 2026-10-14 — Manual liquidation receipt review and top-aligned rows
+
+- Implemented RJ's request for an in-app record of checking original/scanned receipts one by one against liquidation rows. Chose **Manual receipt review / Receipts reviewed**, with authenticated **Reviewed by**, actual **Review date** (including earlier paper checks), server recording timestamp, optional notes and explicit completeness/date/amount/particulars confirmation.
+- Added a separate review collection/history, active admin/superadmin write guards, own-form operational read guards, review/content revision preconditions, idempotent retries and reasoned withdrawal. Saved form/receipt-link changes show review required while preserving previous history; payment changes are independent. No liquidation, CA, reimbursement or investment writes occur in review actions.
+- Integrated into loaded submitted forms, disabled while editing/pending approval, and bound attestation to the content fingerprint returned with the displayed liquidation. Existing malformed legacy JSON remains loadable but cannot be attested.
+- Applied RJ's screenshot correction: all expense row cells now align at the top beside multiline Particulars. Preserved existing spacing and unrelated workspace edits.
+- Consulted local Graphify liquidation map and verified code/role/edit flows. Added ADR-0003 and migration 002 (offline empty-write manifest; no historical attestations synthesized), updated PRD/data model/state/issues and safe in-memory preview fixture.
+- Verification: 82 Node API/migration/regression tests (both API variants) and 17 React/WHT tests passed. TypeScript, focused ESLint, both API syntax checks and diff check passed. `npm run build` passed, with existing Browserslist/fs.F_OK/bundle-size notices.
+- No production/OneDrive mutation or deployment. Actual-browser review of this new UI remains pending; the CUI fixture-origin restriction and real-emulator environment limitations remain as documented. Existing signed paper forms remain external originals.
+
+
+## 2026-10-14 — Independent recheck of F1–F3 corrections
+
+- Reviewed Tab 4's targeted fixes and new regressions. Reran original isolated rollback/allocation probes: shared document retained with invoice B GET 200; removed allocation can now be matched; financial invoices unchanged.
+- Actual Chrome fixture recheck covered reference and certificate conflict→Refresh and discard drafts→reopen latest values→save. Both succeeded; fixture amounts, WHT, received history, collection date and original pack stayed unchanged.
+- Independently reran seven Node suites (74 passed), panel/WHT React suites (12 passed), TypeScript, focused ESLint, both API syntax checks and diff check. No new build run during this targeted recheck; prior independent build preceded corrections, corrected build reported passing by Tab 4.
+- Appended independent closure evidence to review report and updated known issues/state. No application fixes, production/OneDrive writes or deployment; real integration gates remain open.
+
+## 2026-10-14 — Finance review corrections F1–F3 (Tab 4)
+
+- Verified Tab 3's independent findings against the current code and review report; preserved unrelated workspace edits.
+- F1: migration rollback reads shared-document references inside its transaction and retains metadata used by links outside the removable manifest set (including inactive history markers). CLI reports retained IDs. Added runtime-link and overlapping-batch regressions; financial source records remain unchanged.
+- F2: retained zero allocations no longer constrain matched booked-WHT/counterparty checks. Positive allocations retain those checks; omitted historical allocation IDs still fail, old evidence remains in history and previously unlinked zero allocations stay inactive. Regression exercised in both API variants.
+- F3: Refresh explicitly offers to discard drafts, closes reference/certificate editors only after successful reload and tells the reviewer to reopen from current evidence. Added conflict/refresh/reopen/save regressions for both editors, asserting the latest revision and other reviewer's values.
+- Updated ADR, migration/API docs, review follow-up, known issues and current status. Independent correction recheck and real emulator/OneDrive/deployed gates remain; no production data mutation or deployment.
+- Checks: 74 Node tests and 12 React/WHT tests passed; `npx tsc --noEmit`, focused panel/test ESLint, both API syntax checks and `git diff --check` passed. `npm run build` passed (existing Browserslist/fs.F_OK/bundle-size notices).
+
+
+## 2026-10-14 — Independent review of Tab 4 finance evidence
+
+- Read release plan/ADR/API/migration docs and current code; independently reran the seven Node suites (68 passed), panel/WHT React suites (10 passed), TypeScript, focused ESLint and production build. All passed; existing build notices remain.
+- Used actual Chrome at isolated port 3300, after RJ enabled/authorized Mac browser actions. Verified legacy pack preservation, 2307 link/printed evidence, metadata correction/history, conflict rejection and allocated unlink guard. Only fixture sign-in/financial data used; CUI's own browser remains origin-blocked.
+- Reproduced three P2 defects with isolated migration/HTTP/browser probes; wrote `docs/agent/FINANCE_EVIDENCE_REVIEW_2026-10-14.md` with severity, steps, expected behavior and suggested regressions. Updated known issues/state; Tab 4 retains implementation ownership.
+- `git diff --check` — passed. No application fixes, production/OneDrive mutations or deployment. Real service integration gates remain open; automated suite success does not resolve the additional reproduced defects.
+
+## 2026-10-14 — Tab 4 finance evidence first release (Phases 0–2)
+
+### Completed
+
+- Took RJ’s build handoff; read AGENTS, project state/issues, PRD/architecture, plan and dated audit sources. Consulted local Graphify output (invoice coverage incomplete) and verified current code. Preserved unrelated uncommitted changes.
+- Corrected only reimbursement route/funding helper sections in the checked-in Functions API: line payments, shared transfer/proof semantics, partial/remaining payments and paid history now match the local API. No broad server overwrite or deployment.
+- Added shared invoice Documents with typed multiple links, stable file identity, deterministic concurrent/retry-safe appends, HTTPS/MIME/size validation, role enforcement, revisioned metadata/unlink reasons and immutable history. Retained legacy scan/pack views and source notes; replaced the scan-overwrite upload action. Unique upload names and retained upload metadata permit retry after link failure.
+- Added EWT document/review access: printed certificate base/WHT/period/ATC/description, observed calculation, review flags/states/notes and shared certificate evidence allocations. Kept cash, booked WHT and historical expected/received flags unchanged.
+- Added ADR-0002, schema/API/PRD documentation and migration 001: offline snapshot/manifest/totals/fingerprints, dry-run default, preconditions, idempotent emulator-only apply and compensating metadata rollback. Added isolated in-memory browser preview and excluded test-support utilities from deployment packaging.
+
+### Checked
+
+- `npm ls --depth=0` — passed; no dependency changes/install needed.
+- `node --test server/financeEvidence.test.js server/financeEvidenceUpload.test.js server/reimbursementParity.test.js server/cashAdvanceEditing.test.js server/financeTrace.test.js server/financeTraceRouter.test.js server/financeTracePackaging.test.js` — 68 passed. Both API copies/runtime bundles, authorization, upload validation, retries/concurrent additions, old paid history, shared slip, all four audited printed bases, expected 3,611.58 WHT, migration dry-run/apply/rerun/rollback/preconditions and accounting regressions covered.
+- `CI=true npm test -- --watchAll=false --runInBand src/components/finance/InvoiceDocumentsPanel.test.tsx src/types/Invoice.wht.test.ts` — 10 passed, including legacy availability, read/write roles, upload/link recovery and independent printed certificate amounts.
+- `npx tsc --noEmit` and focused ESLint on new/changed frontend files/tests — passed. `node --check server.js` and `node --check functions/server.js` — passed.
+- `npm run build` — passed on final frontend implementation; existing stale Browserslist, fs.F_OK and large-bundle warnings remain.
+- `git diff --check` — passed.
+
+### Remaining release gates / scope
+
+- Real Firestore emulator unavailable (no working Java runtime/Firebase CLI); transaction/migration fixtures and CLI dry run passed. Authenticated browser/real OneDrive validation pending: existing app redirects to login; isolated fixture navigation on localhost:3300 was blocked by CUI’s origin allowlist. No request for credentials or production mutation.
+- Live deployed endpoint capability inventory and fresh authorized production snapshot reconciliation remain pending before release. No production data, deployment or tax treatment changed.
+- Phases 3–5 remain separate reviewable changes: incoming-payment ledger and received/deposit/clearance dates, outgoing/payroll evidence, missing-support dashboard. First release shares payment slips as evidence only.
+
+
+## 2026-10-14 — Finance supporting-document implementation scope
+
+### Completed
+
+- Read the Finance handoff's full audit report, missing-support CSV sample and audit log; reviewed current project memory, PRD, architecture, Money Trail design and earlier liquidation/reimbursement plan.
+- Verified invoice scan replacement, EWT plain-text reference, cumulative collections updates, existing local reimbursement proof/payment ledger and finance focus-link behavior against current code. Consulted available Graphify map; Collections coverage is incomplete.
+- Created `docs/product/FINANCE_SUPPORT_PLAN.md` with six phases, proposed document/payment models, acceptance examples, migration/rollout safeguards and decisions for RJ. Recommend document handling and EWT first, followed by shared collections payments and broader support review.
+- Documented the checked-in local/Functions reimbursement API disparity as Phase 0 work and a known issue. Audit totals remain attributed dated snapshots; no live reconciliation was performed.
+
+### Verification
+
+- Reviewed the plan against source report and actual UI/API/types in both server copies.
+- `git diff --check` — passed.
+- Documentation-only task: no application tests/build repeated; no app code, schema, database records or deployment changed. Existing unrelated edits preserved. Proposed architecture is not an approved ADR or implemented feature.
+
+
+## 2026-10-06 — Cash Advance request editing
+
+### Completed
+
+- Added Edit, Save changes, and Cancel edit to the shared CA request form. Owners can edit their own pending requests; superadmins can edit approved requests too.
+- Added transactional detail-edit handlers in both local and Cloud Functions APIs. The server derives the total from valid breakdown lines and checks ownership/status before writing.
+- Approved amount edits adjust the remaining balance by the amount difference, retaining liquidation deductions and approval metadata. Approved investment funding entries are refreshed through the existing sync helper.
+- Approval now uses a transaction so a concurrent owner edit cannot overwrite an approval with stale request data. Closed issued amounts remain fixed to protect existing settlements.
+- Updated product requirements, project state, and known issues. Preserved unrelated existing workspace edits.
+
+### Verification
+
+- `node --test server/cashAdvanceEditing.test.js` — passed (14 tests across both API copies).
+- `CI=true npm test -- --watch=false --runInBand src/components/CAFormPage.editing.test.tsx` — passed (3 UI tests: owner save, superadmin approved edit/cancel, ordinary admin restriction).
+- `npx tsc --noEmit` — passed.
+- `npx eslint src/components/CAFormPage.tsx src/components/CAFormPage.editing.test.tsx` — passed.
+- `node --check server.js` and `node --check functions/server.js` — passed.
+- `npm run build` — passed; existing Browserslist, Node deprecation, and large-bundle notices remain.
+- `git diff --check` — passed.
+- No dedicated lint/typecheck package scripts exist; used direct commands. Browser/manual review with actual records was not performed; no deployment or live database writes.
+
+
+
 ## 2026-09-21 — Client-supplied materials Sales scope and heading layout repair
 
 ### Completed

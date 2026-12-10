@@ -24,10 +24,14 @@ import {
   Person as PersonIcon,
   Menu as MenuIcon,
   StickyNote2 as StickyNote2Icon,
+  LockReset as LockResetIcon,
 } from '@mui/icons-material';
 import { useAuth } from '../contexts/AuthContext';
 import WhiteboardDialog from './WhiteboardDialog';
+import ChangePasswordDialog from './ChangePasswordDialog';
 import { useWhiteboardStore } from '../store/whiteboardStore';
+import { whiteboardDueState } from '../types/Whiteboard';
+import { canOpenProjectMonitoring, isStaffRole } from '../utils/projectMonitoringAccess';
 
 // Shown once per browser tab session, right after login — sessionStorage
 // clears itself when the tab/window closes, so it naturally re-shows on the
@@ -42,12 +46,15 @@ interface HeaderProps {
 
 const Header: React.FC<HeaderProps> = ({ onMenuClick }) => {
   const { user, isAuthenticated, logout } = useAuth();
+  const [changePasswordOpen, setChangePasswordOpen] = useState(false);
   const navigate = useNavigate();
   const location = useLocation();
   const isEmployeeWorkspace = location.pathname === '/employee' || location.pathname.startsWith('/employee/');
   const isFinanceWorkspace = location.pathname === '/finance' || location.pathname.startsWith('/finance/');
   const isSalesWorkspace = location.pathname === '/sales' || location.pathname.startsWith('/sales/');
   const isAdminUser = user?.role === 'superadmin' || user?.role === 'admin';
+  // Staff ticked for Project Monitoring switch between Projects and Employee only.
+  const isMonitoringStaff = isStaffRole(user) && canOpenProjectMonitoring(user);
   const workspace = isEmployeeWorkspace ? 'employee' : isFinanceWorkspace ? 'finance' : isSalesWorkspace ? 'sales' : 'projects';
   const [userMenuAnchor, setUserMenuAnchor] = useState<null | HTMLElement>(null);
   const [whiteboardOpen, setWhiteboardOpen] = useState(false);
@@ -55,6 +62,8 @@ const Header: React.FC<HeaderProps> = ({ onMenuClick }) => {
   // the team always sees there's an open item, even with the board closed.
   const fetchWhiteboard = useWhiteboardStore((s) => s.fetchItems);
   const generalPending = useWhiteboardStore((s) => s.items.filter((i) => (i.visibility === 'general' || i.visibility === 'public') && !i.done).length);
+  // Of those, how many are past their due date — turns the badge red.
+  const generalOverdue = useWhiteboardStore((s) => s.items.filter((i) => (i.visibility === 'general' || i.visibility === 'public') && !i.done && whiteboardDueState(i.dueDate) === 'overdue').length);
   useEffect(() => {
     if (isAuthenticated) fetchWhiteboard().catch(() => {});
   }, [isAuthenticated, fetchWhiteboard]);
@@ -105,7 +114,7 @@ const Header: React.FC<HeaderProps> = ({ onMenuClick }) => {
         borderBottom: '1px solid #e0e0e0'
       }}
     >
-      <Toolbar sx={{ minHeight: '80px', px: { xs: 1.5, md: 3 } }}>
+      <Toolbar sx={{ minHeight: '80px', pl: { xs: 'calc(12px + env(safe-area-inset-left))', md: 'calc(24px + env(safe-area-inset-left))' }, pr: { xs: 'calc(12px + env(safe-area-inset-right))', md: 'calc(24px + env(safe-area-inset-right))' }, '@media (max-height: 600px)': { minHeight: '56px' } }}>
         <Box sx={{ display: 'flex', alignItems: 'center', flexGrow: 1, minWidth: 0 }}>
           {isAuthenticated && (
             <IconButton
@@ -121,7 +130,7 @@ const Header: React.FC<HeaderProps> = ({ onMenuClick }) => {
             component="img"
             src="/logo-ioct-only.svg?v=10"
             alt="IOCT Logo"
-            sx={{ height: { xs: 36, md: 48 }, mr: { xs: 1, md: 2 }, flexShrink: 0 }}
+            sx={{ height: { xs: 36, md: 48 }, mr: { xs: 1, md: 2 }, flexShrink: 0, '@media (max-height: 600px)': { height: 36 } }}
           />
           <Typography
             variant="h5"
@@ -143,7 +152,7 @@ const Header: React.FC<HeaderProps> = ({ onMenuClick }) => {
         <Box sx={{ display: 'flex', alignItems: 'center', gap: { xs: 1, md: 2 }, flexShrink: 0 }}>
           {isAuthenticated ? (
             <>
-              {user?.role !== 'tax_filer' && (!isEmployeeWorkspace || isAdminUser) && (
+              {user?.role !== 'tax_filer' && (isMonitoringStaff || !isEmployeeWorkspace || isAdminUser) && (
               <ToggleButtonGroup
                 value={workspace}
                 exclusive
@@ -174,9 +183,9 @@ const Header: React.FC<HeaderProps> = ({ onMenuClick }) => {
                 }}
               >
                 <ToggleButton value="projects">Projects</ToggleButton>
-                <ToggleButton value="sales">Sales</ToggleButton>
-                <ToggleButton value="finance">Finance</ToggleButton>
-                {isAdminUser && <ToggleButton value="employee">Employee</ToggleButton>}
+                {!isMonitoringStaff && <ToggleButton value="sales">Sales</ToggleButton>}
+                {!isMonitoringStaff && <ToggleButton value="finance">Finance</ToggleButton>}
+                {(isAdminUser || isMonitoringStaff) && <ToggleButton value="employee">Employee</ToggleButton>}
               </ToggleButtonGroup>
               )}
 
@@ -194,10 +203,12 @@ const Header: React.FC<HeaderProps> = ({ onMenuClick }) => {
 
               <IconButton
                 onClick={() => setWhiteboardOpen(true)}
-                title={generalPending ? `Whiteboard — ${generalPending} pending general update${generalPending === 1 ? '' : 's'}` : 'Whiteboard — notes, to-dos & updates'}
+                title={generalPending
+                  ? `Whiteboard — ${generalPending} pending${generalOverdue ? `, ${generalOverdue} overdue` : ''}`
+                  : 'Whiteboard — notes, to-dos & updates'}
                 sx={{ color: '#2c5aa0' }}
               >
-                <Badge badgeContent={generalPending} color="warning" max={99}>
+                <Badge badgeContent={generalPending} color={generalOverdue ? 'error' : 'warning'} max={99}>
                   <StickyNote2Icon />
                 </Badge>
               </IconButton>
@@ -237,6 +248,12 @@ const Header: React.FC<HeaderProps> = ({ onMenuClick }) => {
                   </ListItemIcon>
                   <ListItemText primary="Employee Portal (DTR)" />
                 </MenuItem>
+                <MenuItem onClick={() => { handleUserMenuClose(); setChangePasswordOpen(true); }}>
+                  <ListItemIcon>
+                    <LockResetIcon fontSize="small" />
+                  </ListItemIcon>
+                  <ListItemText primary="Change password" />
+                </MenuItem>
                 <MenuItem onClick={handleLogout}>
                   <ListItemIcon>
                     <LogoutIcon fontSize="small" />
@@ -244,6 +261,7 @@ const Header: React.FC<HeaderProps> = ({ onMenuClick }) => {
                   <ListItemText primary="Logout" />
                 </MenuItem>
               </Menu>
+              <ChangePasswordDialog open={changePasswordOpen} onClose={() => setChangePasswordOpen(false)} />
             </>
           ) : (
             <Button

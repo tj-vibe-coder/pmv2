@@ -41,10 +41,13 @@ import {
   Build as BuildIcon,
   Backup as BackupIcon,
   AutoAwesome as AutoAwesomeIcon,
+  FactCheck as ActivityIcon,
 } from '@mui/icons-material';
 import FinanceNavList from './finance/FinanceNavList';
 import SalesNavList from './sales/SalesNavList';
 import EmployeeNavList from './employee/EmployeeNavList';
+import { canOpenProjectMonitoring, isStaffRole } from '../utils/projectMonitoringAccess';
+import { ANALYTICS_ENABLED } from '../config/features';
 
 const SIDEBAR_WIDTH = 280;
 const SIDEBAR_COLLAPSED_WIDTH = 68;
@@ -67,6 +70,8 @@ const Sidebar: React.FC<SidebarProps> = ({ mobileOpen = false, onMobileClose }) 
   const location = useLocation();
   const { user } = useAuth();
   const isAdminUser = user?.role === 'superadmin' || user?.role === 'admin';
+  // Staff ticked for Project Monitoring keep their Employee menu (it links to the project list).
+  const isMonitoringStaff = isStaffRole(user) && canOpenProjectMonitoring(user);
   const isEmployeeWorkspace = location.pathname === '/employee' || location.pathname.startsWith('/employee/');
   const isFinanceWorkspace = user?.role === 'tax_filer' || location.pathname === '/finance' || location.pathname.startsWith('/finance/');
   const isSalesWorkspace = location.pathname === '/sales' || location.pathname.startsWith('/sales/');
@@ -133,7 +138,8 @@ const Sidebar: React.FC<SidebarProps> = ({ mobileOpen = false, onMobileClose }) 
       onMouseEnter={isMobile ? undefined : () => setIsHovered(true)}
       onMouseLeave={isMobile ? undefined : () => setIsHovered(false)}
       sx={{
-        width: isMobile ? 0 : (isExpanded ? SIDEBAR_WIDTH : SIDEBAR_COLLAPSED_WIDTH),
+        // viewport-fit=cover: the drawer sits at the screen edge, so add the notch inset to its width.
+        width: isMobile ? 0 : `calc(${isExpanded ? SIDEBAR_WIDTH : SIDEBAR_COLLAPSED_WIDTH}px + env(safe-area-inset-left))`,
         flexShrink: 0,
         whiteSpace: 'nowrap',
         transition: theme.transitions.create('width', {
@@ -141,7 +147,9 @@ const Sidebar: React.FC<SidebarProps> = ({ mobileOpen = false, onMobileClose }) 
           duration: theme.transitions.duration.leavingScreen,
         }),
         '& .MuiDrawer-paper': {
-          width: isExpanded ? SIDEBAR_WIDTH : SIDEBAR_COLLAPSED_WIDTH,
+          width: `calc(${isExpanded ? SIDEBAR_WIDTH : SIDEBAR_COLLAPSED_WIDTH}px + env(safe-area-inset-left))`,
+          boxSizing: 'border-box',
+          paddingLeft: 'env(safe-area-inset-left)',
           transition: theme.transitions.create('width', {
             easing: theme.transitions.easing.sharp,
             duration: theme.transitions.duration.leavingScreen,
@@ -149,6 +157,13 @@ const Sidebar: React.FC<SidebarProps> = ({ mobileOpen = false, onMobileClose }) 
           overflowX: 'hidden',
           top: isMobile ? 0 : '80px',
           height: isMobile ? '100%' : 'calc(100vh - 80px)',
+          // Short screens (phone in landscape): the header shrinks to 56px, so sit
+          // flush under it, and scroll the whole drawer as one list instead of
+          // squeezing the menu into a one-item window.
+          '@media (max-height: 600px)': {
+            overflowY: 'auto',
+            ...(isMobile ? {} : { top: '56px', height: 'calc(100vh - 56px)' }),
+          },
           backgroundColor: theme.palette.primary.main,
           color: 'white',
           borderRight: 'none',
@@ -184,7 +199,7 @@ const Sidebar: React.FC<SidebarProps> = ({ mobileOpen = false, onMobileClose }) 
           toggle, which is hidden on small screens — so surface it in the drawer.
           Admins also get it inside the employee workspace (+ an Employee option)
           so they can reach and leave their own portal on a phone. */}
-      {isMobile && user?.role !== 'tax_filer' && (!isEmployeeWorkspace || isAdminUser) && (
+      {isMobile && user?.role !== 'tax_filer' && (isMonitoringStaff || !isEmployeeWorkspace || isAdminUser) && (
         <Box sx={{ px: 2, pb: 1.5 }}>
           <ToggleButtonGroup
             value={isEmployeeWorkspace ? 'employee' : isFinanceWorkspace ? 'finance' : isSalesWorkspace ? 'sales' : 'projects'}
@@ -216,17 +231,17 @@ const Sidebar: React.FC<SidebarProps> = ({ mobileOpen = false, onMobileClose }) 
             }}
           >
             <ToggleButton value="projects">Projects</ToggleButton>
-            <ToggleButton value="sales">Sales</ToggleButton>
-            <ToggleButton value="finance">Finance</ToggleButton>
-            {isAdminUser && <ToggleButton value="employee">Employee</ToggleButton>}
+            {!isMonitoringStaff && <ToggleButton value="sales">Sales</ToggleButton>}
+            {!isMonitoringStaff && <ToggleButton value="finance">Finance</ToggleButton>}
+            {(isAdminUser || isMonitoringStaff) && <ToggleButton value="employee">Employee</ToggleButton>}
           </ToggleButtonGroup>
         </Box>
       )}
 
       <Divider sx={{ borderColor: 'rgba(255,255,255,0.2)', mx: isExpanded ? 2 : 1 }} />
 
-      <Box sx={{ flexGrow: 1, mt: 1, overflowY: 'auto', overflowX: 'hidden' }}>
-        {isEmployeeWorkspace ? (
+      <Box sx={{ flexGrow: 1, mt: 1, overflowY: 'auto', overflowX: 'hidden', '@media (max-height: 600px)': { flexGrow: 0, flexShrink: 0, overflowY: 'visible' } }}>
+        {isEmployeeWorkspace || isMonitoringStaff ? (
           <EmployeeNavList isExpanded={isExpanded} navBtnSx={navBtnSx} iconSx={iconSx} />
         ) : isFinanceWorkspace ? (
           <FinanceNavList isExpanded={isExpanded} navBtnSx={navBtnSx} iconSx={iconSx} />
@@ -282,30 +297,57 @@ const Sidebar: React.FC<SidebarProps> = ({ mobileOpen = false, onMobileClose }) 
           </ListItem>
 
           {/* Projects Analytics Studio (Data Formulator) */}
+          {ANALYTICS_ENABLED && (
+            <ListItem disablePadding sx={{ mb: 0.5 }}>
+              <Tooltip title={isExpanded ? '' : 'Projects Analytics'} placement="right" arrow>
+                <ListItemButton
+                  selected={
+                    location.pathname === '/projects/analytics' ||
+                    location.pathname === '/analytics/projects' ||
+                    location.pathname === '/analytics/studio' ||
+                    location.pathname === '/analytics'
+                  }
+                  onClick={() => navigate('/projects/analytics')}
+                  sx={navBtnSx(
+                    location.pathname === '/projects/analytics' ||
+                    location.pathname === '/analytics/projects' ||
+                    location.pathname === '/analytics/studio' ||
+                    location.pathname === '/analytics'
+                  )}
+                >
+                  <ListItemIcon sx={iconSx()}>
+                    <AutoAwesomeIcon />
+                  </ListItemIcon>
+                  {isExpanded && (
+                    <ListItemText
+                      primary="Projects Analytics"
+                      secondary="Visual charts & formulation"
+                      secondaryTypographyProps={{ color: 'rgba(255,255,255,0.7)', fontSize: '0.75rem' }}
+                      sx={{ color: 'white' }}
+                    />
+                  )}
+                </ListItemButton>
+              </Tooltip>
+            </ListItem>
+          )}
+
+
+
+          {/* Project Activity — action items, updates and logged emails */}
           <ListItem disablePadding sx={{ mb: 0.5 }}>
-            <Tooltip title={isExpanded ? '' : 'Projects Analytics'} placement="right" arrow>
+            <Tooltip title={isExpanded ? '' : 'Project Activity'} placement="right" arrow>
               <ListItemButton
-                selected={
-                  location.pathname === '/projects/analytics' ||
-                  location.pathname === '/analytics/projects' ||
-                  location.pathname === '/analytics/studio' ||
-                  location.pathname === '/analytics'
-                }
-                onClick={() => navigate('/projects/analytics')}
-                sx={navBtnSx(
-                  location.pathname === '/projects/analytics' ||
-                  location.pathname === '/analytics/projects' ||
-                  location.pathname === '/analytics/studio' ||
-                  location.pathname === '/analytics'
-                )}
+                selected={location.pathname === '/projects/activity'}
+                onClick={() => navigate('/projects/activity')}
+                sx={navBtnSx(location.pathname === '/projects/activity')}
               >
                 <ListItemIcon sx={iconSx()}>
-                  <AutoAwesomeIcon />
+                  <ActivityIcon />
                 </ListItemIcon>
                 {isExpanded && (
                   <ListItemText
-                    primary="Projects Analytics"
-                    secondary="Visual charts & formulation"
+                    primary="Project Activity"
+                    secondary="Action items, updates & emails"
                     secondaryTypographyProps={{ color: 'rgba(255,255,255,0.7)', fontSize: '0.75rem' }}
                     sx={{ color: 'white' }}
                   />
@@ -313,8 +355,6 @@ const Sidebar: React.FC<SidebarProps> = ({ mobileOpen = false, onMobileClose }) 
               </ListItemButton>
             </Tooltip>
           </ListItem>
-
-
 
           {/* Clients */}
           <ListItem disablePadding sx={{ mb: 0.5 }}>

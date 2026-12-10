@@ -6,6 +6,7 @@ import {
   Card,
   CardContent,
   FormControl,
+  FormHelperText,
   InputLabel,
   Select,
   MenuItem,
@@ -39,6 +40,7 @@ import {
   Link,
   Tooltip as MuiTooltip,
   Stack,
+  useMediaQuery,
 } from '@mui/material';
 import Grid from '@mui/material/Grid';
 import {
@@ -64,7 +66,7 @@ import { useQuotationStore } from '../store/quotationStore';
 import { PURCHASE_ORDERS_STORAGE_KEY, type PurchaseOrder, type PurchaseOrderItem } from './PurchaseOrderPage';
 import { API_BASE } from '../config/api';
 import { PROJECT_EXPENSE_CATEGORIES, OVERHEAD_CATEGORIES, INVOICE_TYPES, INVESTORS, type FundingSource } from '../data/financeCategories';
-import { parseReceipt, detectCropFromServer } from '../services/receiptParseService';
+import { parseReceipt } from '../services/receiptParseService';
 import {
   checkDuplicates,
   computeImageHash,
@@ -79,13 +81,14 @@ import {
   RECEIPT_FILE_ACCEPT,
   validateReceiptFile,
 } from '../utils/receipts/receiptFile';
-import { detectReceiptQuad } from '../utils/receipts/autoCrop';
+import { suggestReceiptCrop } from '../services/receiptCropService';
 import { perspectiveCropToBlob, type Quad } from '../utils/receipts/perspectiveCrop';
 import ReceiptCropper from './ReceiptCropper';
 import ReceiptViewer from './ReceiptViewer';
 import ScanBatch from './ScanBatch';
 import ScanWithPhoneButton from './ScanWithPhoneButton';
 import { useAuth } from '../contexts/AuthContext';
+import RecurringExpensesTray from './finance/RecurringExpensesTray';
 import { getDriveItemThumbnailUrl, fetchDriveItemBlob, deleteDriveItem, replaceDriveItemContent } from '../services/onedriveFolderService';
 import MoneyTrailButton from './finance/MoneyTrailButton';
 import { useFinanceRowFocus } from '../hooks/useFinanceRowFocus';
@@ -144,7 +147,7 @@ export interface ProjectExpense {
    *  join wouldn't resolve for other employees' liquidation-sourced rows. */
   liquidationFiledBy?: string;
   liquidationFiledAt?: string;
-  sourceType?: 'manual' | 'receipt_scan' | 'po_sync' | 'liquidation_sync' | 'migrated';
+  sourceType?: 'manual' | 'receipt_scan' | 'po_sync' | 'liquidation_sync' | 'migrated' | 'recurring';
   sourceCaId?: string;
   supplier?: string;
   invoiceNo?: string;
@@ -232,6 +235,8 @@ const ExpenseMonitoring: React.FC = () => {
   const [sortKey, setSortKey] = useState<'date' | 'project' | 'category' | 'description' | 'amount'>('date');
   const [sortDir, setSortDir] = useState<'asc' | 'desc'>('desc');
   const [page, setPage] = useState(0);
+  // Portrait phones (< 600 px): expenses show as cards and the form dialogs go full-screen.
+  const isPhone = useMediaQuery('(max-width:599.95px)');
   const [rowsPerPage, setRowsPerPage] = useState(50);
   const [loading, setLoading] = useState(true);
   const [addExpenseOpen, setAddExpenseOpen] = useState(false);
@@ -250,7 +255,7 @@ const ExpenseMonitoring: React.FC = () => {
   const [expenseInvoiceType, setExpenseInvoiceType] = useState('');
   const [expenseVat, setExpenseVat] = useState('');
   const [expenseTin, setExpenseTin] = useState('');
-  const [expenseFundingType, setExpenseFundingType] = useState<'corporate_bank' | 'investor_outofpocket'>('corporate_bank');
+  const [expenseFundingType, setExpenseFundingType] = useState<'corporate_bank' | 'corporate_card' | 'investor_outofpocket'>('corporate_bank');
   const [expenseFundingInvestor, setExpenseFundingInvestor] = useState('');
   const [expenseLinkedInvestments, setExpenseLinkedInvestments] = useState<{ id: string; date: string; category: string; description: string; amount: number }[]>([]);
   const [expenseLinkedInvestmentId, setExpenseLinkedInvestmentId] = useState('');
@@ -837,8 +842,9 @@ const ExpenseMonitoring: React.FC = () => {
 
   // Sync-sourced rows are managed by their origin job (PO/liquidation/payroll sync) —
   // editing or moving them here would be overwritten or double-counted on re-sync.
+  // Recurring postings are written once and never re-synced, so they stay editable.
   const isUserManagedRow = (e: ProjectExpense) =>
-    !e.sourceType || e.sourceType === 'manual' || e.sourceType === 'receipt_scan' || e.sourceType === 'migrated';
+    !e.sourceType || e.sourceType === 'manual' || e.sourceType === 'receipt_scan' || e.sourceType === 'migrated' || e.sourceType === 'recurring';
 
   const openEditDialog = (expense: ProjectExpense) => {
     setEditError('');
@@ -1260,18 +1266,7 @@ const ExpenseMonitoring: React.FC = () => {
         return;
       }
       const safeFile = await convertHeicToJpeg(file);
-      let detected = await detectReceiptQuad(safeFile);
-      if (!detected) {
-        try {
-          const imageBase64 = await blobToBase64(safeFile);
-          detected = await detectCropFromServer(imageBase64, safeFile.type || 'image/jpeg');
-        } catch {
-          // best-effort — fall through to the default quad
-        }
-      }
-      const quad: Quad = detected ?? [
-        { x: 0.12, y: 0.14 }, { x: 0.88, y: 0.14 }, { x: 0.88, y: 0.86 }, { x: 0.12, y: 0.86 },
-      ];
+      const quad = await suggestReceiptCrop(safeFile);
       if (selectionGen !== scanGenRef.current) return;
       setEdit(safeFile, quad);
     } catch (err) {
@@ -1392,9 +1387,9 @@ const ExpenseMonitoring: React.FC = () => {
           ...(expenseInvoiceType ? { invoiceType: expenseInvoiceType } : {}),
           ...(expenseVat && !isNaN(Number(expenseVat)) ? { vat: Number(expenseVat) } : {}),
           ...(expenseTin.trim() ? { tin: expenseTin.trim() } : {}),
-          ...(expenseFundingType === 'investor_outofpocket' && expenseFundingInvestor
-            ? { fundingSource: { type: 'investor_outofpocket', investor: expenseFundingInvestor, ...(expenseLinkedInvestmentId ? { linkedInvestmentId: expenseLinkedInvestmentId } : {}) } }
-            : {}),
+          fundingSource: expenseFundingType === 'investor_outofpocket'
+            ? { type: 'investor_outofpocket', treatment: 'equity_contribution', investor: expenseFundingInvestor, ...(expenseLinkedInvestmentId ? { linkedInvestmentId: expenseLinkedInvestmentId } : {}) }
+            : { type: 'corporate_bank', treatment: 'company_funded', paidVia: expenseFundingType === 'corporate_card' ? 'corporate_card' : 'bank' },
           ...(typeof expenseDeductible === 'boolean' ? { deductible: expenseDeductible } : {}),
           ...(expenseDeductibleReason ? { deductibleReason: expenseDeductibleReason } : {}),
           ...(receiptRef ? { receiptRef } : {}),
@@ -1686,6 +1681,10 @@ const ExpenseMonitoring: React.FC = () => {
         </Grid>
       </Grid>
 
+      {(user?.role === 'admin' || user?.role === 'superadmin') && (
+        <RecurringExpensesTray onPosted={() => { fetchExpenses(); }} />
+      )}
+
       {/* Charts Row */}
       <Grid container spacing={1.5} sx={{ mb: 2 }}>
         {/* Expense Distribution Pie Chart */}
@@ -1699,7 +1698,8 @@ const ExpenseMonitoring: React.FC = () => {
             <Typography variant="h6" sx={{ mb: 2, fontWeight: 600, color: NET_PACIFIC_COLORS.primary }}>
               Expense Distribution by Project
             </Typography>
-            <ResponsiveContainer width="100%" height={300}>
+            {/* Phones: taller chart + auto-height legend, so many project names wrap inside the card instead of spilling out */}
+            <ResponsiveContainer width="100%" height={isPhone ? 440 : 300}>
               <PieChart>
                 <Pie
                   data={pieChartData.map((item, index) => ({
@@ -1741,7 +1741,7 @@ const ExpenseMonitoring: React.FC = () => {
                 />
                 <Legend 
                   verticalAlign="bottom" 
-                  height={24}
+                  height={isPhone ? undefined : 24}
                   iconType="circle"
                   wrapperStyle={{
                     paddingTop: '10px',
@@ -1868,6 +1868,175 @@ const ExpenseMonitoring: React.FC = () => {
       <Card>
         <CardContent>
           <Typography variant="h6" gutterBottom>Recent Expenses</Typography>
+          {isPhone ? (
+            <Box sx={{ display: 'flex', flexDirection: 'column', gap: 1 }}>
+              <Box sx={{ display: 'flex', alignItems: 'center', gap: 0.75, flexWrap: 'wrap' }}>
+                <Typography variant="caption" color="text.secondary">Sort</Typography>
+                {([['date', 'Date'], ['amount', 'Amount'], ['project', 'Project'], ['category', 'Category']] as const).map(([k, label]) => (
+                  <Button key={k} size="small" variant={sortKey === k ? 'contained' : 'outlined'} onClick={() => handleSort(k)} sx={{ minWidth: 0 }}>
+                    {label}{sortKey === k ? (sortDir === 'asc' ? ' ↑' : ' ↓') : ''}
+                  </Button>
+                ))}
+              </Box>
+              {tableRows.length === 0 && (
+                <Typography variant="body2" color="text.secondary" sx={{ py: 3, textAlign: 'center' }}>
+                  {selectedYear === 0
+                    ? 'No expenses yet. Use the Add Expense button to add an expense.'
+                    : `No expenses in ${selectedYear}. Use the Add Expense button to add an expense.`}
+                </Typography>
+              )}
+              {tableRows
+                .slice(page * rowsPerPage, page * rowsPerPage + rowsPerPage)
+                .map((expense) => {
+                  const project = expense.scope === 'project' ? allProjects.find((p) => String(p.id) === String(expense.projectId)) : undefined;
+                  const projectNo = project?.project_no || String(project?.item_no ?? project?.id ?? '');
+                  const poNumber = project?.po_number
+                    ? (project.with_acti ? `${project.po_number} (to ACTI)` : project.po_number)
+                    : '';
+                  const origin = expenseOrigin(expense);
+                  const rowToken = financeFocusToken(origin);
+                  const linkedOrigins = linkedOriginsForExpense(expense);
+                  const focused = financeFocus.isFocused(origin);
+                  return (
+                    <Paper
+                      key={`${expense.scope}-${expense.id}`}
+                      variant="outlined"
+                      ref={(element: HTMLDivElement | null) => {
+                        if (element) financeRowRefs.current.set(rowToken, element as unknown as HTMLTableRowElement);
+                        else financeRowRefs.current.delete(rowToken);
+                      }}
+                      aria-current={focused ? 'true' : undefined}
+                      sx={{ p: 1.25, ...(focused ? { bgcolor: 'rgba(44,90,160,0.14)', outline: '2px solid', outlineColor: 'primary.main', outlineOffset: '-2px' } : {}) }}
+                    >
+                      <Box sx={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 1 }}>
+                        <Typography variant="caption" sx={{ fontWeight: 600 }}>{expense.date}</Typography>
+                        <Chip
+                          size="small"
+                          label={
+                            expense.sourceType === 'po_sync' ? 'PO' :
+                            expense.sourceType === 'liquidation_sync' ? 'Liquidation' :
+                            expense.sourceType === 'migrated' ? 'Migrated' :
+                            expense.sourceType === 'receipt_scan' ? 'Scan' :
+                              expense.sourceType === 'recurring' ? 'Recurring' : 'Manual'
+                          }
+                          color={
+                            expense.sourceType === 'po_sync' ? 'primary' :
+                            expense.sourceType === 'liquidation_sync' ? 'warning' : 'default'
+                          }
+                        />
+                      </Box>
+                      <Typography variant="body2" sx={{ fontWeight: 600, mt: 0.5, overflowWrap: 'anywhere' }}>{expense.description || '—'}</Typography>
+                      {expense.sourceType === 'liquidation_sync' && (expense.liquidationFiledBy || expense.liquidationFiledAt) && (
+                        <Typography variant="caption" color="text.secondary" display="block">
+                          Filed by {expense.liquidationFiledBy || 'unknown'}{expense.liquidationFiledAt ? ` on ${expense.liquidationFiledAt}` : ''}
+                        </Typography>
+                      )}
+                      <Box sx={{ display: 'flex', alignItems: 'flex-end', justifyContent: 'space-between', gap: 1, mt: 0.5 }}>
+                        <Box sx={{ minWidth: 0 }}>
+                          <Box sx={{ display: 'flex', alignItems: 'center', gap: 0.75, flexWrap: 'wrap' }}>
+                            {expense.scope === 'overhead'
+                              ? <Chip size="small" label="Overhead" variant="outlined" color="secondary" />
+                              : <Typography variant="caption" color="text.secondary" sx={{ overflowWrap: 'anywhere' }}>{expense.projectName}</Typography>}
+                            {expense.category && <Chip size="small" label={expense.category} variant="outlined" sx={{ height: 20, '& .MuiChip-label': { px: 0.75, fontSize: '0.7rem' } }} />}
+                          </Box>
+                          {expense.scope !== 'overhead' && (projectNo || poNumber) && (
+                            <Typography variant="caption" color="text.secondary" sx={{ display: 'block' }}>
+                              {[projectNo && `Project ${projectNo}`, poNumber && `PO ${poNumber}`].filter(Boolean).join(' · ')}
+                            </Typography>
+                          )}
+                          {expense.remarks && <Typography variant="caption" color="text.secondary" sx={{ display: 'block' }}>{expense.remarks}</Typography>}
+                        </Box>
+                        <Typography variant="body1" sx={{ fontFamily: 'monospace', fontWeight: 700, whiteSpace: 'nowrap' }}>{formatCurrency(expense.amount)}</Typography>
+                      </Box>
+                      <Box sx={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 1, mt: 0.75 }}>
+                        <Select
+                          size="small"
+                          variant="standard"
+                          disableUnderline
+                          value={expense.deductible === true ? 'yes' : expense.deductible === false ? 'no' : 'unmarked'}
+                          disabled={savingDeductibleId === expense.id}
+                          onChange={(e) => {
+                            const v = e.target.value;
+                            setExpenseDeductibleFlag(expense, v === 'yes' ? true : v === 'no' ? false : null);
+                          }}
+                          sx={{
+                            fontSize: '0.8rem',
+                            color: expense.deductible === true ? 'success.main' : expense.deductible === false ? 'error.main' : 'text.secondary',
+                          }}
+                        >
+                          <MenuItem value="unmarked">Unmarked</MenuItem>
+                          <MenuItem value="yes">Deductible</MenuItem>
+                          <MenuItem value="no">Non-deductible</MenuItem>
+                        </Select>
+                        {expense.receiptRef?.oneDriveId && thumbs[expense.receiptRef.oneDriveId] ? (
+                          <Box
+                            component="img"
+                            src={thumbs[expense.receiptRef.oneDriveId]}
+                            alt="receipt"
+                            onClick={() => openReceiptViewer(expense)}
+                            onError={() => setThumbs((prev) => { const next = { ...prev }; delete next[expense.receiptRef!.oneDriveId]; return next; })}
+                            sx={{ width: 44, height: 44, objectFit: 'cover', borderRadius: 1, border: '1px solid', borderColor: 'divider', cursor: 'pointer' }}
+                          />
+                        ) : expense.receiptRef?.webUrl ? (
+                          <Link component="button" type="button" onClick={() => openReceiptViewer(expense)} sx={{ display: 'inline-flex', alignItems: 'center', gap: 0.5, whiteSpace: 'nowrap' }}>
+                            <OpenInNewIcon fontSize="inherit" /> Receipt
+                          </Link>
+                        ) : (
+                          <Typography variant="caption" color="text.secondary">No receipt</Typography>
+                        )}
+                      </Box>
+                      {(expense.fundingSource?.type === 'investor_outofpocket' && expense.fundingSource.investor?.trim()) || expense.fundingSource?.paidVia === 'corporate_card' || linkedOrigins.some((l) => l.type !== 'investment') ? (
+                        <Box sx={{ display: 'flex', alignItems: 'center', gap: 0.5, flexWrap: 'wrap', mt: 0.75 }}>
+                          {expense.fundingSource?.paidVia === 'corporate_card' && (
+                            <Chip size="small" variant="outlined" label="Corporate card" />
+                          )}
+                          {expense.fundingSource?.type === 'investor_outofpocket' && expense.fundingSource.investor?.trim() && (
+                            <Chip
+                              size="small" variant="outlined" color="info" icon={<InvestorLinkIcon fontSize="small" />}
+                              label={expense.fundingSource.investor}
+                              onClick={() => {
+                                const investmentOrigin = linkedOrigins.find((linked) => linked.type === 'investment');
+                                if (investmentOrigin) navigate(financeFocusUrl(investmentOrigin, `${location.pathname}${location.search}`));
+                              }}
+                              sx={{ cursor: 'pointer' }}
+                            />
+                          )}
+                          {linkedOrigins.filter((linked) => linked.type !== 'investment').map((linked) => (
+                            <Chip
+                              key={financeFocusToken(linked)}
+                              size="small" variant="outlined"
+                              color={linked.type === 'liquidation' ? 'warning' : 'primary'}
+                              label={linked.type === 'liquidation' ? 'Open liquidation' : 'Open cash advance'}
+                              onClick={() => navigate(financeFocusUrl(linked, `${location.pathname}${location.search}`))}
+                              sx={{ cursor: 'pointer' }}
+                            />
+                          ))}
+                        </Box>
+                      ) : null}
+                      <Box sx={{ display: 'flex', alignItems: 'center', flexWrap: 'wrap', gap: 0.25, mt: 0.5, mx: -0.5 }}>
+                        {!expense.receiptRef?.webUrl && (
+                          <IconButton onClick={() => openAttachReceipt(expense)} title="Attach receipt photo" color="primary" disabled={attachingReceiptId === expense.id}>
+                            {attachingReceiptId === expense.id ? <CircularProgress size={16} /> : <AddAPhotoIcon fontSize="small" />}
+                          </IconButton>
+                        )}
+                        {isUserManagedRow(expense) && (
+                          <IconButton onClick={() => openEditDialog(expense)} title="Edit expense" color="primary"><EditIcon fontSize="small" /></IconButton>
+                        )}
+                        {isUserManagedRow(expense) && (
+                          <IconButton onClick={() => openMoveDialog(expense)} title={expense.scope === 'overhead' ? 'Move to a project' : 'Move to overhead'} color="primary"><MoveIcon fontSize="small" /></IconButton>
+                        )}
+                        {user?.role === 'superadmin' && (expense.sourceType === 'manual' || expense.sourceType === 'receipt_scan') && (
+                          <IconButton onClick={() => openPromoteDialog(expense)} title="Promote to employee liquidation" color="primary"><PromoteIcon fontSize="small" /></IconButton>
+                        )}
+                        <MoneyTrailButton origin={origin} compact onResolved={() => { void fetchExpenses(); }} />
+                        <Box sx={{ flex: 1 }} />
+                        <IconButton onClick={() => handleDeleteExpense(expense)} title="Delete expense" color="error"><DeleteIcon fontSize="small" /></IconButton>
+                      </Box>
+                    </Paper>
+                  );
+                })}
+            </Box>
+          ) : (
           <TableContainer>
             <Table size="small">
               <TableHead>
@@ -1989,15 +2158,19 @@ const ExpenseMonitoring: React.FC = () => {
                               expense.sourceType === 'po_sync' ? 'PO' :
                               expense.sourceType === 'liquidation_sync' ? 'Liquidation' :
                               expense.sourceType === 'migrated' ? 'Migrated' :
-                              expense.sourceType === 'receipt_scan' ? 'Scan' : 'Manual'
+                              expense.sourceType === 'receipt_scan' ? 'Scan' :
+                              expense.sourceType === 'recurring' ? 'Recurring' : 'Manual'
                             }
                             color={
                               expense.sourceType === 'po_sync' ? 'primary' :
                               expense.sourceType === 'liquidation_sync' ? 'warning' : 'default'
                             }
                           />
+                          {expense.fundingSource?.paidVia === 'corporate_card' && (
+                            <Chip size="small" variant="outlined" label="Corporate card" />
+                          )}
                           {expense.fundingSource?.type === 'investor_outofpocket' && expense.fundingSource.investor?.trim() && (
-                            <MuiTooltip title={`Funded out-of-pocket by ${expense.fundingSource.investor} — linked in Investment Tracker`}>
+                            <MuiTooltip title={`${expense.fundingSource.investor}'s own money, counted as capital in the Investment Tracker`}>
                               <Chip
                                 size="small"
                                 variant="outlined"
@@ -2069,6 +2242,7 @@ const ExpenseMonitoring: React.FC = () => {
               </TableBody>
             </Table>
           </TableContainer>
+          )}
           <TablePagination
             component="div"
             count={tableRows.length}
@@ -2082,7 +2256,7 @@ const ExpenseMonitoring: React.FC = () => {
       </Card>
 
       {/* Add Expense Dialog */}
-      <Dialog open={addExpenseOpen} onClose={() => setAddExpenseOpen(false)} maxWidth="sm" fullWidth>
+      <Dialog open={addExpenseOpen} onClose={() => setAddExpenseOpen(false)} maxWidth="sm" fullWidth fullScreen={isPhone}>
         <DialogTitle>Add New Expense</DialogTitle>
         <DialogContent>
           <Box sx={{ pt: 2 }}>
@@ -2182,19 +2356,28 @@ const ExpenseMonitoring: React.FC = () => {
                       <MenuItem key={cat} value={cat}>{cat}</MenuItem>
                     ))}
                   </Select>
+                  {expenseCategory === 'Taxes & Licenses' && (
+                    <FormHelperText>For BIR percentage tax, put 2551Q in the description. Don't record 1601-C or 0619-E remittances as expenses.</FormHelperText>
+                  )}
                 </FormControl>
               </Grid>
               <Grid size={{ xs: expenseFundingType === 'investor_outofpocket' ? 6 : 12 }}>
                 <FormControl fullWidth size="small">
-                  <InputLabel>Paid From</InputLabel>
+                  <InputLabel>Paid By</InputLabel>
                   <Select
-                    label="Paid From"
+                    label="Paid By"
                     value={expenseFundingType}
-                    onChange={(e) => { setExpenseFundingType(e.target.value as 'corporate_bank' | 'investor_outofpocket'); if (e.target.value !== 'investor_outofpocket') setExpenseFundingInvestor(''); }}
+                    onChange={(e) => { setExpenseFundingType(e.target.value as 'corporate_bank' | 'corporate_card' | 'investor_outofpocket'); if (e.target.value !== 'investor_outofpocket') setExpenseFundingInvestor(''); }}
                   >
-                    <MenuItem value="corporate_bank">Corporate Bank Account</MenuItem>
-                    <MenuItem value="investor_outofpocket">Investor (Out-of-Pocket)</MenuItem>
+                    <MenuItem value="corporate_bank">IOCT bank account</MenuItem>
+                    <MenuItem value="corporate_card">IOCT corporate card</MenuItem>
+                    <MenuItem value="investor_outofpocket">Owner's own money (capital)</MenuItem>
                   </Select>
+                  <FormHelperText>
+                    {expenseFundingType === 'investor_outofpocket'
+                      ? 'Counts as capital in the Investment Tracker. Never repaid.'
+                      : 'Paid with your own card or PayLater and want it back? Add it to your liquidation instead.'}
+                  </FormHelperText>
                 </FormControl>
               </Grid>
               {expenseFundingType === 'investor_outofpocket' && (
@@ -2324,7 +2507,7 @@ const ExpenseMonitoring: React.FC = () => {
           Each receipt gets its own Project picker in review, so one batch can mix
           receipts from different projects — it defaults to whatever project (if any)
           is already selected in the Add Expense dialog above. */}
-      <Dialog open={scanBatchOpen} onClose={() => setScanBatchOpen(false)} maxWidth="sm" fullWidth>
+      <Dialog open={scanBatchOpen} onClose={() => setScanBatchOpen(false)} maxWidth="sm" fullWidth fullScreen={isPhone}>
         <DialogTitle>Scan Multiple Receipts</DialogTitle>
         <DialogContent>
           {scanBatchOpen && (() => {
@@ -2422,7 +2605,7 @@ const ExpenseMonitoring: React.FC = () => {
       </Dialog>
 
       {/* View expenses per project dialog */}
-      <Dialog open={!!expensesDialogProject} onClose={() => setExpensesDialogProject(null)} maxWidth="sm" fullWidth>
+      <Dialog open={!!expensesDialogProject} onClose={() => setExpensesDialogProject(null)} maxWidth="sm" fullWidth fullScreen={isPhone}>
         <DialogTitle sx={{ borderBottom: '1px solid #e2e8f0', pb: 1 }}>
           Expenses – {expensesDialogProject?.project_name}
         </DialogTitle>
@@ -2490,7 +2673,7 @@ const ExpenseMonitoring: React.FC = () => {
       </Dialog>
 
       {/* Edit an existing expense row (scope-aware PATCH) */}
-      <Dialog open={!!editExpense} onClose={() => !savingEdit && setEditExpense(null)} maxWidth="sm" fullWidth>
+      <Dialog open={!!editExpense} onClose={() => !savingEdit && setEditExpense(null)} maxWidth="sm" fullWidth fullScreen={isPhone}>
         <DialogTitle>
           Edit {editExpense?.scope === 'overhead' ? 'Overhead' : 'Project'} Expense
         </DialogTitle>

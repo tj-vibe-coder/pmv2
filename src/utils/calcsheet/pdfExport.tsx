@@ -8,9 +8,9 @@ import {
   computeTotals, lineGeneralTotal, componentLineTotal, componentSellingUnit, serviceLineAmount, PHP, NUM,
   formatDiscountPct,
 } from './calc';
-import { DEFAULT_SCOPE_OF_WORK, defaultBasisOfProposal, defaultDeliveryText, DEFAULT_WARRANTY_EXCLUSION } from './defaultTerms';
-import { quotationRefNo } from './codes';
-import { quotationPdfScale, type QuotationPdfLayout } from './quotationPdfLayout';
+import { DEFAULT_SCOPE_OF_WORK, defaultBasisOfProposal, defaultDeliveryText, defaultTaxStatusTerm, DEFAULT_WARRANTY_EXCLUSION } from './defaultTerms';
+import { quotationExportRefNo } from './codes';
+import { quotationPdfScale, COMPACT_FIT_SCALES, type QuotationPdfLayout } from './quotationPdfLayout';
 import { subheaderBefore } from './subheaders';
 import { componentExportDetails } from './componentExportDetails';
 
@@ -63,14 +63,32 @@ const ISSUER_INFO = {
 // When the quotation is issued under ACTI, prefer each contact's
 // actiPosition/actiEmail (their designation under the ACTI partnership),
 // falling back to the IOCT position/email when no ACTI override is set.
+// Exact (case-insensitive) name match first, then first+last name, so a
+// typed "Reuel Rivera" still resolves to the "Reuel Joshua Rivera" contact.
+export function findSalesContact(
+  name: string | undefined,
+  salesContacts: SalesContact[],
+): SalesContact | undefined {
+  const norm = (v: string | undefined) => (v || '').trim().toLowerCase().replace(/\s+/g, ' ');
+  const firstLast = (v: string | undefined) => {
+    const parts = norm(v).split(' ').filter(Boolean);
+    return parts.length ? `${parts[0]} ${parts[parts.length - 1]}` : '';
+  };
+  const key = norm(name);
+  if (!key) return undefined;
+  const exact = salesContacts.find((c) => norm(c.name) === key);
+  if (exact) return exact;
+  const fl = firstLast(name);
+  return salesContacts.find((c) => firstLast(c.name) === fl);
+}
+
 function lookupStaff(
   name: string | undefined,
   salesContacts: SalesContact[],
   kind: QuotationKind,
 ): { title: string; phone: string; email: string } | null {
   if (!name) return null;
-  const trimmed = name.trim().toLowerCase();
-  const match = salesContacts.find((c) => c.name.trim().toLowerCase() === trimmed);
+  const match = findSalesContact(name, salesContacts);
   if (!match) return null;
   const isActi = kind === 'ACTI';
   return {
@@ -434,21 +452,26 @@ interface Props {
   customer: Client | null;
   salesContacts: SalesContact[];
   layout: QuotationPdfLayout;
+  /** Forces a specific scale (used by the compact auto-fit loop). */
+  scaleOverride?: number;
 }
 
-function QuotationDoc({ quotation, project, recipient, customer, salesContacts, layout }: Props) {
+function QuotationDoc({ quotation, project, recipient, customer, salesContacts, layout, scaleOverride }: Props) {
   const totals = computeTotals(quotation);
   // IOCT-only pricing buffer folded into markup — never printed as its own
   // line/label. See Quotation.ewtPct.
   const ewtPct = quotation.ewtPct || 0;
   const issuer = ISSUER_INFO[quotation.kind];
+  // Non-VAT mode: no "VAT-EX" / 0% VAT wording anywhere on the printout.
+  const nonVat = !!quotation.nonVat;
 
   const totalRows = quotation.generalReqts.length + quotation.components.length + quotation.services.length;
   const to0 = quotation.termsOverrides ?? {};
   const termsCharCount = [
     to0.scopeOfWork, to0.exclusions, to0.basisOfProposal, to0.deliveryLines, to0.warrantyExclusion,
+    nonVat ? (to0.taxStatus || defaultTaxStatusTerm(ISSUER_INFO[quotation.kind].name)) : undefined,
   ].reduce((sum, t) => sum + (t?.length || 0), 0);
-  const scale = quotationPdfScale({ totalRows, termsCharCount, layout });
+  const scale = scaleOverride ?? quotationPdfScale({ totalRows, termsCharCount, layout });
   // IOCT proposals use the plain monochrome format; ACTI keeps its navy letterhead style.
   const plain = quotation.kind === 'IOCT';
   const styles = buildStyles(scale, plain);
@@ -456,7 +479,7 @@ function QuotationDoc({ quotation, project, recipient, customer, salesContacts, 
   // Row that carries a grouped LOT's code-less price: first row in the plain
   // format (reads top-down like the reference), middle row in the navy format.
   const lotRowIndex = (n: number) => (plain ? 0 : groupedLotDisplayIndex(n));
-  const refNo = quotationRefNo(project.code, recipient?.code, quotation.revision);
+  const refNo = quotationExportRefNo(project.code, recipient?.code, quotation.revision);
   const logoUrl = typeof window !== 'undefined' ? `${window.location.origin}${issuer.logo}` : issuer.logo;
   const dateSent = quotationDate(quotation.dateSent);
 
@@ -661,7 +684,7 @@ function QuotationDoc({ quotation, project, recipient, customer, salesContacts, 
             </View>
             <View style={styles.trSub}>
               <View style={styles.subInner}>
-                <Text style={{ fontWeight: plain ? 400 : 500 }}>sub total (vat-ex)</Text>
+                <Text style={{ fontWeight: plain ? 400 : 500 }}>{nonVat ? 'sub total' : 'sub total (vat-ex)'}</Text>
                 <Text style={{ fontWeight: plain ? 400 : 700, marginLeft: 12, color: amountColor }}>{PHP(totals.generalReqtsSubtotal)}</Text>
               </View>
             </View>
@@ -740,7 +763,7 @@ function QuotationDoc({ quotation, project, recipient, customer, salesContacts, 
                 </View>
                 <View style={styles.trSub}>
                   <View style={styles.subInner}>
-                    <Text style={{ fontWeight: plain ? 400 : 500 }}>sub total (vat-ex)</Text>
+                    <Text style={{ fontWeight: plain ? 400 : 500 }}>{nonVat ? 'sub total' : 'sub total (vat-ex)'}</Text>
                     <Text style={{ fontWeight: plain ? 400 : 700, marginLeft: 12, color: amountColor }}>{PHP(totals.componentsSubtotal)}</Text>
                   </View>
                 </View>
@@ -915,7 +938,7 @@ function QuotationDoc({ quotation, project, recipient, customer, salesContacts, 
             </View>
             <View style={styles.trSub}>
               <View style={styles.subInner}>
-                <Text style={{ fontWeight: plain ? 400 : 500 }}>sub total (vat-ex)</Text>
+                <Text style={{ fontWeight: plain ? 400 : 500 }}>{nonVat ? 'sub total' : 'sub total (vat-ex)'}</Text>
                 <Text style={{ fontWeight: plain ? 400 : 700, marginLeft: 12, color: amountColor }}>{PHP(totals.servicesSubtotal)}</Text>
               </View>
             </View>
@@ -959,8 +982,9 @@ function QuotationDoc({ quotation, project, recipient, customer, salesContacts, 
           </View>
           <View style={[styles.sumFooterRow, styles.sumTotalRow]}>
             <View style={styles.sumTotalInner}>
-              <Text style={[styles.sumFooterLabel, { fontWeight: 700 }]}>TOTAL PRICE, PhP (VAT-EX)</Text>
-              <Text style={[styles.sumFooterValue, { fontWeight: 700 }]}>{PHP(totals.subtotal)}</Text>
+              {/* Non-VAT: this is only the subtotal — the bold total is TOTAL AMOUNT PAYABLE below. */}
+              <Text style={[styles.sumFooterLabel, { fontWeight: nonVat ? 400 : 700 }]}>{nonVat ? 'SUBTOTAL, PhP' : 'TOTAL PRICE, PhP (VAT-EX)'}</Text>
+              <Text style={[styles.sumFooterValue, { fontWeight: nonVat ? 400 : 700 }]}>{PHP(totals.subtotal)}</Text>
             </View>
           </View>
           {quotation.discountPct > 0 && (
@@ -970,10 +994,12 @@ function QuotationDoc({ quotation, project, recipient, customer, salesContacts, 
                 <Text style={styles.sumFooterLabel}>DISCOUNT ({formatDiscountPct(quotation.discountPct)}%)</Text>
                 <Text style={styles.sumFooterValue}>{PHP(totals.discount)}</Text>
               </View>
-              <View style={styles.sumFooterRow}>
-                <Text style={styles.sumFooterLabel}>DISCOUNTED PRICE (VAT-EX)</Text>
-                <Text style={styles.sumFooterValue}>{PHP(totals.subtotal - totals.discount)}</Text>
-              </View>
+              {!nonVat && (
+                <View style={styles.sumFooterRow}>
+                  <Text style={styles.sumFooterLabel}>DISCOUNTED PRICE (VAT-EX)</Text>
+                  <Text style={styles.sumFooterValue}>{PHP(totals.subtotal - totals.discount)}</Text>
+                </View>
+              )}
             </>
           )}
           {(totals.deliveryFee ?? 0) > 0 && (
@@ -988,17 +1014,34 @@ function QuotationDoc({ quotation, project, recipient, customer, salesContacts, 
               <Text style={styles.sumFooterValue}>{PHP(totals.smallOrderSurcharge ?? 0)}</Text>
             </View>
           )}
-          {quotation.vatPct > 0 && (
-            <View style={styles.sumFooterRow}>
-              <Text style={styles.sumFooterLabel}>{quotation.vatPct}% VAT</Text>
-              <Text style={styles.sumFooterValue}>{PHP(totals.vat)}</Text>
-            </View>
-          )}
-          {(quotation.vatPct > 0 || (totals.deliveryTotal ?? 0) > 0) && (
-            <View style={styles.sumFooterRow}>
-              <Text style={[styles.sumFooterLabel, { fontWeight: 700 }]}>TOTAL PRICE, PhP{quotation.vatPct > 0 ? ' (VAT-IN)' : ''}</Text>
-              <Text style={[styles.sumFooterValue, { fontWeight: 700 }]}>{PHP(totals.grandTotal)}</Text>
-            </View>
+          {nonVat ? (
+            <>
+              <View style={styles.sumFooterRow}>
+                <Text style={styles.sumFooterLabel}>VAT</Text>
+                <Text style={styles.sumFooterValue}>N/A (Non-VAT)</Text>
+              </View>
+              <View style={[styles.sumFooterRow, styles.sumTotalRow]}>
+                <View style={styles.sumTotalInner}>
+                  <Text style={[styles.sumFooterLabel, { fontWeight: 700 }]}>TOTAL AMOUNT PAYABLE, PhP</Text>
+                  <Text style={[styles.sumFooterValue, { fontWeight: 700 }]}>{PHP(totals.grandTotal)}</Text>
+                </View>
+              </View>
+            </>
+          ) : (
+            <>
+              {quotation.vatPct > 0 && (
+                <View style={styles.sumFooterRow}>
+                  <Text style={styles.sumFooterLabel}>{quotation.vatPct}% VAT</Text>
+                  <Text style={styles.sumFooterValue}>{PHP(totals.vat)}</Text>
+                </View>
+              )}
+              {(quotation.vatPct > 0 || (totals.deliveryTotal ?? 0) > 0) && (
+                <View style={styles.sumFooterRow}>
+                  <Text style={[styles.sumFooterLabel, { fontWeight: 700 }]}>TOTAL PRICE, PhP{quotation.vatPct > 0 ? ' (VAT-IN)' : ''}</Text>
+                  <Text style={[styles.sumFooterValue, { fontWeight: 700 }]}>{PHP(totals.grandTotal)}</Text>
+                </View>
+              )}
+            </>
           )}
         </View>
 
@@ -1034,7 +1077,7 @@ function QuotationDoc({ quotation, project, recipient, customer, salesContacts, 
             </View>
             <View style={styles.trSub}>
               <View style={styles.subInner}>
-                <Text style={{ fontWeight: plain ? 400 : 500 }}>optional total (vat-ex)</Text>
+                <Text style={{ fontWeight: plain ? 400 : 500 }}>{nonVat ? 'optional total' : 'optional total (vat-ex)'}</Text>
                 <Text style={{ fontWeight: plain ? 400 : 700, marginLeft: 12, color: amountColor }}>{PHP(totals.componentsOptionalSubtotal ?? 0)}</Text>
               </View>
             </View>
@@ -1045,6 +1088,11 @@ function QuotationDoc({ quotation, project, recipient, customer, salesContacts, 
         <View style={styles.terms} break={!!quotation.pageBreakBeforeTerms}>
           <View wrap={false}>
             <Text style={styles.termsTitle}>Terms and Conditions</Text>
+            {nonVat && (
+              <Text style={[styles.termText, { fontWeight: 700, marginTop: 4, marginBottom: 2 }]}>
+                {to.taxStatus || defaultTaxStatusTerm(issuer.name)}
+              </Text>
+            )}
             <Text style={styles.termSubtitle}>Scope of Work</Text>
             <Text style={styles.termText}>
               {to.scopeOfWork || DEFAULT_SCOPE_OF_WORK}
@@ -1137,7 +1185,7 @@ export async function exportQuotationPdf(
   salesContacts: SalesContact[],
   options: { save?: boolean; layout?: QuotationPdfLayout } = {},
 ): Promise<{ blob: Blob; filename: string }> {
-  const blob = await pdf(
+  const renderAt = (scaleOverride?: number) => pdf(
     <QuotationDoc
       quotation={quotation}
       project={project}
@@ -1145,8 +1193,20 @@ export async function exportQuotationPdf(
       customer={customer}
       salesContacts={salesContacts}
       layout={options.layout ?? 'standard'}
+      scaleOverride={scaleOverride}
     />,
   ).toBlob();
+
+  let blob = await renderAt();
+  if (options.layout === 'compact') {
+    // "Compact PDF (1 page)" must actually be one page: keep shrinking until
+    // the render fits (a fixed scale can't know how long the terms text is).
+    for (const scale of COMPACT_FIT_SCALES) {
+      const pageCount = (await PDFDocument.load(await blob.arrayBuffer())).getPageCount();
+      if (pageCount <= 1) break;
+      blob = await renderAt(scale);
+    }
+  }
 
   const arrayBuffer = await blob.arrayBuffer();
   const pdfDoc = await PDFDocument.load(arrayBuffer);
@@ -1173,7 +1233,7 @@ export async function exportQuotationPdf(
 
   const modifiedBytes = await pdfDoc.save();
   const modifiedBlob = new Blob([modifiedBytes], { type: 'application/pdf' });
-  const filename = `${quotationRefNo(project.code, recipient?.code, quotation.revision)}.pdf`;
+  const filename = `${quotationExportRefNo(project.code, recipient?.code, quotation.revision)}.pdf`;
   if (options.save !== false) {
     saveAs(modifiedBlob, filename);
   }

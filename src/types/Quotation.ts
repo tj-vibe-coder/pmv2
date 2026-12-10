@@ -116,6 +116,24 @@ export interface Project {
   // the project's OneDrive execution folder under a "Customer PO" subfolder;
   // this array only stores pointers + light metadata, never the file bytes.
   customerPOs?: CustomerPO[];
+
+  // Price lock frozen when the project is won (POST /calcsheet/projects/:id/award).
+  // The linked Project List contract amount = `price`; its budget seeds from `budget`.
+  awarded?: AwardedQuotation;
+}
+
+export interface AwardedQuotation {
+  quotationId: ID;
+  kind: QuotationKind | string;
+  revision: string;
+  /** Contract amount (Sales scope: grand total, or services-only when materials are client-supplied). */
+  price: number;
+  grandTotal: number;
+  /** Spendable budget: VAT-ex value minus margin (ioctCostBasis). */
+  budget: number;
+  awardedAt: string;
+  awardedBy: string;
+  awardedById?: string;
 }
 
 export interface CustomerPO {
@@ -187,6 +205,10 @@ export interface ComponentLine {
   ewtPct?: number;
   expectedPurchaseDate?: string;
   historicalPriceSource?: HistoricalPriceSource;
+  /** Free-text note for the team only — price source, "budgetary", pricelist
+   * name, who quoted it. Never printed on the PDF or Excel (exporters use
+   * explicit public fields). Put internal text here, not in `description`. */
+  internalNote?: string;
   /** Optional item: priced for reference but NOT included in the contract
    * cost/subtotal/grand total. Listed in a separate "Optional Items" section
    * on exports so the client can add it if they avail. */
@@ -225,6 +247,8 @@ export interface ServiceLine {
   /** A calculation-neutral label rendered above this contiguous block of items. */
   subheader?: string;
   markupPct?: number;
+  /** Team-only note — never printed on the PDF or Excel. See ComponentLine.internalNote. */
+  internalNote?: string;
   /** Section-header row — same label-only, excluded-from-totals row as
    * ComponentLine.isHeader, for breaking Engineering Services into named
    * sections. */
@@ -256,6 +280,11 @@ export interface Quotation {
   id: ID;
   projectId: ID;
   kind: QuotationKind;
+  // Set when the project was awarded on this quotation (see Project.awarded).
+  // Present = price-locked: the server rejects edits/deletes until an admin unlocks.
+  awardedAt?: string;
+  awardedBy?: string;
+  awardedById?: string;
   // Absent = 'both' (every quotation created before this field existed, and
   // the default for new ones). See QuotationScopeCategory for what each value
   // locks.
@@ -283,6 +312,13 @@ export interface Quotation {
   globalContingencyPct: number;
   discountPct: number;
   vatPct: number;
+  /** Issuer is a NON-VAT taxpayer (percentage tax). When true the quotation
+   * never adds VAT (`vatPct` is forced to 0 in the totals), the printed PDF /
+   * Excel totals read "VAT: N/A (Non-VAT)" with no "VAT-EX" / 0% VAT wording,
+   * and a bold TAX STATUS clause leads the Terms and Conditions. New IOCT
+   * quotations default to true; absent (older quotations) reads as false, so
+   * existing printed output is unchanged until a user switches it on. */
+  nonVat?: boolean;
   // ── Delivery fee & minimum-order surcharge (opt-in per quotation) ──
   // When `deliveryTermsEnabled` is true, a manual `deliveryFee` (VAT-ex freight
   // charge) is added to the quote, and orders whose goods+services subtotal
@@ -311,6 +347,7 @@ export interface Quotation {
     basisOfProposal?: string;     // replaces the hardcoded Basis of Proposal paragraph
     deliveryLines?: string;       // replaces ALL delivery bullet lines (newline-separated, each already starts with "- ")
     warrantyExclusion?: string;   // replaces the hardcoded warranty-exclusion sentence
+    taxStatus?: string;           // replaces the TAX STATUS clause printed first in the terms when `nonVat` is on
   };
   notes?: string;
   exportGeneralReqtsAsLot?: boolean;

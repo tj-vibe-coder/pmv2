@@ -5,6 +5,36 @@ body {
     sans-serif;
   -webkit-font-smoothing: antialiased;
   -moz-osx-font-smoothing: grayscale;
+  /* No grey flash on tap, and no 300ms/double-tap-zoom delay on controls. */
+  -webkit-tap-highlight-color: transparent;
+  /* Stop pull-to-refresh / rubber-band bounce from fighting the app's scroll. */
+  overscroll-behavior-y: none;
+}
+
+button, a, [role='button'], input, select, textarea, .MuiTab-root {
+  touch-action: manipulation;
+}
+
+/* Scrollable panes (dialogs, drawers, menus) shouldn't pass their scroll on to the page behind. */
+.MuiDialog-paper, .MuiDrawer-paper, .MuiMenu-paper, .MuiPopover-paper {
+  overscroll-behavior: contain;
+}
+/* Tables: a TableContainer is overflow-x:auto, which makes it a scroll container on both
+   axes. With `overscroll-behavior: contain` the mouse wheel / trackpad got trapped inside
+   it, so the page would not scroll while the pointer was over a table. Only contain the
+   horizontal axis (swipe-back guard); vertical scroll must chain to the page. */
+.MuiTableContainer-root {
+  overscroll-behavior-x: contain;
+  overscroll-behavior-y: auto;
+  -webkit-overflow-scrolling: touch;
+}
+
+/* Touch screens: give icon buttons a comfortable tap area. */
+@media (pointer: coarse) {
+  .MuiIconButton-root {
+    min-width: 40px;
+    min-height: 40px;
+  }
 }
 
 code {

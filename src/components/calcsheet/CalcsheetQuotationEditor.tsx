@@ -8,6 +8,7 @@ import {
 } from '@mui/material';
 import AddIcon from '@mui/icons-material/Add';
 import HistoryIcon from '@mui/icons-material/History';
+import LockIcon from '@mui/icons-material/Lock';
 import MenuBookIcon from '@mui/icons-material/MenuBook';
 import ConstructionIcon from '@mui/icons-material/Construction';
 import ContentCopyIcon from '@mui/icons-material/ContentCopy';
@@ -28,7 +29,7 @@ import {
   componentSellingUnit, lineGeneralTotal, manpowerCost, manpowerTotalCost, manpowerDailyRate,
   formatDiscountPct, discountPctFromAmount, discountPctFromTargetNet,
 } from '../../utils/calcsheet/calc';
-import { ISSUER_NAMES, DEFAULT_SCOPE_OF_WORK, defaultBasisOfProposal, defaultDeliveryText, DEFAULT_WARRANTY_EXCLUSION } from '../../utils/calcsheet/defaultTerms';
+import { ISSUER_NAMES, DEFAULT_SCOPE_OF_WORK, defaultBasisOfProposal, defaultDeliveryText, defaultTaxStatusTerm, DEFAULT_WARRANTY_EXCLUSION } from '../../utils/calcsheet/defaultTerms';
 import { quotationRefNo } from '../../utils/calcsheet/codes';
 import { sanitizeNumericText, parseLenientFloat, parseLenientInt } from '../../utils/calcsheet/numberInput';
 import { FloatingTotalsWidget } from './FloatingTotalsWidget';
@@ -42,9 +43,12 @@ import CopyInclusionsDialog, { type CopiedInclusions } from './CopyInclusionsDia
 import ScopeLibraryDialog from './ScopeLibraryDialog';
 import LibraryAddIcon from '@mui/icons-material/LibraryAdd';
 import BookmarksIcon from '@mui/icons-material/Bookmarks';
-import { exportQuotationPdf } from '../../utils/calcsheet/pdfExport';
+import { exportQuotationPdf, findSalesContact } from '../../utils/calcsheet/pdfExport';
 import { compactLayoutAvailability, type QuotationPdfLayout } from '../../utils/calcsheet/quotationPdfLayout';
 import { exportQuotationXlsx } from '../../utils/calcsheet/xlsxExport';
+import { findInternalLookingText } from '../../utils/calcsheet/internalText';
+import InternalNoteDialog, { InternalNoteButton } from './InternalNoteDialog';
+import InternalTextWarning from './InternalTextWarning';
 import { useOneDriveAuth } from '../../contexts/OneDriveAuthContext';
 import { useAuth } from '../../contexts/AuthContext';
 import { isCorporateOneDriveConfigured } from '../../config/onedriveConfig';
@@ -179,17 +183,6 @@ const firstLastKey = (value: string | undefined | null) => {
 // Keeps its own text buffer instead of deriving the display string from `value` on every
 // keystroke — otherwise typing a trailing "0" after a decimal point (e.g. "11.50") gets
 // immediately stripped back to "11.5" because String(11.5) === '11.5'.
-const LIVE_SYNC_USERNAMES = ['RJR'];
-
-/** JSON with sorted keys, so server and locally built copies compare equal. */
-function stableKey(value: unknown): string {
-  return JSON.stringify(value, (_k, v) =>
-    v && typeof v === 'object' && !Array.isArray(v)
-      ? Object.fromEntries(Object.entries(v as Record<string, unknown>).sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0)))
-      : v,
-  );
-}
-
 function NumField({
   label, value, onChange, integer = false, sx, helperText, disabled,
 }: { label: string; value: number; onChange: (v: number) => void; integer?: boolean; sx?: any; helperText?: string; disabled?: boolean }) {
@@ -373,7 +366,6 @@ export default function QuotationEditor() {
   const presets = useQuotationStore((s) => s.laborPresets);
   const update = useQuotationStore((s) => s.updateQuotation);
   const fetchQuotationVersions = useQuotationStore((s) => s.fetchQuotationVersions);
-  const fetchQuotationFresh = useQuotationStore((s) => s.fetchQuotationFresh);
   const deleteQuotationVersion = useQuotationStore((s) => s.deleteQuotationVersion);
 
   const [draft, setDraft] = useState<Quotation | undefined>(saved);
@@ -465,59 +457,15 @@ export default function QuotationEditor() {
 
   const [saving, setSaving] = useState(false);
 
-  // Live sync: poll the server while on so rows written outside the UI (e.g. an
-  // agent building a BOM) show up without a reload. It never overwrites unsaved
-  // edits: while the draft is dirty a newer server copy only raises a chip.
-  const [liveSync, setLiveSync] = useState(false);
-  const [remoteWaiting, setRemoteWaiting] = useState(false);
-  const liveRef = useRef({ isDirty, saving, savedKey: '', lastRemote: '', busy: false });
-  liveRef.current.isDirty = isDirty;
-  liveRef.current.saving = saving;
-  liveRef.current.savedKey = saved ? stableKey(saved) : '';
-  const liveQid = saved?.id;
-  const liveProjectId = saved?.projectId;
-  useEffect(() => {
-    if (!liveSync || !liveQid || !liveProjectId) return;
-    const ref = liveRef.current;
-    ref.lastRemote = '';
-    const tick = async () => {
-      if (ref.busy || ref.saving) return;
-      ref.busy = true;
-      try {
-        const fresh = await fetchQuotationFresh(liveQid, liveProjectId);
-        if (!fresh || ref.saving) return;
-        const key = stableKey(fresh);
-        if (key === ref.lastRemote || key === ref.savedKey) {
-          ref.lastRemote = key;
-          setRemoteWaiting(false);
-          return;
-        }
-        if (ref.isDirty) {
-          setRemoteWaiting(true);
-          return;
-        }
-        ref.lastRemote = key;
-        setRemoteWaiting(false);
-        useQuotationStore.setState((st) => ({
-          quotations: st.quotations.map((q) => (q.id === fresh.id ? fresh : q)),
-        }));
-        setDraft(fresh);
-      } catch {
-        // Transient network error: try again on the next tick.
-      } finally {
-        ref.busy = false;
-      }
-    };
-    void tick();
-    const timer = window.setInterval(() => { void tick(); }, 2000);
-    return () => window.clearInterval(timer);
-  }, [liveSync, liveQid, liveProjectId, fetchQuotationFresh]);
   const [catalogOpen, setCatalogOpen] = useState(false);
   const [installWorkOpen, setInstallWorkOpen] = useState(false);
   const [plcOpen, setPlcOpen] = useState(false);
   const [desigoOpen, setDesigoOpen] = useState(false);
   const [panelOpen, setPanelOpen] = useState(false);
   const [timingComponentId, setTimingComponentId] = useState<string | null>(null);
+  // Internal note (team-only, never printed) being viewed/edited, and the Excel "possible internal text" prompt.
+  const [noteTarget, setNoteTarget] = useState<{ section: 'components' | 'services'; id: string } | null>(null);
+  const [xlsxWarnOpen, setXlsxWarnOpen] = useState(false);
 
   // "What did you change?" prompt shown on Save — the note is attached to
   // the version snapshot the server takes of the pre-save state.
@@ -594,9 +542,6 @@ export default function QuotationEditor() {
   // keep these above the early-return guard below.
   const { isAuthenticated: oneDriveSignedIn, getAccessToken: getOneDriveToken } = useOneDriveAuth();
   const { user: currentUser } = useAuth();
-  // Live sync is an RJR-only tool for now. Client-side visibility only: it just
-  // re-reads the quotation through the normal API, so it grants no extra access.
-  const canLiveSync = LIVE_SYNC_USERNAMES.includes(String(currentUser?.username || '').toUpperCase());
   const [toast, setToast] = useState<{ msg: string; sev: 'success' | 'warning' | 'info' } | null>(null);
   const effectiveSalesContacts = useMemo<SalesContact[]>(() => {
     const userName = (currentUser?.full_name?.trim() || currentUser?.username || currentUser?.email || '').trim();
@@ -646,15 +591,19 @@ export default function QuotationEditor() {
   const customer = clients.find((c) => c.id === project.customerId);
   const issuer = quotation.kind;
   const isLegacy = quotation.formulaVersion === 'legacy';
+  // Awarded quotations are price-locked (server rejects saves with 409) — same
+  // read-only treatment as a legacy snapshot. Revise via Duplicate.
+  const priceLocked = !!quotation.awardedAt;
+  const inputsLocked = isLegacy || priceLocked;
   // Scope category, fixed at quotation creation (see QuotationScopeCategory).
   // 'supply' leaves only B (Components) editable; 'services' leaves only B
   // locked (A and C stay editable); 'both' (default, incl. every quotation
   // predating this field) locks nothing. Combined with isLegacy below, since a
   // legacy quotation is already fully locked regardless of scope.
   const scopeCategory = quotation.scopeCategory ?? 'both';
-  const generalReqtsLocked = isLegacy || scopeCategory === 'supply';
-  const componentsLocked = isLegacy || scopeCategory === 'services';
-  const servicesLocked = isLegacy || scopeCategory === 'supply';
+  const generalReqtsLocked = inputsLocked || scopeCategory === 'supply';
+  const componentsLocked = inputsLocked || scopeCategory === 'services';
+  const servicesLocked = inputsLocked || scopeCategory === 'supply';
   // Shown as a quick preview on the Terms & Conditions confirmation dialogs
   // (Save / Export PDF) so the team can eyeball the actual Delivery wording —
   // the thing most often left stale, e.g. after enabling the delivery fee —
@@ -676,12 +625,12 @@ export default function QuotationEditor() {
   );
 
   const setField = <K extends keyof Quotation>(k: K, v: any) => {
-    if (isLegacy) return;
+    if (inputsLocked) return;
     setDraft((d) => d ? ({ ...d, [k]: v } as Quotation) : d);
   };
 
   const setTermsOverride = (key: keyof NonNullable<Quotation['termsOverrides']>, value: string) => {
-    if (isLegacy) return;
+    if (inputsLocked) return;
     setDraft((d) => {
       if (!d) return d;
       const existing = d.termsOverrides ?? {};
@@ -691,7 +640,7 @@ export default function QuotationEditor() {
   };
 
   const setProductContingency = (value: number) => {
-    if (isLegacy) return;
+    if (inputsLocked) return;
     setDraft((d) => {
       if (!d) return d;
       const previous = d.productContingencyPct ?? 0;
@@ -829,15 +778,15 @@ export default function QuotationEditor() {
     ] as GeneralReqLine[]);
 
   const generalCols: Column<GeneralReqLine>[] = [
-    { key: 'code', label: 'Code', width: 90, mono: true },
-    { key: 'description', label: 'Description', multiline: true },
-    { key: 'qty', label: 'Qty', width: 70, type: 'number', align: 'right' },
+    { key: 'code', card: 'eyebrow', label: 'Code', width: 90, mono: true },
+    { key: 'description', card: 'title', label: 'Description', multiline: true },
+    { key: 'qty', card: 'summary', label: 'Qty', width: 70, type: 'number', align: 'right' },
     { key: 'uom', label: 'UOM', width: 70 },
-    { key: 'unitPrice', label: 'Unit Price', width: 120, type: 'number', align: 'right', step: 0.01 },
+    { key: 'unitPrice', card: 'summary', label: 'Unit Price', width: 120, type: 'number', align: 'right', step: 0.01 },
     // Shows the global General Req. markup (greyed) until a per-line override is
     // typed; clearing the cell falls back to the global again.
     { key: 'markupPct', label: 'Markup %', width: 80, type: 'number', align: 'right', step: 0.01, nullable: true, placeholder: String(quotation.generalReqMarkupPct || 0) },
-    { key: 'total', label: 'Total', width: 130, align: 'right',
+    { key: 'total', card: 'total', label: 'Total', width: 130, align: 'right',
       render: (r) => {
         const base = lineGeneralTotal(r);
         const markup = r.markupPct != null ? r.markupPct : (quotation.generalReqMarkupPct || 0);
@@ -930,16 +879,20 @@ export default function QuotationEditor() {
         title="Click to select/deselect · Shift+click to apply to the whole range"
       />
     ) },
-    { key: 'code', label: 'Code', width: 90, mono: true },
-    { key: 'description', label: 'Description', width: 260, render: (r, idx) => (
+    { key: 'code', card: 'eyebrow', label: 'Code', width: 90, mono: true },
+    { key: 'description', card: 'title', label: 'Description', width: 260, render: (r, idx) => (
+      <Stack spacing={0.5} sx={{ minWidth: 0 }}>
       <Stack direction="row" spacing={0.5} alignItems="flex-start" sx={{ minWidth: 0 }}>
         <TextField value={r.description ?? ''} onChange={(e) => updateRow('components', idx, 'description', e.target.value)}
-          variant="standard" fullWidth disabled={isLegacy} multiline minRows={1} sx={{ minWidth: 0, flex: 1 }}
+          variant="standard" fullWidth disabled={inputsLocked} multiline minRows={1} sx={{ minWidth: 0, flex: 1 }}
           InputProps={{ disableUnderline: true, sx: { fontSize: '0.8125rem' } }}
           inputProps={{ style: { padding: '6px 4px' } }} />
         {r.historicalPriceSource && (
           <HistoricalSourceChip source={r.historicalPriceSource} />
         )}
+        <InternalNoteButton note={r.internalNote} lineLabel={r.description || r.code} disabled={inputsLocked}
+          onClick={() => setNoteTarget({ section: 'components', id: r.id })} />
+      </Stack>
         {r.group && (
           <Tooltip title={groupDisplayMode(r.group) === 'lot'
             ? `"${r.group}" prints as one 1.00 LOT line — click to show each item's qty instead`
@@ -951,18 +904,18 @@ export default function QuotationEditor() {
               variant={groupDisplayMode(r.group) === 'lot' ? 'outlined' : 'filled'}
               onClick={() => toggleGroupDisplay(r.group!)}
               onDelete={() => ungroupComp(r.id)}
-              disabled={isLegacy}
-              sx={{ height: 20, cursor: 'pointer', '& .MuiChip-label': { px: 0.75, fontSize: '0.65rem' } }}
+              disabled={inputsLocked}
+              sx={{ height: 20, cursor: 'pointer', alignSelf: 'flex-start', maxWidth: '100%', '& .MuiChip-label': { px: 0.75, fontSize: '0.65rem' } }}
             />
           </Tooltip>
         )}
       </Stack>
     ) },
-    { key: 'brand', label: 'Brand', width: 90 },
+    { key: 'brand', card: 'summary', label: 'Brand', width: 90 },
     { key: 'partNo', label: 'Part No.', width: 100 },
-    { key: 'qty', label: 'Qty', width: 60, type: 'number', align: 'right' },
+    { key: 'qty', card: 'summary', label: 'Qty', width: 60, type: 'number', align: 'right' },
     { key: 'uom', label: 'UOM', width: 60 },
-    { key: 'unitCost', label: 'Unit Cost', width: 110, type: 'number', align: 'right', step: 0.01 },
+    { key: 'unitCost', card: 'summary', label: 'Unit Cost', width: 110, type: 'number', align: 'right', step: 0.01 },
     { key: 'forex', label: 'FX', width: 60, type: 'number', align: 'right', step: 0.0001 },
     { key: 'contingencyPct', label: 'Cont %', width: 80, type: 'number', align: 'right', step: 0.01 },
     // Shows the global Product markup (greyed) until a per-line override is
@@ -984,7 +937,7 @@ export default function QuotationEditor() {
           invalid={Boolean(
             row.expectedPurchaseDate && row.expectedPurchaseDate < quotationDate
           )}
-          disabled={isLegacy}
+          disabled={inputsLocked}
           onClick={() => setTimingComponentId(row.id)}
         />
       ),
@@ -992,14 +945,14 @@ export default function QuotationEditor() {
     { key: 'optional', label: 'Optional', width: 70, align: 'center', render: (r, idx) => (
       <Checkbox size="small" sx={{ p: 0 }}
         checked={!!r.optional}
-        disabled={isLegacy}
+        disabled={inputsLocked}
         onChange={(e) => updateRow('components', idx, 'optional', e.target.checked)}
         title="Optional item — priced for reference, not included in the contract total"
       />
     ) },
     { key: 'sellPrice', label: 'Selling/u', width: 110, align: 'right',
       render: (r) => <Box sx={{ fontFamily: 'monospace', fontSize: '0.75rem', color: r.optional ? 'text.disabled' : undefined }}>{PHP(componentSellingUnit(r, quotation.productMarkupPct, quotation.ewtPct))}</Box> },
-    { key: 'total', label: 'Total', width: 130, align: 'right',
+    { key: 'total', card: 'total', label: 'Total', width: 130, align: 'right',
       render: (r) => (
         <Box sx={{ fontFamily: 'monospace', fontWeight: 500, color: r.optional ? 'text.disabled' : undefined, fontStyle: r.optional ? 'italic' : undefined }}>
           {PHP(componentLineTotal(r, quotation.productMarkupPct, quotation.ewtPct))}{r.optional ? ' *' : ''}
@@ -1114,7 +1067,7 @@ export default function QuotationEditor() {
   };
 
   const getComponentContextMenu = (row: ComponentLine, idx: number): ContextMenuItem[] => {
-    if (isLegacy) return [];
+    if (inputsLocked) return [];
     const items: ContextMenuItem[] = [];
     if (!row.isHeader && !row.isChildHeader) {
       items.push({
@@ -1152,7 +1105,7 @@ export default function QuotationEditor() {
   };
 
   const getServiceContextMenu = (row: ServiceLine, idx: number): ContextMenuItem[] => {
-    if (isLegacy) return [];
+    if (inputsLocked) return [];
     const items: ContextMenuItem[] = [];
     if (!row.isHeader && !row.isChildHeader && perLinePricing) {
       items.push({
@@ -1197,28 +1150,30 @@ export default function QuotationEditor() {
             title="Click to select/deselect · Shift+click to apply to the whole range"
           />
         ) },
-        { key: 'code', label: 'Code', width: 90, mono: true },
-        { key: 'description', label: 'Description', render: (r, idx) => (
+        { key: 'code', card: 'eyebrow', label: 'Code', width: 90, mono: true },
+        { key: 'description', card: 'title', label: 'Description', render: (r, idx) => (
           <Stack direction="row" spacing={0.5} alignItems="flex-start" sx={{ minWidth: 0 }}>
             <TextField value={r.description ?? ''} onChange={(e) => updateServiceRow(idx, 'description', e.target.value)}
-              variant="standard" fullWidth disabled={isLegacy} multiline minRows={1} sx={{ minWidth: 0, flex: 1 }}
+              variant="standard" fullWidth disabled={inputsLocked} multiline minRows={1} sx={{ minWidth: 0, flex: 1 }}
               InputProps={{ disableUnderline: true, sx: { fontSize: '0.8125rem' } }}
               inputProps={{ style: { padding: '6px 4px' } }} />
+            <InternalNoteButton note={r.internalNote} lineLabel={r.description || r.code} disabled={inputsLocked}
+              onClick={() => setNoteTarget({ section: 'services', id: r.id })} />
             {r.group && <Chip label={r.group} size="small" color="info" variant="outlined" onDelete={() => ungroupSvc(r.id)} sx={{ height: 20, '& .MuiChip-label': { px: 0.75, fontSize: '0.65rem' } }} />}
           </Stack>
         ) },
-        { key: 'qty', label: 'QTY', width: 70, type: 'number', align: 'right', min: 0 },
+        { key: 'qty', card: 'summary', label: 'QTY', width: 70, type: 'number', align: 'right', min: 0 },
         { key: 'uom', label: 'UOM', width: 70 },
         // Shows the shared team daily rate (greyed) until a per-line override is
         // typed; editing recomputes the line amount, clearing falls back to the
         // shared rate. Amount = QTY × Unit Price × markup, so the pre-markup
         // budget is QTY × Unit Price — visible inline without scrolling down to
         // the Manpower table.
-        { key: 'unitPrice', label: 'Unit Price', width: 100, type: 'number', align: 'right', step: 0.01, nullable: true, placeholder: String(teamDailyRate || 0) },
+        { key: 'unitPrice', card: 'summary', label: 'Unit Price', width: 100, type: 'number', align: 'right', step: 0.01, nullable: true, placeholder: String(teamDailyRate || 0) },
         // Shows the global Labor markup (greyed) until a per-line override is typed;
         // editing recomputes the line amount, clearing falls back to the global.
         { key: 'markupPct', label: 'Markup %', width: 80, type: 'number', align: 'right', step: 0.01, nullable: true, placeholder: String(quotation.laborMarkupPct || 0) },
-        { key: 'amount', label: 'Amount', width: 140, type: 'number', align: 'right', step: 0.01 },
+        { key: 'amount', card: 'total', label: 'Amount', width: 140, type: 'number', align: 'right', step: 0.01 },
       ]
     : [
         // No markup column here: lump mode prices from manpower × Labor Markup %,
@@ -1228,14 +1183,16 @@ export default function QuotationEditor() {
             onClick={svcSelectClick(idx)}
             title="Click to select/deselect · Shift+click to apply to the whole range" />
         ) },
-        { key: 'code', label: 'Code', width: 90, mono: true },
-        { key: 'description', label: 'Description', render: (r, idx) => (
+        { key: 'code', card: 'eyebrow', label: 'Code', width: 90, mono: true },
+        { key: 'description', card: 'title', label: 'Description', render: (r, idx) => (
           <Stack direction="row" spacing={0.5} alignItems="flex-start" sx={{ minWidth: 0 }}>
-            <TextField value={r.description ?? ''} onChange={(e) => updateServiceRow(idx, 'description', e.target.value)} variant="standard" fullWidth disabled={isLegacy} multiline minRows={1} sx={{ minWidth: 0, flex: 1 }}
+            <TextField value={r.description ?? ''} onChange={(e) => updateServiceRow(idx, 'description', e.target.value)} variant="standard" fullWidth disabled={inputsLocked} multiline minRows={1} sx={{ minWidth: 0, flex: 1 }}
               InputProps={{ disableUnderline: true, sx: { fontSize: '0.8125rem' } }} inputProps={{ style: { padding: '6px 4px' } }} />
+            <InternalNoteButton note={r.internalNote} lineLabel={r.description || r.code} disabled={inputsLocked}
+              onClick={() => setNoteTarget({ section: 'services', id: r.id })} />
           </Stack>
         ) },
-        { key: 'amount', label: 'Amount', width: 150, type: 'number', align: 'right', step: 0.01 },
+        { key: 'amount', card: 'total', label: 'Amount', width: 150, type: 'number', align: 'right', step: 0.01 },
       ];
 
   const addManpower = () =>
@@ -1268,7 +1225,7 @@ export default function QuotationEditor() {
   const laborPresets = presets.filter((p) => p.group === 'labor');
 
   const mpCols: Column<ManpowerEntry>[] = [
-    { key: 'role', label: 'Role', width: 240,
+    { key: 'role', card: 'title', label: 'Role', width: 240,
       render: (r, idx) => {
         const isCustom = !r.presetId;
         // A saved presetId may not resolve to a currently-loaded preset (preset
@@ -1322,11 +1279,11 @@ export default function QuotationEditor() {
           <MenuItem value="labor">Labor</MenuItem>
         </TextField>
       ) },
-    { key: 'headcount', label: 'Pax', width: 60, type: 'number', align: 'right' },
-    { key: 'mandays', label: 'Mandays', width: 80, type: 'number', align: 'right' },
-    { key: 'dailyRate', label: 'Daily Rate', width: 110, type: 'number', align: 'right', step: 0.01 },
+    { key: 'headcount', card: 'summary', label: 'Pax', width: 60, type: 'number', align: 'right' },
+    { key: 'mandays', card: 'summary', label: 'Mandays', width: 80, type: 'number', align: 'right' },
+    { key: 'dailyRate', card: 'summary', label: 'Daily Rate', width: 110, type: 'number', align: 'right', step: 0.01 },
     { key: 'allowance', label: 'Allowance', width: 100, type: 'number', align: 'right', step: 0.01 },
-    { key: 'cost', label: 'Cost', width: 130, align: 'right',
+    { key: 'cost', card: 'total', label: 'Cost', width: 130, align: 'right',
       render: (r) => <Box sx={{ fontFamily: 'monospace' }}>{PHP(manpowerCost(r))}</Box> },
   ];
 
@@ -1438,6 +1395,27 @@ export default function QuotationEditor() {
   };
 
   const exportXlsx = () => exportQuotationXlsx(quotation, project, recipient ?? null, customer ?? null);
+  // Excel has no confirmation step of its own, so warn first if printed fields look like they hold internal wording.
+  const requestExportXlsx = () => {
+    if (findInternalLookingText(quotation).length > 0) setXlsxWarnOpen(true);
+    else void exportXlsx();
+  };
+
+  const noteLine = noteTarget
+    ? ((noteTarget.section === 'components' ? quotation.components : quotation.services) as Array<ComponentLine | ServiceLine>)
+      .find((l) => l.id === noteTarget.id)
+    : undefined;
+  const saveInternalNote = (text: string) => {
+    if (!noteTarget) return;
+    const list = (noteTarget.section === 'components' ? quotation.components : quotation.services) as Array<{ id: string }>;
+    const idx = list.findIndex((l) => l.id === noteTarget.id);
+    const value = text.trim() || undefined; // an emptied note is removed, not stored as ''
+    if (idx >= 0) {
+      if (noteTarget.section === 'components') updateRow('components', idx, 'internalNote', value);
+      else updateServiceRow(idx, 'internalNote', value);
+    }
+    setNoteTarget(null);
+  };
   const compactPdf = compactLayoutAvailability(
     quotation.generalReqts.length + quotation.components.length + quotation.services.length,
   );
@@ -1458,7 +1436,8 @@ export default function QuotationEditor() {
     !!to.exclusions ||
     (!!to.basisOfProposal && to.basisOfProposal !== defaultBasisOfProposal(ISSUER_NAMES[quotation.kind])) ||
     (!!to.deliveryLines && to.deliveryLines !== defaultDeliveryText(quotation.deliveryTerms)) ||
-    (!!to.warrantyExclusion && to.warrantyExclusion !== DEFAULT_WARRANTY_EXCLUSION)
+    (!!to.warrantyExclusion && to.warrantyExclusion !== DEFAULT_WARRANTY_EXCLUSION) ||
+    (!!to.taxStatus && to.taxStatus !== defaultTaxStatusTerm(ISSUER_NAMES[quotation.kind]))
   );
 
   return (
@@ -1485,6 +1464,9 @@ export default function QuotationEditor() {
                 variant="outlined"
               />
             )}
+            {priceLocked && (
+              <Chip size="small" icon={<LockIcon />} label="Awarded · price locked" color="success" />
+            )}
             <Typography variant="caption" sx={{ fontFamily: 'monospace', color: 'text.secondary' }}>
               {quotationRefNo(project.code, recipient?.code, quotation.revision)}
             </Typography>
@@ -1493,16 +1475,7 @@ export default function QuotationEditor() {
           <Typography variant="body2" color="text.secondary">
             Recipient: {recipient?.name ?? '— not set —'}
           </Typography>
-          {remoteWaiting && isDirty && (
-            <Chip
-              size="small"
-              label="Newer version on server - save or discard to sync"
-              color="info"
-              variant="outlined"
-              sx={{ alignSelf: 'flex-start', mt: 0.5 }}
-            />
-          )}
-          {isDirty && !isLegacy && (
+          {isDirty && !inputsLocked && (
             <Chip
               size="small"
               label="Unsaved changes"
@@ -1513,16 +1486,7 @@ export default function QuotationEditor() {
           )}
         </Stack>
         <Stack direction="row" spacing={1} alignItems="center" flexWrap="wrap" useFlexGap>
-          {!isLegacy && canLiveSync && (
-            <Tooltip title="Refresh this quotation from the server every 2 seconds, so rows added by an agent appear live. Unsaved edits are never overwritten.">
-              <FormControlLabel
-                sx={{ mr: 0 }}
-                control={<Switch size="small" checked={liveSync} onChange={(e) => setLiveSync(e.target.checked)} />}
-                label={<Typography variant="body2">Live sync</Typography>}
-              />
-            </Tooltip>
-          )}
-          {!isLegacy && (
+          {!inputsLocked && (
             <>
               <Button
                 startIcon={<SaveIcon />}
@@ -1569,7 +1533,7 @@ export default function QuotationEditor() {
           <Button
             startIcon={<GridOnIcon />}
             variant="outlined"
-            onClick={exportXlsx}
+            onClick={requestExportXlsx}
             disabled={isDirty}
             title={isDirty ? 'Save changes before exporting' : undefined}
           >
@@ -1584,7 +1548,7 @@ export default function QuotationEditor() {
           >
             Duplicate
           </Button>
-          {!isLegacy && (
+          {!inputsLocked && (
             <Button
               startIcon={<LibraryAddIcon />}
               variant="outlined"
@@ -1595,7 +1559,7 @@ export default function QuotationEditor() {
               Copy from…
             </Button>
           )}
-          {!isLegacy && (
+          {!inputsLocked && (
             <Button
               startIcon={<BookmarksIcon />}
               variant="outlined"
@@ -1628,6 +1592,24 @@ export default function QuotationEditor() {
           <Button component={Link} to={`/sales/calcsheet/projects/${project.id}`} variant="text" size="small">← Project</Button>
         </Stack>
       </Stack>
+
+      {priceLocked && (
+        <Alert
+          severity="success"
+          icon={<LockIcon />}
+          action={
+            <Button color="inherit" size="small" startIcon={<ContentCopyIcon />} onClick={handleOpenDuplicate}>
+              Duplicate to revise
+            </Button>
+          }
+        >
+          <AlertTitle>Awarded — price locked</AlertTitle>
+          This is the quotation the project was awarded on
+          {quotation.awardedAt ? ` (${new Date(quotation.awardedAt).toLocaleDateString('en-US', { month: 'short', day: 'numeric', year: 'numeric' })}${quotation.awardedBy ? `, ${quotation.awardedBy}` : ''})` : ''}.
+          Its price and budget are frozen so the execution project and expense monitoring stay aligned.
+          For a change order, duplicate it into a new revision; an admin can unlock it from the proposal page.
+        </Alert>
+      )}
 
       {isLegacy && (
         <Alert
@@ -1662,16 +1644,20 @@ export default function QuotationEditor() {
             label="Recipient"
             value={quotation.recipientId ?? ''}
             onChange={(e) => {
-              if (isLegacy) return;
+              if (inputsLocked) return;
               const newRecipientId = e.target.value || null;
               const newClient = clients.find((c) => c.id === newRecipientId) ?? null;
               const newPrimary = newClient?.contacts?.find((c) => c.isPrimary) ?? newClient?.contacts?.[0] ?? null;
-              update(quotation.id, {
+              // Edit the draft like every other field (persisted on Save). This used to
+              // call the store's updateQuotation, which wrote straight to the server but
+              // left `draft` untouched — so the dropdown never changed on screen until a refresh.
+              setDraft((d) => d ? ({
+                ...d,
                 recipientId: newRecipientId,
                 contactId: newPrimary?.id,
-              } as any);
+              } as Quotation) : d);
             }}
-            disabled={isLegacy}
+            disabled={inputsLocked}
           >
             {clients.map((c) => <MenuItem key={c.id} value={c.id}>{c.code} — {c.name}</MenuItem>)}
           </TextField>
@@ -1685,7 +1671,7 @@ export default function QuotationEditor() {
               return fallback?.id ?? '';
             })()}
             onChange={(e) => setField('contactId', e.target.value || undefined)}
-            disabled={isLegacy || !recipient || !recipient.contacts || recipient.contacts.length === 0}
+            disabled={inputsLocked || !recipient || !recipient.contacts || recipient.contacts.length === 0}
             helperText={(() => {
               const c = recipient?.contacts?.find((x) => x.id === quotation.contactId)
                 ?? recipient?.contacts?.find((x) => x.isPrimary)
@@ -1699,25 +1685,25 @@ export default function QuotationEditor() {
               </MenuItem>
             ))}
           </TextField>
-          <TextField label="Revision" value={quotation.revision} onChange={(e) => setField('revision', e.target.value)} disabled={isLegacy} />
+          <TextField label="Revision" value={quotation.revision} onChange={(e) => setField('revision', e.target.value)} disabled={inputsLocked} />
           <TextField
             label="Date Sent"
             type="date"
             value={quotation.dateSent || todayDateOnly()}
             onChange={(e) => setField('dateSent', e.target.value || undefined)}
-            disabled={isLegacy}
+            disabled={inputsLocked}
             InputLabelProps={{ shrink: true }}
             helperText={quotation.dateSent ? 'User-defined export date' : 'Defaults to export date'}
           />
-          <NumField label="Validity (days)" value={quotation.validityDays} onChange={(v) => setField('validityDays', v)} integer disabled={isLegacy} />
-          <NumField label="Warranty (months)" value={quotation.warrantyMonths} onChange={(v) => setField('warrantyMonths', v)} integer disabled={isLegacy} />
+          <NumField label="Validity (days)" value={quotation.validityDays} onChange={(v) => setField('validityDays', v)} integer disabled={inputsLocked} />
+          <NumField label="Warranty (months)" value={quotation.warrantyMonths} onChange={(v) => setField('warrantyMonths', v)} integer disabled={inputsLocked} />
           <Box sx={{ gridColumn: 'span 2' }}>
             <TextField
               select
               label="Payment Terms"
               size="small"
               fullWidth
-              disabled={isLegacy}
+              disabled={inputsLocked}
               value={isCustomPayment ? CUSTOM_PAYMENT : quotation.paymentTerms}
               onChange={(e) => setField('paymentTerms', e.target.value === CUSTOM_PAYMENT ? '' : e.target.value)}
             >
@@ -1734,7 +1720,7 @@ export default function QuotationEditor() {
                 fullWidth
                 value={quotation.paymentTerms}
                 onChange={(e) => setField('paymentTerms', e.target.value)}
-                disabled={isLegacy}
+                disabled={inputsLocked}
                 sx={{ mt: 1 }}
               />
             )}
@@ -1761,7 +1747,7 @@ export default function QuotationEditor() {
               );
             };
             const helperFor = (name: string | undefined) => {
-              const c = name ? effectiveSalesContacts.find((x) => x.name === name) : undefined;
+              const c = findSalesContact(name, effectiveSalesContacts);
               return c ? [positionFor(c), c.phone, emailFor(c)].filter(Boolean).join(' · ') : ' ';
             };
             return (
@@ -1772,7 +1758,7 @@ export default function QuotationEditor() {
                   value={quotation.preparedBy ?? ''}
                   onChange={(_, v) => setField('preparedBy', v ?? '')}
                   onInputChange={(_, v, reason) => { if (reason === 'input') setField('preparedBy', v); }}
-                  disabled={isLegacy}
+                  disabled={inputsLocked}
                   renderOption={staffOption}
                   renderInput={(params) => (
                     <TextField
@@ -1788,10 +1774,10 @@ export default function QuotationEditor() {
                     label="Job Title (PDF signature)"
                     size="small"
                     fullWidth
-                    disabled={isLegacy}
+                    disabled={inputsLocked}
                     value={quotation.preparedByTitle ?? ''}
                     onChange={(e) => setField('preparedByTitle', e.target.value || undefined)}
-                    placeholder={(() => { const c = quotation.preparedBy ? effectiveSalesContacts.find((x) => x.name === quotation.preparedBy) : undefined; return positionFor(c) || 'e.g. Sales Engineer'; })()}
+                    placeholder={(() => { const c = findSalesContact(quotation.preparedBy, effectiveSalesContacts); return positionFor(c) || 'e.g. Sales Engineer'; })()}
                     helperText="Leave blank to auto-resolve from team member record"
                   />
                 </Tooltip>
@@ -1801,7 +1787,7 @@ export default function QuotationEditor() {
                   value={quotation.authorizedBy ?? ''}
                   onChange={(_, v) => setField('authorizedBy', v ?? '')}
                   onInputChange={(_, v, reason) => { if (reason === 'input') setField('authorizedBy', v); }}
-                  disabled={isLegacy}
+                  disabled={inputsLocked}
                   renderOption={staffOption}
                   renderInput={(params) => (
                     <TextField
@@ -1840,11 +1826,22 @@ export default function QuotationEditor() {
                     size="small"
                     checked={!!quotation.pageBreakBeforeTerms}
                     onChange={(e) => setField('pageBreakBeforeTerms', e.target.checked)}
-                    disabled={isLegacy}
+                    disabled={inputsLocked}
                   />
                 }
                 label={<Typography variant="caption">Start Terms on new PDF page</Typography>}
               />
+              {quotation.nonVat && (
+                <TextField
+                  label="Tax Status clause (printed first, bold)"
+                  multiline
+                  minRows={2}
+                  fullWidth
+                  value={quotation.termsOverrides?.taxStatus ?? defaultTaxStatusTerm(ISSUER_NAMES[quotation.kind])}
+                  onChange={(e) => setTermsOverride('taxStatus', e.target.value)}
+                  helperText="Shown because Non-VAT is on. Replaces the default Tax Status wording."
+                />
+              )}
               <TextField
                 label="Scope of Work"
                 multiline
@@ -1922,22 +1919,35 @@ export default function QuotationEditor() {
       {/* Markup, Contingency & Tax */}
       <Paper sx={{ p: 2 }}>
         <Stack spacing={2}>
-          <Stack direction="row" justifyContent="space-between" alignItems="center">
+          <Stack direction="row" flexWrap="wrap" useFlexGap rowGap={1} columnGap={2} justifyContent="space-between" alignItems="center">
             <Typography variant="subtitle2" sx={{ fontWeight: 600 }}>Pricing Controls</Typography>
-            <Stack direction="row" spacing={1} alignItems="center">
+            <Stack direction="row" flexWrap="wrap" useFlexGap spacing={1} alignItems="center">
+              <Tooltip title="Issuer is NON-VAT (percentage tax). No VAT is added; the PDF/Excel show “VAT: N/A (Non-VAT)” and lead the terms with a bold Tax Status clause.">
+                <FormControlLabel
+                  control={
+                    <Switch
+                      size="small"
+                      checked={!!quotation.nonVat}
+                      onChange={(e) => setDraft((d) => d ? ({ ...d, nonVat: e.target.checked, ...(e.target.checked ? { vatPct: 0 } : {}) } as Quotation) : d)}
+                      disabled={inputsLocked}
+                    />
+                  }
+                  label={<Typography variant="body2">Non-VAT</Typography>}
+                />
+              </Tooltip>
               <FormControlLabel
                 control={
                   <Switch
                     size="small"
                     checked={quotation.vatPct > 0}
                     onChange={(e) => setField('vatPct', e.target.checked ? 12 : 0)}
-                    disabled={isLegacy}
+                    disabled={inputsLocked || !!quotation.nonVat}
                   />
                 }
                 label={<Typography variant="body2">Include VAT</Typography>}
               />
               {quotation.vatPct > 0 && (
-                <NumField label="VAT %" value={quotation.vatPct} onChange={(v) => setField('vatPct', v)} sx={{ width: 80 }} disabled={isLegacy} />
+                <NumField label="VAT %" value={quotation.vatPct} onChange={(v) => setField('vatPct', v)} sx={{ width: 80 }} disabled={inputsLocked} />
               )}
             </Stack>
           </Stack>
@@ -1950,7 +1960,7 @@ export default function QuotationEditor() {
                   size="small"
                   checked={!!quotation.deliveryTermsEnabled}
                   onChange={(e) => setField('deliveryTermsEnabled', e.target.checked)}
-                  disabled={isLegacy}
+                  disabled={inputsLocked}
                 />
               }
               label={<Typography variant="body2">Charge delivery fee &amp; minimum-order surcharge</Typography>}
@@ -1958,9 +1968,9 @@ export default function QuotationEditor() {
             {quotation.deliveryTermsEnabled && (
               <>
                 <Box sx={{ display: 'grid', gridTemplateColumns: { xs: '1fr', sm: '1fr 1fr', md: '1fr 1fr 1fr' }, gap: 2, mt: 1 }}>
-                  <NumField label="Delivery Fee (₱)" value={quotation.deliveryFee ?? 0} onChange={(v) => setField('deliveryFee', v)} helperText="Base freight/delivery charge" disabled={isLegacy} sx={{ width: '100%' }} />
-                  <NumField label="Min. order (₱)" value={quotation.minOrderThreshold ?? 50000} onChange={(v) => setField('minOrderThreshold', v)} helperText="Below this, add the surcharge" disabled={isLegacy} sx={{ width: '100%' }} />
-                  <NumField label="Small-order surcharge (₱)" value={quotation.smallOrderFee ?? 5000} onChange={(v) => setField('smallOrderFee', v)} helperText="Added when under minimum" disabled={isLegacy} sx={{ width: '100%' }} />
+                  <NumField label="Delivery Fee (₱)" value={quotation.deliveryFee ?? 0} onChange={(v) => setField('deliveryFee', v)} helperText="Base freight/delivery charge" disabled={inputsLocked} sx={{ width: '100%' }} />
+                  <NumField label="Min. order (₱)" value={quotation.minOrderThreshold ?? 50000} onChange={(v) => setField('minOrderThreshold', v)} helperText="Below this, add the surcharge" disabled={inputsLocked} sx={{ width: '100%' }} />
+                  <NumField label="Small-order surcharge (₱)" value={quotation.smallOrderFee ?? 5000} onChange={(v) => setField('smallOrderFee', v)} helperText="Added when under minimum" disabled={inputsLocked} sx={{ width: '100%' }} />
                 </Box>
                 {totals.subtotal < (quotation.minOrderThreshold ?? 50000) && (
                   <Alert severity="info" sx={{ mt: 1, py: 0 }}>
@@ -1987,7 +1997,7 @@ export default function QuotationEditor() {
                   ? `Client PDF shows ${formatDiscountPct(quotation.discountPct)}% (rounded)`
                   : 'Or use Discount ₱ / Target net below'
               }
-              disabled={isLegacy}
+              disabled={inputsLocked}
               sx={{ width: '100%' }}
             />
             <NumField
@@ -2004,7 +2014,7 @@ export default function QuotationEditor() {
                 }
               }}
               helperText="IOCT-only gross-up, folded into markup — never printed on the PDF/Excel"
-              disabled={isLegacy}
+              disabled={inputsLocked}
               sx={{ width: '100%' }}
             />
             <TextField
@@ -2026,7 +2036,7 @@ export default function QuotationEditor() {
                     ? 'Used for product price-contingency forecasts'
                     : 'Blank assumes 3 months after the quotation date'
               }
-              disabled={isLegacy}
+              disabled={inputsLocked}
             />
             <NumField
               label="Discount (₱)"
@@ -2040,7 +2050,7 @@ export default function QuotationEditor() {
                   ? 'Exact peso off the subtotal (e.g. negotiated cut)'
                   : 'Add line items first'
               }
-              disabled={isLegacy || !totals || totals.subtotal <= 0}
+              disabled={inputsLocked || !totals || totals.subtotal <= 0}
               sx={{ width: '100%' }}
             />
             <NumField
@@ -2055,7 +2065,7 @@ export default function QuotationEditor() {
                   ? 'Type the figure you want to charge (e.g. 532000 for 14 × 38000)'
                   : 'Add line items first'
               }
-              disabled={isLegacy || !totals || totals.subtotal <= 0}
+              disabled={inputsLocked || !totals || totals.subtotal <= 0}
               sx={{ width: '100%' }}
             />
           </Box>
@@ -2064,10 +2074,10 @@ export default function QuotationEditor() {
 
       {/* Section A */}
       <Paper sx={{ p: 2 }}>
-        <Stack direction="row" justifyContent="space-between" alignItems="center" mb={1}>
+        <Stack direction="row" flexWrap="wrap" useFlexGap rowGap={1} columnGap={2} justifyContent="space-between" alignItems="center" mb={1}>
           <Stack direction="row" spacing={2} alignItems="center" flexWrap="wrap" useFlexGap>
             <Typography variant="subtitle2" sx={{ fontWeight: 600 }}>A. General Requirements</Typography>
-            {generalReqtsLocked && !isLegacy && (
+            {generalReqtsLocked && !inputsLocked && (
               <Chip label="Locked — Supply only" size="small" variant="outlined" sx={{ height: 20, fontSize: 11 }} />
             )}
             <FormControlLabel
@@ -2082,7 +2092,7 @@ export default function QuotationEditor() {
               label={<Typography variant="caption">Group in PDF/Excel</Typography>}
             />
             {!!quotation.exportGeneralReqtsAsLot && (
-              <Stack direction="row" spacing={1} alignItems="center">
+              <Stack direction="row" flexWrap="wrap" useFlexGap spacing={1} alignItems="center">
                 <NumField
                   label="Qty"
                   value={generalReqtsExportQty}
@@ -2136,10 +2146,10 @@ export default function QuotationEditor() {
 
       {/* Section B */}
       <Paper sx={{ p: 2 }}>
-        <Stack direction="row" justifyContent="space-between" alignItems="center" mb={1}>
+        <Stack direction="row" flexWrap="wrap" useFlexGap rowGap={1} columnGap={2} justifyContent="space-between" alignItems="center" mb={1}>
           <Stack direction="row" spacing={2} alignItems="center" flexWrap="wrap" useFlexGap>
             <Typography variant="subtitle2" sx={{ fontWeight: 600 }}>B. Supply of Components</Typography>
-            {componentsLocked && !isLegacy && (
+            {componentsLocked && !inputsLocked && (
               <Chip label="Locked — Services only" size="small" variant="outlined" sx={{ height: 20, fontSize: 11 }} />
             )}
             <FormControlLabel
@@ -2226,11 +2236,11 @@ export default function QuotationEditor() {
 
       {/* Section C — Scope of Works (deliverables) */}
       <Paper sx={{ p: 2 }}>
-        <Stack direction="row" justifyContent="space-between" alignItems="center" mb={1}>
-          <Box>
-            <Stack direction="row" spacing={1} alignItems="center">
+        <Stack direction="row" flexWrap="wrap" useFlexGap rowGap={1} columnGap={2} justifyContent="space-between" alignItems="center" mb={1}>
+          <Box sx={{ minWidth: 0 }}>
+            <Stack direction="row" flexWrap="wrap" useFlexGap spacing={1} alignItems="center">
               <Typography variant="subtitle2" sx={{ fontWeight: 600 }}>C. Engineering Services</Typography>
-              {servicesLocked && !isLegacy && (
+              {servicesLocked && !inputsLocked && (
                 <Chip label="Locked — Supply only" size="small" variant="outlined" sx={{ height: 20, fontSize: 11 }} />
               )}
             </Stack>
@@ -2242,7 +2252,7 @@ export default function QuotationEditor() {
                   : 'Scope of Works — each deliverable priced individually.'}
             </Typography>
           </Box>
-          <Stack direction="row" spacing={1} alignItems="center">
+          <Stack direction="row" flexWrap="wrap" useFlexGap spacing={1} alignItems="center">
             <FormControlLabel
               control={<Switch size="small" checked={quotation.servicesFromManpower} onChange={(e) => setField('servicesFromManpower', e.target.checked)} disabled={servicesLocked} />}
               label={<Typography variant="caption">Price from manpower</Typography>}
@@ -2321,9 +2331,9 @@ export default function QuotationEditor() {
 
         {quotation.servicesFromManpower && (
           <Box sx={{ mt: 3 }}>
-            <Stack direction="row" justifyContent="space-between" alignItems="center" mb={1}>
+            <Stack direction="row" flexWrap="wrap" useFlexGap rowGap={1} columnGap={2} justifyContent="space-between" alignItems="center" mb={1}>
               <Typography variant="body2" sx={{ fontWeight: 600 }}>Manpower (cost basis)</Typography>
-              <Stack direction="row" spacing={2} alignItems="center">
+              <Stack direction="row" flexWrap="wrap" useFlexGap spacing={2} alignItems="center">
                 {!quotation.servicesPerLinePricing && (
                   <Typography variant="caption" color="text.secondary">
                     Subtotal = Manpower cost / LOT × {engineeringServicesQty} LOT
@@ -2457,7 +2467,7 @@ export default function QuotationEditor() {
             <Typography variant="body2" sx={{ fontFamily: 'monospace', textAlign: 'right' }}>{PHP(totals.smallOrderSurcharge ?? 0)}</Typography>
             <Box />
           </>}
-          {quotation.vatPct > 0 && <>
+          {!quotation.nonVat && quotation.vatPct > 0 && <>
             <Typography variant="body2">VAT ({quotation.vatPct}%)</Typography>
             <Typography variant="body2" sx={{ fontFamily: 'monospace', textAlign: 'right' }}>{PHP(totals.vat)}</Typography>
             <Box />
@@ -2545,6 +2555,30 @@ export default function QuotationEditor() {
         </Box>
       </Paper>
 
+      {/* Phones: keep the numbers that matter in view while editing lines */}
+      <Box
+        sx={{
+          display: 'flex', position: 'sticky', bottom: 8, zIndex: 5,
+          alignItems: 'center', justifyContent: 'space-between', gap: 1,
+          px: 1.5, py: 1, borderRadius: 1.5, bgcolor: 'primary.main', color: 'white', boxShadow: 6,
+          // Shown on every phone/tablet screen (portrait or landscape); hidden on laptops/desktops.
+          '@media (min-width: 900px) and (min-height: 601px)': { display: 'none' },
+          // Landscape phones are short — keep it slim.
+          '@media (max-height: 600px)': { py: 0.5 },
+        }}
+      >
+        <Box sx={{ minWidth: 0 }}>
+          <Typography variant="caption" sx={{ display: 'block', color: 'rgba(255,255,255,0.75)', lineHeight: 1.2 }}>Margin</Typography>
+          <Typography variant="body2" sx={{ fontFamily: 'monospace', fontWeight: 600 }}>
+            {(marginSummary?.pct ?? 0).toFixed(1)}%
+          </Typography>
+        </Box>
+        <Box sx={{ textAlign: 'right' }}>
+          <Typography variant="caption" sx={{ display: 'block', color: 'rgba(255,255,255,0.75)', lineHeight: 1.2 }}>GRAND TOTAL</Typography>
+          <Typography variant="subtitle1" sx={{ fontFamily: 'monospace', fontWeight: 700, lineHeight: 1.2 }}>{PHP(totals.grandTotal)}</Typography>
+        </Box>
+      </Box>
+
       {/* Saved-version history */}
       <DuplicateQuotationDialog
         open={duplicateOpen}
@@ -2629,7 +2663,7 @@ export default function QuotationEditor() {
                       </TableCell>
                       <TableCell align="right" sx={{ fontFamily: 'monospace' }}>{total}</TableCell>
                       <TableCell align="right">
-                        {!isLegacy && (
+                        {!inputsLocked && (
                           <Button size="small" startIcon={<UndoIcon />} onClick={() => restoreVersion(v)}>
                             Restore
                           </Button>
@@ -2732,6 +2766,7 @@ export default function QuotationEditor() {
       >
         <DialogTitle sx={{ fontWeight: 600 }}>Confirm Terms &amp; Conditions</DialogTitle>
         <DialogContent>
+          {exportConfirmOpen && <InternalTextWarning findings={findInternalLookingText(quotation)} />}
           <Typography variant="body2" color="text.secondary" sx={{ mb: 2 }}>
             Before exporting this quotation to the client, please confirm the Terms &amp; Conditions
             — especially Delivery — are correct and up to date.
@@ -2770,6 +2805,27 @@ export default function QuotationEditor() {
           </Button>
         </DialogActions>
       </Dialog>
+
+      <Dialog open={xlsxWarnOpen} onClose={() => setXlsxWarnOpen(false)} maxWidth="sm" fullWidth>
+        <DialogTitle sx={{ fontWeight: 600 }}>Possible internal text</DialogTitle>
+        <DialogContent>
+          {xlsxWarnOpen && <InternalTextWarning findings={findInternalLookingText(quotation)} />}
+          <Typography variant="body2" color="text.secondary">Export the Excel anyway, or go back and move that wording into the lines' internal notes?</Typography>
+        </DialogContent>
+        <DialogActions sx={{ px: 3, pb: 2 }}>
+          <Button onClick={() => setXlsxWarnOpen(false)}>Go back</Button>
+          <Button variant="contained" startIcon={<GridOnIcon />} onClick={() => { setXlsxWarnOpen(false); void exportXlsx(); }}>Export anyway</Button>
+        </DialogActions>
+      </Dialog>
+
+      <InternalNoteDialog
+        open={!!noteTarget}
+        lineLabel={noteLine ? (noteLine.description || noteLine.code || '') : ''}
+        note={noteLine?.internalNote}
+        readOnly={inputsLocked}
+        onSave={saveInternalNote}
+        onClose={() => setNoteTarget(null)}
+      />
 
       <ProductPickerDialog
         open={catalogOpen}

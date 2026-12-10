@@ -5,6 +5,7 @@ const path = require('path');
 const crypto = require('crypto');
 const { createProductHistoryRouter } = require('./server/calcsheetProductHistoryRouter');
 const { validateQuotationPurchaseTiming } = require('./server/calcsheetPurchaseTiming');
+const { resolveActiFronting } = require('./server/actiFronting');
 const { loadAiAssistConfig } = require('./server/aiAssist/config');
 const { createAiAssistRouter } = require('./server/aiAssist/router');
 const { createToolRegistry: createAiAssistToolRegistry } = require('./server/aiAssist/tools');
@@ -14,6 +15,16 @@ const { GoogleGenAI: AiAssistGoogleGenAI } = require('@google/genai');
 const { createFinanceTraceRouter } = require('./server/financeTraceRouter');
 const { createBackupsRouter } = require('./server/backups/router');
 const { createSoaRouter } = require('./server/soa/soaRouter');
+const { createBlsRouter } = require('./server/bls/blsRouter');
+const { createApiAccessGate } = require('./server/apiAccess');
+const agentAccess = require('./server/agentAccess');
+const { hashPassword, verifyPassword } = require('./server/passwords');
+const { createLoginThrottle, clientAddress, retryMinutes } = require('./server/loginThrottle');
+const { createChangePasswordHandler } = require('./server/changePassword');
+
+// Production = Cloud Functions (K_SERVICE) or an explicit NODE_ENV; everything
+// else is a dev machine.
+const IS_PRODUCTION = process.env.NODE_ENV === 'production' || !!process.env.K_SERVICE;
 
 const app = express();
 const PORT = process.env.PORT || 3001;
@@ -22,24 +33,27 @@ const ALLOWED_ORIGINS = [
   'https://pm.iocontroltech.com',
   'https://pmv2-851ae.web.app',
   'https://pmv2-851ae.firebaseapp.com',
-  'http://localhost:3000',
-  'http://localhost:3001',
-  'http://localhost:5173', // Calcsheet Vite dev server
 ];
 app.use(cors({
   origin: (origin, callback) => {
     if (!origin || ALLOWED_ORIGINS.includes(origin)) return callback(null, true);
-    // Dev only: allow private-LAN origins so you can test from a phone/other device on the same network.
-    if (process.env.NODE_ENV !== 'production' &&
+    // Dev only: allow localhost and private-LAN origins so you can test from a phone/other device on the same network.
+    if (!IS_PRODUCTION &&
         /^http:\/\/(localhost|127\.0\.0\.1|192\.168\.\d+\.\d+|10\.\d+\.\d+\.\d+|172\.(1[6-9]|2\d|3[01])\.\d+\.\d+|100\.(6[4-9]|[7-9]\d|1[01]\d|12[0-7])\.\d+\.\d+):\d+$/.test(origin)) {
       return callback(null, true);
     }
-    callback(new Error('Not allowed by CORS'));
+    // Not allowed: answer without CORS headers so the browser blocks it, rather
+    // than throwing (which turned every such request into a 500). Non-browser
+    // callers still have to pass the /api login gate below.
+    callback(null, false);
   },
   credentials: true,
 }));
 app.use(express.json({ limit: '50mb' }));
 app.use(express.urlencoded({ extended: true, limit: '50mb' }));
+// Every /api route requires an approved user unless server/apiAccess.js lists it
+// as public. Keep this above all routes (server/apiAccess.test.js checks).
+app.use(createApiAccessGate({ getCurrentUser, isActiveUser }));
 
 // Initialize Firebase Admin (Firestore)
 const admin = require('firebase-admin');
@@ -54,39 +68,28 @@ if (!admin.apps.length) {
 const db = admin.firestore();
 const FieldValue = admin.firestore.FieldValue;
 
-console.log('Connected to Firebase Firestore');
-if (require.main === module) {
-  createDefaultUsers();
-  startServer();
-}
+// Attempt limits on the public auth routes (see server/loginThrottle.js). The
+// per-address budgets are generous because the office shares one address.
+const loginThrottle = createLoginThrottle({
+  db,
+  policies: {
+    login: { max: 5, windowMs: 15 * 60 * 1000, lockMs: 15 * 60 * 1000 },
+    'login-ip': { max: 30, windowMs: 15 * 60 * 1000, lockMs: 15 * 60 * 1000 },
+    // max counts the attempt that gets refused, so these allow 5 per hour.
+    register: { max: 6, windowMs: 60 * 60 * 1000, lockMs: 60 * 60 * 1000 },
+    forgot: { max: 6, windowMs: 60 * 60 * 1000, lockMs: 60 * 60 * 1000 },
+  },
+});
+const tooManyAttempts = (ms) => {
+  const m = retryMinutes(ms);
+  return `Too many attempts. Try again in ${m} minute${m === 1 ? '' : 's'}.`;
+};
 
-// Create default users on startup
-async function createDefaultUsers() {
-  const defaults = [
-    { username: 'TJC', email: 'tyronejames.caballero@gmail.com', password: 'IOCT0201!', role: 'superadmin', full_name: 'Tyrone James Caballero', contact_number: '+63 969 162 2660', approved: 1 },
-    { username: 'admin', email: 'admin@netpacific.com', password: 'admin123', role: 'admin', full_name: null, contact_number: null, approved: 1 },
-    { username: 'user', email: 'user@netpacific.com', password: 'user123', role: 'user', full_name: null, contact_number: null, approved: 1 },
-    { username: 'projects', email: 'projects@iocontroltech.com', password: 'IOCT0201!', role: 'admin', full_name: null, contact_number: null, approved: 1 },
-  ];
-  for (const u of defaults) {
-    try {
-      const snap = await db.collection('users').where('username', '==', u.username).limit(1).get();
-      if (snap.empty) {
-        const passwordHash = Buffer.from(u.password).toString('base64');
-        const now = Math.floor(Date.now() / 1000);
-        await db.collection('users').add({ username: u.username, email: u.email, password_hash: passwordHash, role: u.role, approved: u.approved, full_name: u.full_name, designation: null, contact_number: u.contact_number, created_at: now, updated_at: now });
-        console.log(`Default user created: ${u.username}`);
-      } else if (u.username === 'TJC') {
-        const existing = snap.docs[0].data();
-        const patch = {};
-        if (!existing.full_name) patch.full_name = 'Tyrone James Caballero';
-        if (!existing.contact_number) patch.contact_number = '+63 969 162 2660';
-        if (Object.keys(patch).length > 0) await snap.docs[0].ref.update(patch);
-      }
-    } catch (e) {
-      console.error(`Error creating default user ${u.username}:`, e.message);
-    }
-  }
+console.log('Connected to Firebase Firestore');
+// Accounts are created only through /api/auth/register or the superadmin user
+// management screen — there is no startup seed.
+if (require.main === module) {
+  startServer();
 }
 
 async function syncOperationsStatusToCalcsheet(mainProjectId, projectData) {
@@ -129,24 +132,56 @@ function primaryClientContact(client) {
 // anyone who learned/guessed a user's Firestore doc id could forge by hand,
 // with no expiry ever enforced. See docs/agent/PROJECT_STATE.md 2026-08-17.
 const AUTH_SESSION_TTL_MS = 30 * 24 * 60 * 60 * 1000; // 30 days, absolute
+// Sessions minted before this version are refused. Bumping it logs everyone out
+// once (done for v2 after the 2026-10 audit: full backups had carried live tokens).
+const AUTH_SESSION_VERSION = 2;
 
 async function mintAuthSession(userId, username) {
   const token = crypto.randomBytes(32).toString('hex');
   await db.collection('auth_sessions').doc(token).set({
     userId,
     username,
+    v: AUTH_SESSION_VERSION,
     createdAt: Date.now(),
     expiresAt: Date.now() + AUTH_SESSION_TTL_MS,
   });
   return token;
 }
 
-// Helper: get current user from Bearer token
-async function getCurrentUser(req) {
+// Ends every login and phone-scanner session of a user, except the caller's own
+// `keepToken` (so a superadmin editing their own account isn't logged out).
+// Used when a password, role or approval changes, or the user is deleted.
+async function revokeUserSessions(userId, keepToken) {
+  for (const collection of ['auth_sessions', 'scanner_sessions']) {
+    const snap = await db.collection(collection).where('userId', '==', String(userId)).get();
+    const refs = snap.docs.filter((d) => d.id !== keepToken).map((d) => d.ref);
+    for (let i = 0; i < refs.length; i += 500) {
+      const batch = db.batch();
+      refs.slice(i, i + 500).forEach((ref) => batch.delete(ref));
+      await batch.commit();
+    }
+  }
+}
+
+function bearerToken(req) {
+  const authHeader = req.headers.authorization;
+  return authHeader && authHeader.startsWith('Bearer ') ? authHeader.substring(7) : null;
+}
+
+// Helper: get current user from Bearer token. Resolved once per request — the
+// /api access gate and the route handler share the lookup.
+function getCurrentUser(req) {
+  if (!req._currentUserPromise) req._currentUserPromise = lookupCurrentUser(req);
+  return req._currentUserPromise;
+}
+
+async function lookupCurrentUser(req) {
   const authHeader = req.headers.authorization;
   if (!authHeader || !authHeader.startsWith('Bearer ')) return null;
   const token = authHeader.substring(7);
   try {
+    // Agent API keys ('agk_'): limited to AGENT_ROUTES by the /api gate.
+    if (agentAccess.isAgentKey(token)) return await agentAccess.lookupAgentKey(db, token);
     // Scanner (QR-paired) sessions use 'scan_'-prefixed tokens; everything
     // else is a login session minted by mintAuthSession.
     if (token.startsWith('scan_')) {
@@ -161,7 +196,7 @@ async function getCurrentUser(req) {
     const sessSnap = await db.collection('auth_sessions').doc(token).get();
     if (!sessSnap.exists) return null;
     const sess = sessSnap.data();
-    if (!sess || Date.now() > sess.expiresAt) return null;
+    if (!sess || Date.now() > sess.expiresAt || (sess.v || 1) < AUTH_SESSION_VERSION) return null;
     const userDoc = await db.collection('users').doc(sess.userId).get();
     if (!userDoc.exists) return null;
     return { id: userDoc.id, ...userDoc.data() };
@@ -170,30 +205,58 @@ async function getCurrentUser(req) {
   }
 }
 
-// Liquidation form numbers append the submitter's initials, e.g. LQ26-022-RJR.
-// Prefer an explicit `initials` field on the user doc (set for accounts whose
-// username isn't already initials-style, e.g. Renzel/Kim/Nylle); fall back to
-// username for accounts where it already is (TJC, RJR, ...).
-function formSubmitterInitials(user) {
-  const raw = (user && (user.initials || user.username)) ? String(user.initials || user.username) : '';
-  return raw.toUpperCase().replace(/[^A-Z0-9]/g, '') || 'NA';
+// Liquidation form numbers (LQ<YY>-<###>-<INITIALS>) are assigned on submit by
+// server/liquidationFormNo.js; see the header there for why.
+const liqFormNo = require('./server/liquidationFormNo');
+const liqFormYy = () => phYearMonth(new Date()).slice(0, 2);
+const previewLiquidationFormNo = (user) => liqFormNo.previewLiquidationFormNo(db, user, liqFormYy());
+const allocateLiquidationFormNo = (user) => liqFormNo.allocateLiquidationFormNo(db, user, liqFormYy());
+
+// Graph calls relabelReceipts needs to move draft-time receipts into the folder
+// for the number assigned on submit.
+async function liquidationReceiptGraph() {
+  const token = await getGraphAppToken();
+  const driveId = await resolveCorporateDriveId(token);
+  const base = `https://graph.microsoft.com/v1.0/drives/${driveId}/items`;
+  const call = async (url, opts = {}) => {
+    const resp = await fetch(url, { ...opts, headers: { Authorization: 'Bearer ' + token, 'Content-Type': 'application/json' } });
+    if (resp.status === 204) return null;
+    const body = await resp.json().catch(() => ({}));
+    if (!resp.ok) throw Object.assign(new Error(JSON.stringify(body)), { status: resp.status });
+    return body;
+  };
+  return {
+    getItem: (id) => call(`${base}/${encodeURIComponent(id)}`),
+    updateItem: (id, patch) => call(`${base}/${encodeURIComponent(id)}`, { method: 'PATCH', body: JSON.stringify(patch) }),
+    async ensureSiblingFolder(folderId, name) {
+      const folder = await call(`${base}/${encodeURIComponent(folderId)}`);
+      const yearId = folder.parentReference.id;
+      try {
+        return (await call(`${base}/${encodeURIComponent(yearId)}:/${encodeURIComponent(name)}`)).id;
+      } catch (err) {
+        if (err.status !== 404) throw err;
+        return (await call(`${base}/${encodeURIComponent(yearId)}/children`, { method: 'POST', body: JSON.stringify({ name, folder: {}, '@microsoft.graph.conflictBehavior': 'fail' }) })).id;
+      }
+    },
+    async deleteFolderIfEmpty(folderId) {
+      const folder = await call(`${base}/${encodeURIComponent(folderId)}`);
+      if (folder.folder && folder.folder.childCount === 0) await call(`${base}/${encodeURIComponent(folderId)}`, { method: 'DELETE' });
+    },
+  };
 }
 
-// LQ<YY>-<###>-<INITIALS>, e.g. LQ26-022-RJR — 22nd liquidation submitted in 2026 by RJR.
-// Sequence resets each calendar year (Philippine business date, same convention as
-// nextCaNo/nextIoctProjectNo); only form numbers already carrying that year's prefix count.
-async function nextLiquidationFormNo(user) {
-  const yy = phYearMonth(new Date()).slice(0, 2);
-  const snap = await db.collection('liquidations').where('status', '==', 'submitted').select('form_no').get();
-  const re = new RegExp(`^LQ${yy}-(\\d{3})-`);
-  let maxNum = 0;
-  for (const d of snap.docs) {
-    const fn = d.data().form_no;
-    if (typeof fn !== 'string') continue;
-    const m = fn.match(re);
-    if (m) { const n = parseInt(m[1], 10); if (Number.isFinite(n) && n > maxNum) maxNum = n; }
+// Best-effort: a Graph failure leaves the receipts where they were (links still work).
+async function relabelLiquidationReceipts(receipts, provisionalNo, formNo) {
+  const oldNo = String(provisionalNo || '').trim() || 'draft';
+  if (!receipts.some(r => r && r.oneDriveId) || oldNo === formNo) return receipts;
+  try {
+    const result = await liqFormNo.relabelReceipts(receipts, oldNo, formNo, await liquidationReceiptGraph());
+    if (result.failed) console.warn(`[liquidation] ${result.failed} receipt(s) not moved from ${oldNo} to ${formNo}`);
+    return result.receipts;
+  } catch (err) {
+    console.warn(`[liquidation] receipt relabel ${oldNo} -> ${formNo} skipped:`, err.message);
+    return receipts;
   }
-  return `LQ${yy}-${String(maxNum + 1).padStart(3, '0')}-${formSubmitterInitials(user)}`;
 }
 
 function isActiveUser(user) {
@@ -277,6 +340,7 @@ function userResponse(id, user) {
     full_name: user.full_name || null,
     designation: user.designation || null,
     contact_number: user.contact_number || null,
+    project_monitoring: !!user.project_monitoring,
     created_at: user.created_at,
     updated_at: user.updated_at,
   };
@@ -285,13 +349,23 @@ function userResponse(id, user) {
 app.post('/api/auth/login', async (req, res) => {
   const { username, password } = req.body || {};
   if (!username || !password) return res.json({ success: false, error: 'Username and password are required' });
+  const address = clientAddress(req);
   try {
-    const snap = await db.collection('users').where('username', '==', username).get();
-    if (snap.empty) return res.json({ success: false, error: 'Invalid credentials' });
-    const providedPasswordHash = Buffer.from(password).toString('base64');
-    const candidates = snap.docs
-      .map((doc) => ({ doc, data: doc.data() }))
-      .filter((entry) => entry.data.password_hash === providedPasswordHash)
+    // Locked accounts/addresses don't get a password check at all.
+    const [byUser, byAddress] = await Promise.all([
+      loginThrottle.check('login', username),
+      loginThrottle.check('login-ip', address),
+    ]);
+    const lock = byUser.locked ? byUser : byAddress.locked ? byAddress : null;
+    if (lock) return res.status(429).json({ success: false, error: tooManyAttempts(lock.retryAfterMs) });
+
+    const snap = await db.collection('users').where('username', '==', String(username)).get();
+    const checked = await Promise.all(snap.docs.map(async (doc) => {
+      const data = doc.data();
+      return { doc, data, ...(await verifyPassword(String(password), data.password_hash)) };
+    }));
+    const candidates = checked
+      .filter((entry) => entry.ok)
       .sort((a, b) => {
         const aActive = isActiveUser(a.data) ? 1 : 0;
         const bActive = isActiveUser(b.data) ? 1 : 0;
@@ -300,11 +374,28 @@ app.post('/api/auth/login', async (req, res) => {
         const bUpdated = Number(b.data.updated_at || b.data.created_at || 0);
         return bUpdated - aUpdated;
       });
-    if (candidates.length === 0) return res.json({ success: false, error: 'Invalid credentials' });
-    const userDoc = candidates[0].doc;
-    const user = userDoc.data();
+    if (candidates.length === 0) {
+      // Unknown username and wrong password count the same, so the reply can't
+      // be used to tell which usernames exist.
+      const [u, a] = await Promise.all([loginThrottle.hit('login', username), loginThrottle.hit('login-ip', address)]);
+      const hitLock = u.locked ? u : a.locked ? a : null;
+      if (hitLock) return res.status(429).json({ success: false, error: tooManyAttempts(hitLock.retryAfterMs) });
+      return res.json({ success: false, error: 'Invalid credentials' });
+    }
+    const { doc: userDoc, data: user, needsUpgrade } = candidates[0];
     const approved = user.approved === 1 || user.approved === true;
     if (!approved && user.role !== 'superadmin') return res.json({ success: false, error: 'Account pending approval. Contact an administrator.' });
+    if (needsUpgrade) {
+      // Legacy base64 record: rewrite as a real hash now that we hold the
+      // plaintext. updated_at is left alone so duplicate-username ordering
+      // (see CLAUDE.md follow-up #12) doesn't change.
+      try {
+        await userDoc.ref.update({ password_hash: await hashPassword(String(password)) });
+      } catch (e) {
+        console.error(`Password hash upgrade failed for ${user.username}:`, e.message);
+      }
+    }
+    await Promise.all([loginThrottle.clear('login', username), loginThrottle.clear('login-ip', address)]);
     const token = await mintAuthSession(userDoc.id, user.username);
     res.json({ success: true, user: userResponse(userDoc.id, user), token });
   } catch (err) {
@@ -339,12 +430,14 @@ app.post('/api/auth/register', async (req, res) => {
   if (!emailRegex.test(email)) return res.json({ success: false, error: 'Please enter a valid email address' });
   if (!['user', 'viewer'].includes(role)) return res.json({ success: false, error: 'Invalid role specified' });
   try {
+    const budget = await loginThrottle.hit('register', clientAddress(req));
+    if (budget.locked) return res.status(429).json({ success: false, error: tooManyAttempts(budget.retryAfterMs) });
     const [uSnap, eSnap] = await Promise.all([
       db.collection('users').where('username', '==', username).limit(1).get(),
       db.collection('users').where('email', '==', email).limit(1).get(),
     ]);
     if (!uSnap.empty || !eSnap.empty) return res.json({ success: false, error: 'Username or email already exists' });
-    const passwordHash = Buffer.from(password).toString('base64');
+    const passwordHash = await hashPassword(String(password));
     const createdAt = Math.floor(Date.now() / 1000);
     const ref = await db.collection('users').add({ username, email, password_hash: passwordHash, role, approved: 0, full_name: null, designation: null, contact_number: null, created_at: createdAt, updated_at: createdAt });
     console.log(`New user registered: ${username} (${email}) with role: ${role} (pending approval)`);
@@ -370,6 +463,8 @@ app.post('/api/auth/forgot-password', async (req, res) => {
   const generic = { success: true, message: 'If that account exists, an administrator has been notified to reset your password.' };
   if (!identifier) return res.status(400).json({ success: false, error: 'Enter your username or email.' });
   try {
+    const budget = await loginThrottle.hit('forgot', clientAddress(req));
+    if (budget.locked) return res.status(429).json({ success: false, error: tooManyAttempts(budget.retryAfterMs) });
     let snap = await db.collection('users').where('username', '==', identifier).limit(1).get();
     if (snap.empty) snap = await db.collection('users').where('email', '==', identifier).limit(1).get();
     if (snap.empty) return res.json(generic); // unknown account — say nothing
@@ -394,6 +489,11 @@ app.post('/api/auth/forgot-password', async (req, res) => {
     res.json(generic); // never leak details on the public endpoint
   }
 });
+
+// Signed-in user changes their own password (see server/changePassword.js).
+app.post('/api/auth/change-password', createChangePasswordHandler({
+  db, getCurrentUser, verifyPassword, hashPassword, revokeUserSessions, bearerToken, loginThrottle, tooManyAttempts,
+}));
 
 // ========== USERS ROUTES ==========
 const usersRouter = express.Router();
@@ -438,7 +538,7 @@ usersRouter.post('/', async (req, res) => {
     ]);
     if (!uSnap.empty) return res.status(409).json({ success: false, error: 'Username already exists' });
     if (!eSnap.empty) return res.status(409).json({ success: false, error: 'Email already exists' });
-    const passwordHash = Buffer.from(nextPassword).toString('base64');
+    const passwordHash = await hashPassword(nextPassword);
     const now = Math.floor(Date.now() / 1000);
     const ref = await db.collection('users').add({
       username: nextUsername,
@@ -538,7 +638,8 @@ usersRouter.post('/reset-requests/:id/resolve', async (req, res) => {
       const userRef = db.collection('users').doc(String(reqData.user_id));
       const userDoc = await userRef.get();
       if (!userDoc.exists) return res.status(404).json({ success: false, error: 'User no longer exists' });
-      await userRef.update({ password_hash: Buffer.from(nextPassword).toString('base64'), updated_at: now });
+      await userRef.update({ password_hash: await hashPassword(nextPassword), updated_at: now });
+      await revokeUserSessions(userRef.id, bearerToken(req));
       status = 'resolved';
     }
     await ref.update({ status, resolved_by: user.username, resolved_at: now });
@@ -554,7 +655,7 @@ usersRouter.patch('/:id', async (req, res) => {
   const user = await getCurrentUser(req);
   if (!user) return res.status(401).json({ success: false, error: 'Unauthorized' });
   if (user.role !== 'superadmin') return res.status(403).json({ success: false, error: 'Superadmin only' });
-  const { username, email, password, full_name, designation, contact_number, role, approved } = req.body;
+  const { username, email, password, full_name, designation, contact_number, role, approved, project_monitoring } = req.body;
   const updates = {};
   if (username !== undefined) {
     const nextUsername = String(username).trim();
@@ -571,13 +672,15 @@ usersRouter.patch('/:id', async (req, res) => {
   if (password !== undefined && String(password).length > 0) {
     const nextPassword = String(password);
     if (nextPassword.length < 6) return res.status(400).json({ success: false, error: 'Password must be at least 6 characters long' });
-    updates.password_hash = Buffer.from(nextPassword).toString('base64');
+    updates.password_hash = await hashPassword(nextPassword);
   }
   if (full_name !== undefined) updates.full_name = full_name == null ? null : String(full_name).trim();
   if (designation !== undefined) updates.designation = designation == null ? null : String(designation).trim();
   if (contact_number !== undefined) updates.contact_number = contact_number == null ? null : String(contact_number).trim();
   if (role !== undefined && ['superadmin', 'admin', 'user', 'viewer', 'tax_filer'].includes(role)) updates.role = role;
   if (approved !== undefined) updates.approved = approved ? 1 : 0;
+  // Lets a staff account open Project Monitoring (client route guard).
+  if (project_monitoring !== undefined) updates.project_monitoring = !!project_monitoring;
   if (Object.keys(updates).length === 0) return res.status(400).json({ success: false, error: 'No valid fields to update' });
   updates.updated_at = Math.floor(Date.now() / 1000);
   try {
@@ -601,6 +704,10 @@ usersRouter.patch('/:id', async (req, res) => {
       if (!snap.empty && snap.docs[0].id !== targetId) return res.status(409).json({ success: false, error: 'Email already exists' });
     }
     await ref.update(updates);
+    const accessChanged = updates.password_hash
+      || (updates.role && updates.role !== currentData.role)
+      || (updates.approved === 0 && currentData.approved !== 0);
+    if (accessChanged) await revokeUserSessions(targetId, bearerToken(req));
     const updatedDoc = await ref.get();
     const d = updatedDoc.data();
     res.json({
@@ -647,6 +754,7 @@ async function deleteUserHandler(req, res) {
       if (saSnap.size <= 1) return res.status(400).json({ success: false, error: 'Cannot delete the last superadmin' });
     }
     await targetRef.delete();
+    await revokeUserSessions(targetId);
     console.log(`User ${targetId} deleted by superadmin ${user.username}`);
     res.json({ success: true, message: 'User deleted' });
   } catch (err) {
@@ -954,16 +1062,12 @@ const WHITEBOARD_PERSON_ALIASES = {
   nylle: ['nylle', 'managa'],
   kim: ['kim', 'solis'],
 };
-// Optional note → project/calcsheet-proposal link. Returns the cleaned link,
-// null (explicitly "no link" / clear it), or false if the shape is invalid.
-function sanitizeWhiteboardLink(link) {
-  if (link === undefined || link === null) return null;
-  if (typeof link !== 'object') return false;
-  const { type, id, label } = link;
-  if (!['project', 'calcsheet'].includes(type)) return false;
-  if (!id || typeof id !== 'string') return false;
-  return { type, id, label: String(label || '').trim().slice(0, 200) };
-}
+// Link validation, repeat dates and "done by" rules live in server/whiteboardRules.js (unit-tested).
+const {
+  sanitizeWhiteboardLink, WHITEBOARD_RECURRENCES, SERVER_ONLY_FIELDS, applyDoneTransition, phToday,
+  sanitizeRecurrenceDay, firstDueDate,
+  canViewWhiteboardItem, addSubtask, setSubtaskDone, removeSubtask, addUpdate, removeUpdate,
+} = require('./server/whiteboardRules');
 
 // Team-wide lists on the board (src/types/Whiteboard.ts WHITEBOARD_CATEGORIES).
 const WHITEBOARD_CATEGORIES = ['general', 'project', 'sales', 'finance'];
@@ -999,7 +1103,7 @@ app.post('/api/whiteboard', async (req, res) => {
   try {
     const user = await requireActiveUser(req, res);
     if (!user) return;
-    const { visibility, text, done, dueDate, assignedTo } = req.body || {};
+    const { visibility, text, done, dueDate, assignedTo, recurrence, recurrenceDay } = req.body || {};
     // 'general' = the team-wide General updates list (the whole shared board):
     // always a to-do, visible to everyone, never assigned to a person.
     const kind = visibility === 'general' ? 'todo' : (req.body || {}).kind;
@@ -1010,6 +1114,11 @@ app.post('/api/whiteboard', async (req, res) => {
     const category = (req.body || {}).category || 'general';
     if (!WHITEBOARD_CATEGORIES.includes(category)) return res.status(400).json({ error: 'Invalid category' });
     if (!text || !String(text).trim()) return res.status(400).json({ error: 'Text is required' });
+    // A repeating to-do needs a due date to repeat from — default to today (Philippine time).
+    if (recurrence && (kind !== 'todo' || !WHITEBOARD_RECURRENCES.includes(recurrence))) return res.status(400).json({ error: 'Invalid recurrence' });
+    // Specific day of a repeat: a weekday (weekly) or a day of the month / last day (monthly).
+    const recDay = recurrence ? sanitizeRecurrenceDay(recurrence, recurrenceDay) : null;
+    if (recDay === false) return res.status(400).json({ error: 'Invalid recurrence day' });
     // assignedTo picks the board column (see WHITEBOARD_PEOPLE) — required
     // for a public sticky note (it needs somewhere to live on the board),
     // irrelevant for a private one (shown in "Just for me" instead).
@@ -1021,7 +1130,8 @@ app.post('/api/whiteboard', async (req, res) => {
       kind, visibility, text: String(text).trim(),
       ...(visibility === 'public' ? { assignedTo } : {}),
       ...(visibility === 'general' ? { category } : {}),
-      ...(kind === 'todo' ? { done: !!done, ...(dueDate ? { dueDate } : {}) } : {}),
+      ...(kind === 'todo' ? { done: !!done, ...(dueDate || recurrence ? { dueDate: dueDate || firstDueDate(recurrence, recDay, phToday()) } : {}) } : {}),
+      ...(recurrence ? { recurrence, ...(recDay !== null ? { recurrenceDay: recDay } : {}) } : {}),
       ...(link ? { link } : {}),
       createdBy: user.id,
       createdByName: user.full_name || user.username || 'Someone',
@@ -1063,7 +1173,27 @@ app.put('/api/whiteboard/:id', async (req, res) => {
         ...('category' in req.body ? { category: req.body.category } : {}),
       }
       : { ...req.body };
+    // Who-did-it / bookkeeping fields are server-only — never taken from the client.
+    for (const f of SERVER_ONLY_FIELDS) delete patch[f];
     if ('category' in patch && !WHITEBOARD_CATEGORIES.includes(patch.category)) return res.status(400).json({ error: 'Invalid category' });
+    let defaultedDueDate = null;
+    if ('recurrence' in patch || 'recurrenceDay' in patch) {
+      const rule = 'recurrence' in patch ? (patch.recurrence || null) : (existing.recurrence || null);
+      if (!rule) {
+        patch.recurrence = FieldValue.delete();
+        patch.recurrenceDay = FieldValue.delete();
+      } else {
+        if (!WHITEBOARD_RECURRENCES.includes(rule) || existing.kind !== 'todo') return res.status(400).json({ error: 'Invalid recurrence' });
+        // Changing the rule without sending a day resets the day (a weekday means nothing for "monthly").
+        const dayInput = 'recurrenceDay' in patch ? patch.recurrenceDay : ('recurrence' in patch ? null : existing.recurrenceDay);
+        const day = sanitizeRecurrenceDay(rule, dayInput);
+        if (day === false) return res.status(400).json({ error: 'Invalid recurrence day' });
+        patch.recurrence = rule;
+        patch.recurrenceDay = day === null ? FieldValue.delete() : day;
+        const hasDue = 'dueDate' in patch ? !!patch.dueDate : !!existing.dueDate;
+        if (!hasDue) { defaultedDueDate = firstDueDate(rule, day, phToday()); patch.dueDate = defaultedDueDate; }
+      }
+    }
     if ('assignedTo' in patch) {
       if (patch.assignedTo === null || patch.assignedTo === '') patch.assignedTo = FieldValue.delete();
       else if (!Object.keys(WHITEBOARD_PERSON_ALIASES).includes(patch.assignedTo)) return res.status(400).json({ error: 'Invalid assignedTo' });
@@ -1074,9 +1204,111 @@ app.put('/api/whiteboard/:id', async (req, res) => {
       if (link === false) return res.status(400).json({ error: 'Invalid link' });
       patch.link = link;
     }
-    await ref.update({ ...patch, updatedAt: new Date().toISOString() });
-    res.json({ success: true });
+    const nowIso = new Date().toISOString();
+    const { patch: finalPatch, spawn } = applyDoneTransition({
+      existing, existingId: snap.id, patch, nowIso, deleteField: FieldValue.delete(),
+      actor: { id: user.id, name: user.full_name || user.username || 'Someone' },
+    });
+    let spawned = null;
+    if (spawn) {
+      // Ticking a repeating to-do creates the next one — atomically with marking this one done.
+      const nextRef = db.collection('whiteboard_items').doc();
+      const batch = db.batch();
+      batch.set(nextRef, spawn);
+      batch.update(ref, { ...finalPatch, spawnedNextId: nextRef.id, updatedAt: nowIso });
+      await batch.commit();
+      spawned = { ...spawn, id: nextRef.id };
+    } else {
+      await ref.update({ ...finalPatch, updatedAt: nowIso });
+    }
+    const ticked = 'done' in finalPatch && finalPatch.done === true && !existing.done;
+    res.json({
+      success: true,
+      ...(ticked ? { doneBy: user.id, doneByName: user.full_name || user.username || 'Someone', doneAt: nowIso } : {}),
+      ...(defaultedDueDate ? { dueDate: defaultedDueDate } : {}),
+      ...(spawned ? { spawned } : {}),
+    });
   } catch (err) { res.status(500).json({ error: 'Failed to update whiteboard item' }); }
+});
+
+// Subtasks and status notes — each change is a read-modify-write of one array on the item, done in a
+// transaction so two people posting at once can't overwrite each other. `apply` (see
+// server/whiteboardRules.js) returns { error, status } or { patch, response }.
+async function mutateWhiteboardItem(req, res, apply) {
+  const user = await requireActiveUser(req, res);
+  if (!user) return;
+  const ref = db.collection('whiteboard_items').doc(req.params.id);
+  const nowIso = new Date().toISOString();
+  const actor = { id: user.id, name: user.full_name || user.username || 'Someone' };
+  const outcome = await db.runTransaction(async (tx) => {
+    const snap = await tx.get(ref);
+    // A private item is invisible to everyone but its poster — same answer as a missing one.
+    if (!snap.exists || !canViewWhiteboardItem(snap.data(), user.id)) return { status: 404, error: 'Item not found' };
+    const existing = snap.data();
+    const result = apply({ existing, actor, isOwner: existing.createdBy === user.id, nowIso });
+    if (result.error) return result;
+    tx.update(ref, { ...result.patch, updatedAt: nowIso });
+    return { response: { success: true, ...result.response, updatedAt: nowIso } };
+  });
+  if (outcome.error) return res.status(outcome.status).json({ error: outcome.error });
+  res.json(outcome.response);
+}
+
+// Add a subtask — anyone who can see the item (the poster and the person who added it can remove it again).
+app.post('/api/whiteboard/:id/subtasks', async (req, res) => {
+  try {
+    await mutateWhiteboardItem(req, res, ({ existing, actor, nowIso }) => {
+      const out = addSubtask(existing.subtasks, { id: crypto.randomUUID(), text: (req.body || {}).text, actor, nowIso });
+      return out.error ? out : { patch: { subtasks: out.subtasks }, response: { subtasks: out.subtasks } };
+    });
+  } catch (err) { res.status(500).json({ error: 'Failed to add subtask' }); }
+});
+
+// Tick / untick a subtask — anyone who can see the item.
+app.put('/api/whiteboard/:id/subtasks/:subtaskId', async (req, res) => {
+  try {
+    await mutateWhiteboardItem(req, res, ({ existing, actor, nowIso }) => {
+      const out = setSubtaskDone(existing.subtasks, req.params.subtaskId, !!(req.body || {}).done, { actor, nowIso });
+      return out.error ? out : { patch: { subtasks: out.subtasks }, response: { subtasks: out.subtasks } };
+    });
+  } catch (err) { res.status(500).json({ error: 'Failed to update subtask' }); }
+});
+
+app.delete('/api/whiteboard/:id/subtasks/:subtaskId', async (req, res) => {
+  try {
+    await mutateWhiteboardItem(req, res, ({ existing, actor, isOwner }) => {
+      const out = removeSubtask(existing.subtasks, req.params.subtaskId, { actorId: actor.id, isOwner });
+      return out.error ? out : { patch: { subtasks: out.subtasks }, response: { subtasks: out.subtasks } };
+    });
+  } catch (err) { res.status(500).json({ error: 'Failed to delete subtask' }); }
+});
+
+// Post a dated status note — anyone who can see the item, optionally moving the progress bar with it.
+app.post('/api/whiteboard/:id/updates', async (req, res) => {
+  try {
+    await mutateWhiteboardItem(req, res, ({ existing, actor, nowIso }) => {
+      const { text, progress } = req.body || {};
+      const out = addUpdate(existing.updates, { id: crypto.randomUUID(), text, progress, actor, nowIso });
+      if (out.error) return out;
+      return {
+        patch: { updates: out.updates, progress: out.progress === null ? FieldValue.delete() : out.progress },
+        response: { updates: out.updates, progress: out.progress },
+      };
+    });
+  } catch (err) { res.status(500).json({ error: 'Failed to post note' }); }
+});
+
+app.delete('/api/whiteboard/:id/updates/:updateId', async (req, res) => {
+  try {
+    await mutateWhiteboardItem(req, res, ({ existing, actor, isOwner }) => {
+      const out = removeUpdate(existing.updates, req.params.updateId, { actorId: actor.id, isOwner });
+      if (out.error) return out;
+      return {
+        patch: { updates: out.updates, progress: out.progress === null ? FieldValue.delete() : out.progress },
+        response: { updates: out.updates, progress: out.progress },
+      };
+    });
+  } catch (err) { res.status(500).json({ error: 'Failed to delete note' }); }
 });
 
 app.delete('/api/whiteboard/:id', async (req, res) => {
@@ -1342,18 +1574,9 @@ app.post('/api/project-expenses/migrate-from-localstorage', async (req, res) => 
 // the payroll_sync_* overhead sync: a deterministic doc id keyed on the source
 // expense, upsert on out-of-pocket, delete otherwise. Never throws to caller.
 // ---------------------------------------------------------------------------
-function normalizeFundingSource(fs) {
-  if (!fs || typeof fs !== 'object') return null;
-  const type = fs.type === 'investor_outofpocket' ? 'investor_outofpocket' : 'corporate_bank';
-  const out = { type };
-  if (type === 'investor_outofpocket' && typeof fs.investor === 'string' && fs.investor.trim()) {
-    out.investor = fs.investor.trim();
-    if (typeof fs.linkedInvestmentId === 'string' && fs.linkedInvestmentId.trim()) {
-      out.linkedInvestmentId = fs.linkedInvestmentId.trim();
-    }
-  }
-  return out;
-}
+// Rules live in server/fundingSource.js: `treatment` (company_funded |
+// equity_contribution) beside the original `type`, and only capital syncs.
+const { normalizeFundingSource, isEquityFunding, liquidationEquityError } = require('./server/fundingSource');
 
 // project_expenses keys the project ref as `projectId`; cash_advances (a plain Firestore
 // doc predating the camelCase convention) keys it as `project_id`. Everything else (overhead,
@@ -1362,13 +1585,14 @@ function projectIdForFundingDoc(collection, doc) {
   if (collection === 'project_expenses') return doc.projectId || null;
   if (collection === 'cash_advances') return doc.project_id || null;
   if (collection === 'reimbursements') return doc.projectId || null;
+  if (collection === 'reimbursement_payments') return null;
   return null;
 }
 
 function investmentCategoryForFundingDoc(collection) {
   if (collection === 'project_expenses') return 'Project Expense';
   if (collection === 'cash_advances') return 'Cash Advance';
-  if (collection === 'reimbursements') return 'Reimbursement';
+  if (collection === 'reimbursements' || collection === 'reimbursement_payments') return 'Reimbursement';
   return 'Overhead';
 }
 
@@ -1397,7 +1621,7 @@ async function syncExpenseFundingInvestment(id, collection, doc) {
   const invRef = db.collection('investments').doc(`expense_sync_${id}`);
   try {
     const fs = doc && doc.fundingSource;
-    const isOutOfPocket = fs && fs.type === 'investor_outofpocket' && typeof fs.investor === 'string' && fs.investor.trim();
+    const isOutOfPocket = isEquityFunding(fs);
     const linkedId = isOutOfPocket && typeof fs.linkedInvestmentId === 'string' && fs.linkedInvestmentId.trim()
       ? fs.linkedInvestmentId.trim() : null;
 
@@ -1549,7 +1773,8 @@ app.post('/api/project-expenses', async (req, res) => {
           if (typeof exp.deductible === 'boolean') doc.deductible = exp.deductible;
           if (exp.deductibleReason) doc.deductibleReason = String(exp.deductibleReason);
           const fundingSource = normalizeFundingSource(exp.fundingSource);
-          if (fundingSource) doc.fundingSource = fundingSource;
+          // A liquidation row is recorded by its liquidation; it never doubles as capital.
+          if (fundingSource && !(doc.sourceType === 'liquidation_sync' && isEquityFunding(fundingSource))) doc.fundingSource = fundingSource;
           batch.set(ref, doc);
           inserted.push({ id: ref.id, ...doc });
         }
@@ -1559,7 +1784,7 @@ app.post('/api/project-expenses', async (req, res) => {
       // rows that actually carry an investor_outofpocket funding source need a
       // write — skip the rest so a large legacy-import batch doesn't issue a
       // no-op delete() per plain row.
-      const outOfPocketInserted = inserted.filter(exp => exp.fundingSource && exp.fundingSource.type === 'investor_outofpocket');
+      const outOfPocketInserted = inserted.filter(exp => isEquityFunding(exp.fundingSource));
       await Promise.all(outOfPocketInserted.map(exp => syncExpenseFundingInvestment(exp.id, 'project_expenses', exp)));
       return res.status(201).json({ success: true, count: inserted.length, expenses: inserted });
     }
@@ -1659,7 +1884,9 @@ app.patch('/api/project-expenses/:id', async (req, res) => {
     if (deductibleReason !== undefined) allowed.deductibleReason = deductibleReason == null ? null : String(deductibleReason);
     if (fundingSource !== undefined) {
       const nf = normalizeFundingSource(fundingSource);
-      allowed.fundingSource = (nf && nf.type === 'investor_outofpocket') ? nf : FieldValue.delete();
+      const fundingError = liquidationEquityError(snap.data(), nf);
+      if (fundingError) return res.status(400).json({ success: false, error: fundingError });
+      allowed.fundingSource = nf || FieldValue.delete();
     }
     if (Object.keys(allowed).length === 0) return res.status(400).json({ success: false, error: 'No valid fields to update' });
     allowed.updatedAt = new Date().toISOString();
@@ -1851,7 +2078,7 @@ const promoteExpenseToLiquidation = (collectionName) => async (req, res) => {
         }
       }
       // Same LQ<YY><###>-<INITIALS> numbering scheme as /api/liquidations/next-form-no.
-      formNo = await nextLiquidationFormNo(targetUser);
+      formNo = await allocateLiquidationFormNo(targetUser);
       const liquidationRef = db.collection('liquidations').doc();
       batch.set(liquidationRef, {
         user_id: String(userId),
@@ -1895,25 +2122,10 @@ app.post('/api/overhead-expenses/:id/promote-to-liquidation', promoteExpenseToLi
 
 // ========== CASH ADVANCES ==========
 
-function escapeRegExp(s) { return String(s).replace(/[.*+?^${}()|[\]\\]/g, '\\$&'); }
-
-// Human-readable CA reference number: a single global monthly sequence
-// (e.g. CA2606-001) for every CA regardless of project. Project traceability
-// lives on the record itself (project_id/project_no/project_name), not in
-// the number, so the sequence stays gapless/auditable per type+period.
-// Scan-max with no transaction — same approach as nextIoctProjectNo() and
-// /api/liquidations/next-form-no; volume is low and `id` stays the real key.
-async function nextCaNo(dateLike) {
-  const prefix = `CA${phYearMonth(dateLike)}-`;
-  const snap = await db.collection('cash_advances').select('ca_no').get();
-  const re = new RegExp(`^${escapeRegExp(prefix)}(\\d{3})$`);
-  let max = 0;
-  for (const d of snap.docs) {
-    const m = String(d.data().ca_no || '').trim().toUpperCase().match(re);
-    if (m) { const n = parseInt(m[1], 10); if (Number.isFinite(n) && n > max) max = n; }
-  }
-  return `${prefix}${String(max + 1).padStart(3, '0')}`;
-}
+// Human-readable CA reference number CA<YY>-<###>-<INITIALS> (e.g. CA26-001-RJR): one running sequence
+// per year, owner's initials, allocated transactionally by server/caNumber.js. Project traceability
+// lives on the record (project_id/project_no/project_name), not in the number.
+const caNumber = require('./server/caNumber');
 
 app.get('/api/cash-advances', async (req, res) => {
   const user = await getCurrentUser(req);
@@ -1977,18 +2189,74 @@ app.post('/api/cash-advances', async (req, res) => {
   const fundingSource = isAdminRequester ? normalizeFundingSource(req.body.fundingSource) : null;
   // Only an admin/superadmin may attribute the CA to someone other than themselves.
   let ownerId = user.id;
+  let ownerUser = user;
   const onBehalfOfUserId = req.body.on_behalf_of_user_id != null ? String(req.body.on_behalf_of_user_id).trim() : '';
   if (isAdminRequester && onBehalfOfUserId && onBehalfOfUserId !== user.id) {
     const targetDoc = await db.collection('users').doc(onBehalfOfUserId).get();
     if (!targetDoc.exists) return res.status(400).json({ success: false, error: 'Selected employee not found' });
     ownerId = onBehalfOfUserId;
+    ownerUser = targetDoc.data();
   }
   try {
-    const caNo = await nextCaNo(new Date(requestedAt * 1000));
+    // Year of the request date; initials are the CA owner's.
+    const caNo = await caNumber.allocateCaNo(db, ownerUser, phYearMonth(new Date(requestedAt * 1000)).slice(0, 2));
     const ref = await db.collection('cash_advances').add({ user_id: ownerId, amount, balance_remaining: 0, status: 'pending', purpose, breakdown: breakdown || null, project_id: projectId || null, ca_no: caNo, requested_at: requestedAt, approved_at: null, approved_by: null, created_by: ownerId !== user.id ? user.id : null, created_at: requestedAt, updated_at: requestedAt, ...(fundingSource ? { fundingSource } : {}) });
     res.status(201).json({ success: true, id: ref.id, ca_no: caNo, message: `Cash advance ${caNo} requested` });
   } catch (err) {
     console.error('Error creating cash advance:', err);
+    res.status(500).json({ success: false, error: 'Database error' });
+  }
+});
+
+// Edit request details separately from approval and funding controls.
+app.patch('/api/cash-advances/:id/details', async (req, res) => {
+  const user = await getCurrentUser(req);
+  if (!user) return res.status(401).json({ success: false, error: 'Unauthorized' });
+  const { id } = req.params;
+  try {
+    const ref = db.collection('cash_advances').doc(id);
+    const result = await db.runTransaction(async transaction => {
+      const snap = await transaction.get(ref);
+      if (!snap.exists) return { code: 404, error: 'Cash advance not found' };
+      const ca = snap.data();
+      if (user.role !== 'superadmin' && (ca.user_id !== user.id || ca.status !== 'pending')) {
+        return { code: 403, error: 'You can only edit your own pending cash advance requests' };
+      }
+      const projectId = req.body.project_id != null ? String(req.body.project_id).trim() || null : null;
+      const purpose = String(req.body.purpose ?? '').trim() || null;
+      if (!projectId && !purpose) return { code: 400, error: 'Select a project or describe the purpose/prospect' };
+      const breakdown = Array.isArray(req.body.breakdown) ? req.body.breakdown.map(r => ({
+        category: String(r?.category ?? '').trim() || null,
+        description: String(r?.description ?? '').trim() || null,
+        amount: Number(r?.amount),
+      })) : [];
+      if (!breakdown.length || breakdown.some(r => !Number.isFinite(r.amount) || r.amount <= 0)) {
+        return { code: 400, error: 'Each breakdown line must have a valid positive amount' };
+      }
+      const amount = breakdown.reduce((sum, r) => sum + r.amount, 0);
+      if (!Number.isFinite(amount)) return { code: 400, error: 'Invalid total amount' };
+      const date = String(req.body.date_requested ?? '').trim();
+      const parsedDate = new Date(date + 'T12:00:00Z');
+      if (!/^\d{4}-\d{2}-\d{2}$/.test(date) || !Number.isFinite(parsedDate.getTime()) || parsedDate.toISOString().slice(0, 10) !== date) {
+        return { code: 400, error: 'Enter a valid request date' };
+      }
+      const updates = { project_id: projectId, purpose, breakdown, amount,
+        requested_at: Math.floor(parsedDate.getTime() / 1000), updated_at: Math.floor(Date.now() / 1000) };
+      // Preserve liquidations and settlements already deducted from the approved advance.
+      if (ca.status === 'approved') updates.balance_remaining = Number(ca.balance_remaining || 0) + amount - Number(ca.amount);
+      // Closed advances already have settlement records; their issued amount must stay fixed.
+      if (ca.status === 'closed' && amount !== Number(ca.amount)) return { code: 400, error: 'The amount of a closed cash advance cannot be changed' };
+      transaction.update(ref, updates);
+      return { ca: { ...ca, ...updates } };
+    });
+    if (result.error) return res.status(result.code).json({ success: false, error: result.error });
+    if (result.ca.status === 'approved') {
+      await syncExpenseFundingInvestment(id, 'cash_advances', { ...result.ca,
+        date: new Date(result.ca.approved_at * 1000).toISOString().slice(0, 10) });
+    }
+    res.json({ success: true, ca_no: result.ca.ca_no, message: 'Cash advance updated' });
+  } catch (err) {
+    console.error('Error editing cash advance:', err);
     res.status(500).json({ success: false, error: 'Database error' });
   }
 });
@@ -2002,19 +2270,23 @@ app.patch('/api/cash-advances/:id', async (req, res) => {
   if (status !== 'approved' && status !== 'rejected') return res.status(400).json({ success: false, error: 'Status must be approved or rejected' });
   try {
     const ref = db.collection('cash_advances').doc(id);
-    const doc = await ref.get();
-    if (!doc.exists) return res.status(404).json({ success: false, error: 'Cash advance not found' });
-    const ca = doc.data();
-    if (ca.status !== 'pending') return res.status(400).json({ success: false, error: 'Already processed' });
     const now = Math.floor(Date.now() / 1000);
-    await ref.update({ status, balance_remaining: status === 'approved' ? ca.amount : 0, approved_at: status === 'approved' ? now : null, approved_by: status === 'approved' ? user.id : null, updated_at: now });
+    const result = await db.runTransaction(async transaction => {
+      const doc = await transaction.get(ref);
+      if (!doc.exists) return { code: 404, error: 'Cash advance not found' };
+      const ca = doc.data();
+      if (ca.status !== 'pending') return { code: 400, error: 'Already processed' };
+      transaction.update(ref, { status, balance_remaining: status === 'approved' ? ca.amount : 0,
+        approved_at: status === 'approved' ? now : null, approved_by: status === 'approved' ? user.id : null, updated_at: now });
+      return {};
+    });
+    if (result.error) return res.status(result.code).json({ success: false, error: result.error });
     // Money only actually leaves an investor's pocket once the request is approved — mirror
     // the run's funding source onto an Investment Tracker row at that point, same idiom as
     // syncPayrollOverheadExpenses. A rejected CA was never synced, so nothing to reverse.
     // Re-read after our own write (not the pre-write `ca`) so a fundingSource set by a
-    // concurrent PATCH .../funding request lands correctly — this doesn't eliminate the race
-    // (neither endpoint uses a transaction, matching this codebase's existing risk tolerance
-    // for balance_remaining elsewhere), but it closes the more likely ordering.
+    // concurrent PATCH .../funding request lands correctly. Funding synchronization remains
+    // best-effort outside the transaction, following the existing investment-sync convention.
     if (status === 'approved') {
       const freshCa = (await ref.get()).data();
       await syncExpenseFundingInvestment(id, 'cash_advances', { ...freshCa, date: new Date(now * 1000).toISOString().slice(0, 10) });
@@ -2122,6 +2394,42 @@ app.post('/api/cash-advances/:id/close', async (req, res) => {
   }
 });
 
+// Admin-only: record how an approved CA's cash was sent to the employee — release date,
+// bank/e-wallet reference, optional note and a proof-of-payment file the client already
+// uploaded to OneDrive (same proofRef shape as reimbursement payments). Re-posting edits
+// the record; an omitted proofRef keeps the existing one, proofRef: null removes it.
+app.post('/api/cash-advances/:id/release', async (req, res) => {
+  const user = await getCurrentUser(req);
+  if (!user) return res.status(401).json({ success: false, error: 'Unauthorized' });
+  if (user.role !== 'superadmin' && user.role !== 'admin') return res.status(403).json({ success: false, error: 'Admin only' });
+  const { id } = req.params;
+  const date = String(req.body.releasedDate ?? '').trim();
+  const parsedDate = new Date(date + 'T12:00:00Z');
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(date) || !Number.isFinite(parsedDate.getTime()) || parsedDate.toISOString().slice(0, 10) !== date) {
+    return res.status(400).json({ success: false, error: 'Enter a valid release date' });
+  }
+  const reference = String(req.body.reference ?? '').trim() || null;
+  const note = String(req.body.note ?? '').trim() || null;
+  const proofRef = normalizeProofRef(req.body.proofRef);
+  if (req.body.proofRef && !proofRef) return res.status(400).json({ success: false, error: 'Invalid proof of payment reference' });
+  try {
+    const ref = db.collection('cash_advances').doc(id);
+    const doc = await ref.get();
+    if (!doc.exists) return res.status(404).json({ success: false, error: 'Cash advance not found' });
+    const ca = doc.data();
+    if (ca.status !== 'approved' && ca.status !== 'closed') return res.status(400).json({ success: false, error: 'Only approved cash advances can be marked released' });
+    const now = Math.floor(Date.now() / 1000);
+    const updates = { releasedAt: Math.floor(parsedDate.getTime() / 1000), releasedBy: user.id,
+      releaseReference: reference, releaseNote: note, updated_at: now };
+    if (req.body.proofRef !== undefined) updates.proofRef = proofRef;
+    await ref.update(updates);
+    res.json({ success: true, message: `${ca.ca_no || 'Cash advance'} marked released` });
+  } catch (err) {
+    console.error('Error recording cash advance release:', err);
+    res.status(500).json({ success: false, error: 'Database error' });
+  }
+});
+
 app.delete('/api/cash-advances/:id', async (req, res) => {
   const user = await getCurrentUser(req);
   if (!user) return res.status(401).json({ success: false, error: 'Unauthorized' });
@@ -2161,6 +2469,22 @@ app.delete('/api/cash-advances/:id', async (req, res) => {
 });
 
 // ========== LIQUIDATIONS ==========
+app.use('/api/liquidations', require('./server/liquidationItemSearchRouter').createLiquidationItemSearchRouter({ db, requireActiveUser }));
+app.use('/api/projects-monitor', require('./server/projectSpendMonitorRouter').createProjectSpendMonitorRouter({ db, requireActiveUser }));
+app.use(agentAccess.createAgentRouter({ db, getCurrentUser, isActiveUser }));
+app.use(require('./server/agentBilling').createAgentBillingRouter({ db, getCurrentUser, isActiveUser }));
+app.use(require('./server/agentProjectLog').createAgentProjectLogRouter({ db, getCurrentUser, isActiveUser, deleteField: FieldValue.delete() }));
+app.use(require('./server/projectActivity').createProjectActivityRouter({ db, getCurrentUser, isActiveUser }));
+app.use(require('./server/agentCalcsheet').createAgentCalcsheetRouter({
+  db, getCurrentUser, isActiveUser,
+  nextProjectSeq: () => incrementProjectSeq(),
+  grandTotal: (q) => quotationGrandTotal(q),
+  isAwardLocked: (q) => isAwardLocked(q),
+  validateTiming: (q) => validateQuotationPurchaseTiming(q),
+}));
+app.use(require('./server/projectUpdates').createProjectUpdatesRouter({ db, getCurrentUser, isActiveUser, syncOperationsStatusToCalcsheet }));
+app.use('/api/liquidations', require('./server/liquidationItemNumbersRouter').createLiquidationItemNumbersRouter({ db, requireActiveUser }));
+app.use('/api/liquidations', require('./server/liquidationReceiptReviewRouter').createLiquidationReceiptReviewRouter({ db, requireActiveUser }));
 app.get('/api/liquidations', async (req, res) => {
   const user = await getCurrentUser(req);
   if (!user) return res.status(401).json({ success: false, error: 'Unauthorized' });
@@ -2177,6 +2501,20 @@ app.get('/api/liquidations', async (req, res) => {
       }
       return liq;
     }));
+    // Attach each submitted form's workflow stage (paper hand-in → RJ review → payment) for the status chip.
+    const submitted = rows.filter(r => r.status === 'submitted');
+    if (submitted.length) {
+      const { workflowState } = require('./server/liquidationWorkflow');
+      const refs = col => submitted.map(r => db.collection(col).doc(r.id));
+      const [reviews, reimbs] = await Promise.all([db.getAll(...refs('liquidation_receipt_reviews')), db.getAll(...refs('reimbursements'))]);
+      submitted.forEach((r, i) => {
+        const { id, username, full_name, ...data } = r;
+        const rv = reviews[i].exists ? reviews[i].data() : null;
+        try { r.workflow_state = workflowState(data, rv, reimbs[i].exists ? reimbs[i].data() : null); }
+        catch (_) { r.workflow_state = null; }
+        r.workflow_dates = { handed_in: rv?.physicalSubmission?.active ? (rv.physicalSubmission.submittedDate || null) : null, reviewed: rv?.active ? (rv.reviewDate || null) : null, reviewed_by: rv?.active ? (rv.reviewedByName || null) : null, reimbursed: r.reimbursed_at || null, needs_action: rv?.needsAction?.active ? rv.needsAction.note : null };
+      });
+    }
     rows.sort((a, b) => (b.created_at || 0) - (a.created_at || 0));
     res.json({ success: true, liquidations: rows });
   } catch (err) {
@@ -2189,8 +2527,9 @@ app.get('/api/liquidations/next-form-no', async (req, res) => {
   const user = await getCurrentUser(req);
   if (!user) return res.status(401).json({ success: false, error: 'Unauthorized' });
   try {
-    const form_no = await nextLiquidationFormNo(user);
-    res.json({ success: true, form_no });
+    // Preview only; the real number is assigned when the form is submitted.
+    const form_no = await previewLiquidationFormNo(user);
+    res.json({ success: true, form_no, provisional: true });
   } catch (err) {
     console.error('Error fetching next form number:', err);
     res.status(500).json({ success: false, error: 'Database error' });
@@ -2205,6 +2544,19 @@ app.get('/api/liquidations/:id', async (req, res) => {
     if (!doc.exists) return res.status(404).json({ success: false, error: 'Liquidation not found' });
     const liq = { id: doc.id, ...doc.data() };
     if (user.role !== 'superadmin' && user.role !== 'admin' && liq.user_id !== user.id) return res.status(403).json({ success: false, error: 'Forbidden' });
+    try { liq.receipt_review_content_hash = require('./server/liquidationReceiptReview').receiptReviewHash(liq); }
+    catch (_) { liq.receipt_review_content_hash = null; } // Legacy malformed content stays loadable; it cannot be attested.
+    try {
+      const numbers = require('./server/liquidationItemNumbers');
+      liq.physical_item_numbering_persisted = !!liq.physical_item_numbering;
+      liq.physical_item_numbering = numbers.physicalNumbering(liq);
+      liq.rows_json = JSON.stringify(numbers.numberedRows(liq));
+    } catch (error) { liq.physical_item_numbering_error = error.message; }
+    // Once RJ/an admin marks the form reviewed, non-admins can no longer propose edits.
+    try {
+      const review = await db.collection('liquidation_receipt_reviews').doc(doc.id).get();
+      liq.receipt_review_locked = review.exists && require('./server/liquidationReceiptReview').reviewStatus(doc.data(), review.data()) === 'reviewed';
+    } catch (_) { liq.receipt_review_locked = false; }
     res.json({ success: true, liquidation: liq });
   } catch (err) {
     console.error('Error fetching liquidation:', err);
@@ -2215,14 +2567,16 @@ app.get('/api/liquidations/:id', async (req, res) => {
 app.post('/api/liquidations', async (req, res) => {
   const user = await getCurrentUser(req);
   if (!user) return res.status(401).json({ success: false, error: 'Unauthorized' });
-  const { form_no, date_of_submission, employee_name, employee_number, rows_json, receipts_json, total_amount, status, ca_id } = req.body;
-  const rows = rows_json ? (typeof rows_json === 'string' ? JSON.parse(rows_json) : rows_json) : [];
-  const receipts = receipts_json ? (typeof receipts_json === 'string' ? JSON.parse(receipts_json) : receipts_json) : [];
+  const { date_of_submission, employee_name, employee_number, rows_json, receipts_json, total_amount, status, ca_id } = req.body;
+  let { form_no } = req.body;
+  const rawRows = rows_json || [];
+  let receipts = receipts_json ? (typeof receipts_json === 'string' ? JSON.parse(receipts_json) : receipts_json) : [];
   const total = parseFloat(total_amount) || 0;
   const now = Math.floor(Date.now() / 1000);
   const liqStatus = status === 'submitted' ? 'submitted' : 'draft';
   const caId = ca_id ? String(ca_id) : null;
   try {
+    const { rows, numbering } = require('./server/liquidationItemNumbers').draftNumberedRows(rawRows, user, status === 'submitted' ? 'date-order-at-submit' : 'draft-date-order');
     let caCoveredAmount = 0;
     let reimbursableAmount = 0;
     if (liqStatus === 'submitted' && caId) {
@@ -2236,15 +2590,17 @@ app.post('/api/liquidations', async (req, res) => {
     } else if (liqStatus === 'submitted' && !caId) {
       reimbursableAmount = total;
     }
-    if (liqStatus === 'submitted' && form_no) {
-      const dupSnap = await db.collection('liquidations').where('status', '==', 'submitted').where('form_no', '==', form_no).get();
-      if (!dupSnap.empty) return res.status(409).json({ success: false, error: `Form no ${form_no} is already used — refresh to get the next number` });
+    if (liqStatus === 'submitted') {
+      // The browser's number is only a preview; the server assigns the real one.
+      const provisionalNo = form_no;
+      form_no = await allocateLiquidationFormNo(user);
+      receipts = await relabelLiquidationReceipts(receipts, provisionalNo, form_no);
     }
     // Reimbursable amounts — out-of-pocket claims, or the slice of a liquidation
     // that exceeds the CA's balance — are tracked so the requester gets paid
     // back (see /api/reimbursements).
     const reimbursementStatus = liqStatus === 'submitted' && reimbursableAmount > 0 ? 'pending' : null;
-    const ref = await db.collection('liquidations').add({ user_id: user.id, form_no: form_no || null, date_of_submission: date_of_submission || null, employee_name: employee_name || null, employee_number: employee_number || null, rows_json: JSON.stringify(rows), receipts_json: JSON.stringify(receipts), total_amount: total, ca_covered_amount: caCoveredAmount, reimbursable_amount: reimbursableAmount, ca_id: caId, status: liqStatus, reimbursement_status: reimbursementStatus, reimbursed_at: null, reimbursed_by: null, created_at: now, updated_at: now });
+    const ref = await db.collection('liquidations').add({ user_id: user.id, form_no: liqStatus === 'submitted' ? (form_no || null) : null, ...(liqStatus === 'submitted' ? {} : { draft_key: form_no || null }), date_of_submission: date_of_submission || null, employee_name: employee_name || null, employee_number: employee_number || null, physical_item_numbering: numbering, rows_json: JSON.stringify(rows), receipts_json: JSON.stringify(receipts), total_amount: total, ca_covered_amount: caCoveredAmount, reimbursable_amount: reimbursableAmount, ca_id: caId, status: liqStatus, reimbursement_status: reimbursementStatus, reimbursed_at: null, reimbursed_by: null, created_at: now, updated_at: now });
     if (liqStatus === 'submitted' && caId) {
       // Decrement by the FULL total, not just the covered portion — a CA's
       // balance_remaining going negative IS the "company owes this employee" signal
@@ -2271,8 +2627,9 @@ app.post('/api/liquidations', async (req, res) => {
         updatedAt: now,
       });
     }
-    res.status(201).json({ success: true, id: ref.id, message: liqStatus === 'submitted' ? 'Liquidation submitted' : 'Draft saved' });
+    res.status(201).json({ success: true, id: ref.id, form_no: form_no || null, receipts, message: liqStatus === 'submitted' ? 'Liquidation submitted' : 'Draft saved' });
   } catch (err) {
+    if (err.status === 400) return res.status(400).json({ success: false, error: err.message });
     console.error('Error creating liquidation:', err);
     res.status(500).json({ success: false, error: 'Database error' });
   }
@@ -2289,9 +2646,15 @@ app.put('/api/liquidations/:id', async (req, res) => {
     const existing = doc.data();
     if (existing.user_id !== user.id) return res.status(403).json({ success: false, error: 'Forbidden' });
     if (existing.status === 'submitted') return res.status(400).json({ success: false, error: 'Cannot edit submitted liquidation' });
-    const { form_no, date_of_submission, employee_name, employee_number, rows_json, receipts_json, total_amount, status, ca_id } = req.body;
-    const rows = rows_json ? (typeof rows_json === 'string' ? JSON.parse(rows_json) : rows_json) : [];
-    const receipts = receipts_json ? (typeof receipts_json === 'string' ? JSON.parse(receipts_json) : receipts_json) : [];
+    const { date_of_submission, employee_name, employee_number, rows_json, receipts_json, total_amount, status, ca_id } = req.body;
+    let { form_no } = req.body;
+    // Still a draft (submitted forms are rejected above): number by date; frozen if this save submits.
+    const { rows, numbering } = require('./server/liquidationItemNumbers').draftNumberedRows(rows_json || [], user, status === 'submitted' ? 'date-order-at-submit' : 'draft-date-order');
+    let receipts = receipts_json ? (typeof receipts_json === 'string' ? JSON.parse(receipts_json) : receipts_json) : [];
+    // Never let a save quietly drop stored receipts (see server/liquidationReceiptGuard.js).
+    const guarded = require('./server/liquidationReceiptGuard').keepStoredReceipts(existing.receipts_json, receipts, req.body.removed_receipt_ids);
+    if (guarded.restored.length) console.warn(`[liquidation] PUT ${id} omitted ${guarded.restored.length} stored receipt(s) without deleting them; kept them`);
+    receipts = guarded.receipts;
     const total = parseFloat(total_amount) || 0;
     const now = Math.floor(Date.now() / 1000);
     const liqStatus = status === 'submitted' ? 'submitted' : 'draft';
@@ -2307,12 +2670,17 @@ app.put('/api/liquidations/:id', async (req, res) => {
     } else if (liqStatus === 'submitted' && !caId) {
       reimbursableAmount = total;
     }
-    if (liqStatus === 'submitted' && form_no) {
-      const dupSnap = await db.collection('liquidations').where('status', '==', 'submitted').where('form_no', '==', form_no).get();
-      if (dupSnap.docs.some(d => d.id !== id)) return res.status(409).json({ success: false, error: `Form no ${form_no} is already used — refresh to get the next number` });
+    if (liqStatus === 'submitted') {
+      // A draft's number is only a preview (it may be days old); assign the real one now.
+      const provisionalNo = form_no || existing.draft_key || existing.form_no;
+      form_no = await allocateLiquidationFormNo(user);
+      receipts = await relabelLiquidationReceipts(receipts, provisionalNo, form_no);
     }
     const reimbursementStatus = liqStatus === 'submitted' && reimbursableAmount > 0 ? 'pending' : null;
-    await ref.update({ form_no: form_no || null, date_of_submission: date_of_submission || null, employee_name: employee_name || null, employee_number: employee_number || null, rows_json: JSON.stringify(rows), receipts_json: JSON.stringify(receipts), total_amount: total, ca_covered_amount: caCoveredAmount, reimbursable_amount: reimbursableAmount, ca_id: caId, status: liqStatus, reimbursement_status: reimbursementStatus, updated_at: now });
+    // A draft has NO form number: the browser's value is only a private receipt-folder key (draft_key).
+    // The real LQ number exists once submitted (allocated above).
+    const draftKey = liqStatus === 'submitted' ? null : (form_no || existing.draft_key || existing.form_no || null);
+    await ref.update({ physical_item_numbering: numbering, form_no: liqStatus === 'submitted' ? (form_no || null) : null, draft_key: draftKey, date_of_submission: date_of_submission || null, employee_name: employee_name || null, employee_number: employee_number || null, rows_json: JSON.stringify(rows), receipts_json: JSON.stringify(receipts), total_amount: total, ca_covered_amount: caCoveredAmount, reimbursable_amount: reimbursableAmount, ca_id: caId, status: liqStatus, reimbursement_status: reimbursementStatus, updated_at: now });
     if (liqStatus === 'submitted' && caId) {
       // Full total, matching POST above — the CA's balance_remaining can go
       // negative, which is the existing "company owes this employee" signal.
@@ -2336,8 +2704,9 @@ app.put('/api/liquidations/:id', async (req, res) => {
         updatedAt: now,
       });
     }
-    res.json({ success: true, message: liqStatus === 'submitted' ? 'Liquidation submitted' : 'Draft updated' });
+    res.json({ success: true, id, form_no: form_no || null, receipts, message: liqStatus === 'submitted' ? 'Liquidation submitted' : 'Draft updated' });
   } catch (err) {
+    if (err.status === 400) return res.status(400).json({ success: false, error: err.message });
     console.error('Error updating liquidation:', err);
     res.status(500).json({ success: false, error: 'Database error' });
   }
@@ -2348,38 +2717,32 @@ app.put('/api/liquidations/:id', async (req, res) => {
 // CA balance instead, so reimbursement tracking does not apply to them.
 app.patch('/api/liquidations/:id', async (req, res) => {
   const user = await getCurrentUser(req);
-  if (!user) return res.status(401).json({ success: false, error: 'Unauthorized' });
+  if (!user || user.scannerScope || (user.role !== 'superadmin' && user.approved !== 1 && user.approved !== true)) return res.status(401).json({ success: false, error: 'Unauthorized' });
   if (user.role !== 'superadmin' && user.role !== 'admin') return res.status(403).json({ success: false, error: 'Admin only' });
-  const { reimbursement_status } = req.body;
-  if (reimbursement_status !== 'pending' && reimbursement_status !== 'reimbursed') return res.status(400).json({ success: false, error: 'reimbursement_status must be pending or reimbursed' });
+  const { reimbursement_status } = req.body || {};
+  if (!['pending', 'reimbursed'].includes(reimbursement_status)) return res.status(400).json({ success: false, error: 'Invalid reimbursement status' });
   try {
-    const ref = db.collection('liquidations').doc(req.params.id);
-    const doc = await ref.get();
-    if (!doc.exists) return res.status(404).json({ success: false, error: 'Liquidation not found' });
-    const liq = doc.data();
-    if (liq.status !== 'submitted' || liq.ca_id) return res.status(400).json({ success: false, error: 'Reimbursement status only applies to submitted liquidations without a CA' });
-    const now = Math.floor(Date.now() / 1000);
-    await ref.update({
-      reimbursement_status,
-      reimbursed_at: reimbursement_status === 'reimbursed' ? now : null,
-      reimbursed_by: reimbursement_status === 'reimbursed' ? user.id : null,
-      updated_at: now,
-    });
-    // Keep the first-class reimbursements doc (source of truth for GET /api/reimbursements)
-    // in sync with this legacy toggle — reimbursement docs are keyed by liquidation id.
-    const reimbursementRef = db.collection('reimbursements').doc(req.params.id);
-    const reimbursementSnap = await reimbursementRef.get();
-    if (reimbursementSnap.exists) {
-      if (reimbursement_status === 'reimbursed') {
-        await reimbursementRef.update({ status: 'paid', paidAt: now, paidBy: user.id, updatedAt: now });
-      } else if (reimbursementSnap.data().status === 'paid') {
-        await reimbursementRef.update({ status: 'pending', paidAt: null, paidBy: null, fundingSource: null, updatedAt: now });
+    await db.runTransaction(async tx => {
+      const ref = db.collection('liquidations').doc(req.params.id); const snap = await tx.get(ref);
+      if (!snap.exists) throw Object.assign(new Error('Liquidation not found'), { status: 404 });
+      const liq = snap.data();
+      if (liq.status !== 'submitted' || liq.ca_id) throw Object.assign(new Error('Reimbursement status only applies to submitted liquidations without a CA'), { status: 400 });
+      const reimbursementRef = db.collection('reimbursements').doc(req.params.id); const reimbursement = await tx.get(reimbursementRef);
+      const review = await tx.get(db.collection('liquidation_receipt_reviews').doc(req.params.id));
+      if (liq.reimbursement_status === reimbursement_status) return;
+      const paymentException = reimbursement_status === 'reimbursed' ? require('./server/liquidationWorkflow').paymentAuthorization(liq, review.exists ? review.data() : null, req.body.urgentPaymentReason) : null;
+      const now = Math.floor(Date.now() / 1000);
+      tx.update(ref, { reimbursement_status, paymentException, reimbursed_at: reimbursement_status === 'reimbursed' ? now : null, reimbursed_by: reimbursement_status === 'reimbursed' ? user.id : null, updated_at: now });
+      if (reimbursement.exists) {
+        if (reimbursement_status === 'reimbursed') tx.update(reimbursementRef, { status: 'paid', paidAt: now, paidBy: user.id, updatedAt: now });
+        else if (reimbursement.data().status === 'paid') tx.update(reimbursementRef, { status: 'pending', paidAt: null, paidBy: null, fundingSource: null, updatedAt: now });
       }
-    }
-    res.json({ success: true, message: reimbursement_status === 'reimbursed' ? 'Marked as reimbursed' : 'Reverted to pending reimbursement' });
+      tx.set(ref.collection('payment_status_history').doc(), { actor: user.id, at: now, before: liq.reimbursement_status || null, after: reimbursement_status, paymentException });
+    });
+    res.json({ success: true, message: reimbursement_status === 'reimbursed' ? 'Marked as reimbursed; receipt workflow tracked separately' : 'Reverted to pending reimbursement' });
   } catch (err) {
-    console.error('Error updating liquidation reimbursement status:', err);
-    res.status(500).json({ success: false, error: 'Database error' });
+    if (err.status) return res.status(err.status).json({ success: false, error: err.message });
+    console.error('Error updating liquidation reimbursement status:', err); res.status(500).json({ success: false, error: 'Database error' });
   }
 });
 
@@ -2387,22 +2750,238 @@ app.patch('/api/liquidations/:id', async (req, res) => {
 // and the slice of any liquidation that exceeded its CA's balance).
 app.get('/api/reimbursements', async (req, res) => {
   const user = await getCurrentUser(req);
-  if (!user) return res.status(401).json({ success: false, error: 'Unauthorized' });
+  if (!user || user.scannerScope || (user.role !== 'superadmin' && user.approved !== 1 && user.approved !== true)) return res.status(401).json({ success: false, error: 'Unauthorized' });
   if (user.role !== 'superadmin' && user.role !== 'admin') return res.status(403).json({ success: false, error: 'Admin only' });
   try {
-    const snap = await db.collection('reimbursements').where('status', '==', 'pending').get();
+    const scope = req.query.scope || 'pending';
+    if (!['pending', 'open', 'closed', 'all'].includes(scope)) return res.status(400).json({ error: 'Invalid reimbursement scope' });
+    const snap = scope === 'pending' ? await db.collection('reimbursements').where('status', '==', 'pending').get() : await db.collection('reimbursements').limit(501).get();
+    if (snap.docs.length > 500) return res.status(409).json({ error: 'Reimbursement review limit reached; narrow the ledger before loading' });
     const rows = await Promise.all(snap.docs.map(async doc => {
       const r = { id: doc.id, ...doc.data() };
       if (r.employeeId) {
         const uDoc = await db.collection('users').doc(r.employeeId).get();
         if (uDoc.exists) { r.username = uDoc.data().username; r.full_name = uDoc.data().full_name; }
       }
+      if (scope !== 'pending') r.workflowStatus = await require('./server/liquidationWorkflow').reimbursementWorkflow(db, r);
       return r;
     }));
     rows.sort((a, b) => (b.createdAt || 0) - (a.createdAt || 0));
-    res.json({ success: true, reimbursements: rows });
+    res.json({ success: true, reimbursements: rows.filter(r => scope === 'open' ? r.workflowStatus !== 'closed' : scope === 'closed' ? r.workflowStatus === 'closed' : true) });
   } catch (err) {
     console.error('Error fetching reimbursements:', err);
+    res.status(500).json({ success: false, error: 'Database error' });
+  }
+});
+
+// ── Per-line reimbursement payments (ledger: reimbursement_payments) ──────────
+// A reimbursement doc stays 'pending' until fully paid. `paidAmount` / `paidRowIds`
+// accumulate as admins pay receipted lines now and the rest after the employee
+// complies; every payment (partial or whole) is one ledger doc.
+function round2(n) { return Math.round((Number(n) || 0) * 100) / 100; }
+function reimbursementRemaining(r) { return Math.max(0, round2((Number(r.amount) || 0) - (Number(r.paidAmount) || 0))); }
+// Proof of payment (e.g. an InstaPay/GCash screenshot already uploaded to OneDrive by the client).
+function normalizeProofRef(p) {
+  if (!p || typeof p !== 'object') return null;
+  const { oneDriveId, webUrl, filename } = p;
+  if (typeof oneDriveId !== 'string' || !oneDriveId.trim() || typeof webUrl !== 'string' || typeof filename !== 'string') return null;
+  return { oneDriveId: oneDriveId.trim(), webUrl, filename };
+}
+function parseJsonArray(raw) {
+  try { const v = typeof raw === 'string' ? JSON.parse(raw) : raw; return Array.isArray(v) ? v : []; } catch (e) { return []; }
+}
+// Admin-only: the lines of a pending out-of-pocket claim with receipt + paid status,
+// plus its payment ledger. Drives the "Pay lines" dialog.
+app.get('/api/reimbursements/:id/lines', async (req, res) => {
+  const user = await getCurrentUser(req);
+  if (!user || user.scannerScope || (user.role !== 'superadmin' && user.approved !== 1 && user.approved !== true)) return res.status(401).json({ success: false, error: 'Unauthorized' });
+  if (user.role !== 'superadmin' && user.role !== 'admin') return res.status(403).json({ success: false, error: 'Admin only' });
+  try {
+    const { id } = req.params;
+    const rSnap = await db.collection('reimbursements').doc(id).get();
+    if (!rSnap.exists) return res.status(404).json({ success: false, error: 'Reimbursement not found' });
+    const r = rSnap.data();
+    const liqSnap = await db.collection('liquidations').doc(r.liquidationId).get();
+    if (!liqSnap.exists) return res.status(404).json({ success: false, error: 'Liquidation not found' });
+    const liq = liqSnap.data();
+    const receiptRowIds = new Set(parseJsonArray(liq.receipts_json).map(x => x && x.rowId).filter(Boolean));
+    const paid = new Set(r.paidRowIds || []);
+    const lines = require('./server/liquidationItemNumbers').numberedRows(liq)
+      .filter(row => row && row.id && (parseFloat(row.amount) || 0) > 0)
+      .map(row => ({
+        rowId: row.id, physicalItemNo: row.physicalItemNo, date: row.date || '', category: row.category || '',
+        particulars: row.particulars || '', amount: parseFloat(row.amount) || 0,
+        hasReceipt: receiptRowIds.has(row.id), paid: r.status === 'paid' || paid.has(row.id),
+      }));
+    const paySnap = await db.collection('reimbursement_payments').where('reimbursementId', '==', id).get();
+    const payments = paySnap.docs.map(d => ({ id: d.id, ...d.data() })).sort((a, b) => (b.paidAt || 0) - (a.paidAt || 0));
+    res.json({
+      success: true, lines, payments, holdNote: r.holdNote || '', flaggedRowIds: r.flaggedRowIds || [],
+      amount: Number(r.amount) || 0, paidAmount: r.status === 'paid' ? Number(r.amount) || 0 : Number(r.paidAmount) || 0, origin: r.origin, status: r.status,
+    });
+  } catch (err) {
+    console.error('Error fetching reimbursement lines:', err);
+    res.status(500).json({ success: false, error: 'Database error' });
+  }
+});
+
+// Reads + validates one claim's line payment inside a transaction and returns the writes to apply.
+// All reads happen here (Firestore requires reads before writes), so a multi-claim transfer can
+// plan every claim first and then apply them together.
+async function planClaimLinePayment(txn, id, rowIds, ctx) {
+  const reimbRef = db.collection('reimbursements').doc(id);
+  const rSnap = await txn.get(reimbRef);
+  if (!rSnap.exists) throw Object.assign(new Error('Reimbursement not found'), { status: 404 });
+  const r = rSnap.data();
+  if (r.status !== 'pending') throw Object.assign(new Error(`${r.formNo || id} is not pending`), { status: 400 });
+  if (r.origin !== 'no_ca') throw Object.assign(new Error(`${r.formNo || id}: line-by-line payment is only for out-of-pocket claims — pay CA-excess claims as a whole`), { status: 400 });
+  const liqRef = db.collection('liquidations').doc(r.liquidationId);
+  const liqSnap = await txn.get(liqRef);
+  if (!liqSnap.exists) throw Object.assign(new Error('Liquidation not found'), { status: 404 });
+  const liq = liqSnap.data();
+  const reviewSnap = await txn.get(db.collection('liquidation_receipt_reviews').doc(r.liquidationId));
+  const paymentException = require('./server/liquidationWorkflow').paymentAuthorization(liq, reviewSnap.exists ? reviewSnap.data() : null, ctx.urgentPaymentReason);
+  const rows = parseJsonArray(liq.rows_json);
+  const receiptRowIds = new Set(parseJsonArray(liq.receipts_json).map(x => x && x.rowId).filter(Boolean));
+  const alreadyPaid = new Set(r.paidRowIds || []);
+  const selected = [];
+  for (const rowId of rowIds) {
+    const row = rows.find(x => x && x.id === rowId);
+    if (!row) throw Object.assign(new Error(`Line ${rowId} is not on ${r.formNo || id}`), { status: 400 });
+    if (alreadyPaid.has(rowId)) throw Object.assign(new Error(`Line "${row.particulars || rowId}" on ${r.formNo || id} is already paid`), { status: 400 });
+    selected.push(row);
+  }
+  const noReceipt = selected.filter(row => !receiptRowIds.has(row.id));
+  if (noReceipt.length > 0 && !ctx.overrideReason) {
+    throw Object.assign(new Error(`${noReceipt.length} selected line(s) on ${r.formNo || id} have no receipt — attach receipts or give an override reason`), { status: 400 });
+  }
+  const amount = round2(selected.reduce((sum, row) => sum + (parseFloat(row.amount) || 0), 0));
+  if (amount <= 0) throw Object.assign(new Error(`Selected lines on ${r.formNo || id} total zero`), { status: 400 });
+  const total = round2(r.amount);
+  const newPaidAmount = round2((Number(r.paidAmount) || 0) + amount);
+  if (newPaidAmount > total + 0.005) throw Object.assign(new Error(`Selected lines exceed the amount still owed on ${r.formNo || id}`), { status: 400 });
+  const complete = newPaidAmount >= total - 0.005;
+  const payRef = db.collection('reimbursement_payments').doc();
+  const { now, user, fs } = ctx;
+  return {
+    payRef, amount, complete, rowIds, formNo: r.formNo, employeeName: r.employeeName, claimId: id,
+    remaining: round2(total - newPaidAmount),
+    apply(t) {
+      t.set(payRef, {
+        reimbursementId: id, liquidationId: r.liquidationId, formNo: r.formNo || null,
+        employeeId: r.employeeId || null, employeeName: r.employeeName || null,
+        kind: 'lines', rowIds, amount, fundingSource: fs,
+        reference: ctx.reference,
+        overrideReason: noReceipt.length > 0 ? ctx.overrideReason : null,
+        noReceiptRowIds: noReceipt.map(row => row.id),
+        proofRef: ctx.proofRef, paymentException,
+        transferId: ctx.transferId || null,
+        paidAt: now, paidBy: user.id, createdAt: now,
+      });
+      const update = { paidAmount: newPaidAmount, paidRowIds: [...alreadyPaid, ...rowIds], updatedAt: now };
+      if (complete) Object.assign(update, { status: 'paid', paidAt: now, paidBy: user.id, fundingSource: fs });
+      t.update(reimbRef, update);
+      if (complete) t.update(liqRef, { reimbursement_status: 'reimbursed', reimbursed_at: now, reimbursed_by: user.id });
+    },
+  };
+}
+
+function validRowIdArray(rowIds) {
+  return Array.isArray(rowIds) && rowIds.length > 0 && rowIds.length <= 500
+    && rowIds.every(x => typeof x === 'string' && x.trim()) && new Set(rowIds).size === rowIds.length;
+}
+
+// Pays plans in one transaction, then mirrors each payment into the Investment Tracker.
+async function runClaimLinePayments(claims, ctx) {
+  const plans = await db.runTransaction(async (txn) => {
+    const out = [];
+    for (const c of claims) out.push(await planClaimLinePayment(txn, c.id, c.rowIds, ctx)); // all reads first
+    for (const plan of out) plan.apply(txn);
+    return out;
+  });
+  let syncOk = true;
+  for (const plan of plans) {
+    const ok = await syncExpenseFundingInvestment(plan.payRef.id, 'reimbursement_payments', {
+      date: new Date(ctx.now * 1000).toISOString().slice(0, 10),
+      amount: plan.amount,
+      fundingSource: ctx.fs,
+      description: `Reimbursement ${plan.formNo || plan.claimId} (${plan.rowIds.length} line${plan.rowIds.length === 1 ? '' : 's'}): ${plan.employeeName || ''}`.trim(),
+      createdAt: new Date(ctx.now * 1000).toISOString(),
+    });
+    if (!ok) syncOk = false;
+  }
+  return { plans, syncOk };
+}
+
+function claimPaymentContext(req, user) {
+  const body = req.body || {};
+  return {
+    user,
+    now: Math.floor(Date.now() / 1000),
+    fs: normalizeFundingSource(body.fundingSource),
+    reference: typeof body.reference === 'string' ? body.reference.trim() : '',
+    overrideReason: typeof body.overrideReason === 'string' ? body.overrideReason.trim() : '',
+    proofRef: normalizeProofRef(body.proofRef),
+    urgentPaymentReason: body.urgentPaymentReason,
+    partialAmount: body.amount,
+    note: typeof body.note === 'string' ? body.note.trim().slice(0, 1000) : undefined,
+    flaggedRowIds: Array.isArray(body.flaggedRowIds) && body.flaggedRowIds.length <= 500 && body.flaggedRowIds.every(x => typeof x === 'string') ? body.flaggedRowIds : undefined,
+  };
+}
+
+// Admin-only: pay selected lines of a pending out-of-pocket claim (e.g. only the lines
+// that have receipts). Lines without a receipt need an overrideReason. The claim flips
+// to 'paid' only once every peso is paid.
+app.post('/api/reimbursements/:id/pay-lines', async (req, res) => {
+  const user = await getCurrentUser(req);
+  if (!user || user.scannerScope || (user.role !== 'superadmin' && user.approved !== 1 && user.approved !== true)) return res.status(401).json({ success: false, error: 'Unauthorized' });
+  if (user.role !== 'superadmin' && user.role !== 'admin') return res.status(403).json({ success: false, error: 'Admin only' });
+  const { id } = req.params;
+  const { rowIds } = req.body || {};
+  if (!validRowIdArray(rowIds)) return res.status(400).json({ success: false, error: 'rowIds must be a non-empty array of unique line ids' });
+  try {
+    const ctx = claimPaymentContext(req, user);
+    const { plans, syncOk } = await runClaimLinePayments([{ id, rowIds }], ctx);
+    const p = plans[0];
+    res.json({
+      success: true, paymentId: p.payRef.id, amount: p.amount, remaining: p.remaining, complete: p.complete,
+      message: p.complete ? 'Claim fully paid' : `Paid ${p.amount.toFixed(2)} — ${p.remaining.toFixed(2)} still owed`,
+      syncWarning: !syncOk,
+    });
+  } catch (err) {
+    if (err && err.status) return res.status(err.status).json({ success: false, error: err.message });
+    console.error('Error paying reimbursement lines:', err);
+    res.status(500).json({ success: false, error: 'Database error' });
+  }
+});
+
+// Admin-only: one transfer covering lines from SEVERAL claims (liquidation forms). Body:
+// { claims: [{ id, rowIds }], reference, fundingSource, proofRef, overrideReason }. All-or-nothing;
+// each claim still gets its own ledger entry, linked by a shared transferId.
+app.post('/api/reimbursements/pay-lines-batch', async (req, res) => {
+  const user = await getCurrentUser(req);
+  if (!user || user.scannerScope || (user.role !== 'superadmin' && user.approved !== 1 && user.approved !== true)) return res.status(401).json({ success: false, error: 'Unauthorized' });
+  if (user.role !== 'superadmin' && user.role !== 'admin') return res.status(403).json({ success: false, error: 'Admin only' });
+  const { claims } = req.body || {};
+  if (!Array.isArray(claims) || claims.length === 0 || claims.length > 50
+    || claims.some(c => !c || typeof c.id !== 'string' || !c.id.trim() || !validRowIdArray(c.rowIds))
+    || new Set(claims.map(c => c.id)).size !== claims.length) {
+    return res.status(400).json({ success: false, error: 'claims must be a list of unique claims, each with its selected line ids' });
+  }
+  try {
+    const ctx = claimPaymentContext(req, user);
+    ctx.transferId = db.collection('reimbursement_payments').doc().id;
+    const { plans, syncOk } = await runClaimLinePayments(claims, ctx);
+    const total = round2(plans.reduce((sum, p) => sum + p.amount, 0));
+    res.json({
+      success: true, transferId: ctx.transferId, amount: total, claims: plans.length,
+      completed: plans.filter(p => p.complete).length,
+      message: `Paid ${total.toFixed(2)} across ${plans.length} claim${plans.length === 1 ? '' : 's'}`,
+      syncWarning: !syncOk,
+    });
+  } catch (err) {
+    if (err && err.status) return res.status(err.status).json({ success: false, error: err.message });
+    console.error('Error paying reimbursement lines (batch):', err);
     res.status(500).json({ success: false, error: 'Database error' });
   }
 });
@@ -2411,85 +2990,139 @@ app.get('/api/reimbursements', async (req, res) => {
 // out-of-pocket funding source so it syncs into the Investment Tracker.
 app.post('/api/reimbursements/:id/pay', async (req, res) => {
   const user = await getCurrentUser(req);
-  if (!user) return res.status(401).json({ success: false, error: 'Unauthorized' });
+  if (!user || user.scannerScope || (user.role !== 'superadmin' && user.approved !== 1 && user.approved !== true)) return res.status(401).json({ success: false, error: 'Unauthorized' });
   if (user.role !== 'superadmin' && user.role !== 'admin') return res.status(403).json({ success: false, error: 'Admin only' });
-  const { id } = req.params;
   try {
-    const ref = db.collection('reimbursements').doc(id);
-    const doc = await ref.get();
-    if (!doc.exists) return res.status(404).json({ success: false, error: 'Reimbursement not found' });
-    const reimbursement = doc.data();
-    if (reimbursement.status !== 'pending') return res.status(400).json({ success: false, error: 'Reimbursement is not pending' });
-    const fs = normalizeFundingSource(req.body.fundingSource);
-    const now = Math.floor(Date.now() / 1000);
-    await ref.update({ status: 'paid', fundingSource: fs, paidAt: now, paidBy: user.id, updatedAt: now });
-    await db.collection('liquidations').doc(reimbursement.liquidationId).update({ reimbursement_status: 'reimbursed', reimbursed_at: now, reimbursed_by: user.id });
-    // Paying a ca_excess reimbursement is the company actually handing the employee
-    // the amount their over-liquidation put the CA into the negative for — restore
-    // that CA's balance_remaining toward zero by the same amount.
-    if (reimbursement.origin === 'ca_excess' && reimbursement.caId) {
-      await db.collection('cash_advances').doc(reimbursement.caId).update({ balance_remaining: FieldValue.increment(reimbursement.amount), updated_at: now });
-    }
-    // Re-read after our own write, same defensive pattern as the CA /funding endpoint,
-    // so the sync sees the just-written fundingSource rather than a stale pre-write copy.
-    const fresh = (await ref.get()).data();
-    const syncOk = await syncExpenseFundingInvestment(id, 'reimbursements', {
-      date: new Date(now * 1000).toISOString().slice(0, 10),
-      amount: fresh.amount,
-      fundingSource: fresh.fundingSource,
-      description: `Reimbursement ${fresh.formNo || id}: ${fresh.employeeName || ''}`.trim(),
-    });
-    res.json({ success: true, message: 'Reimbursement marked paid', syncWarning: !syncOk });
+    const ctx = claimPaymentContext(req, user);
+    const { plans } = await require('./server/reimbursementSettlement').settleRemaining(db, [req.params.id], ctx, n => FieldValue.increment(n), true);
+    const p = plans[0];
+    // A partial payment gets its own investment row (keyed by the payment), so later payments never overwrite it.
+    const syncOk = await syncExpenseFundingInvestment(p.isPartial ? p.payRef.id : p.id, p.isPartial ? 'reimbursement_payments' : 'reimbursements', { date: new Date(ctx.now * 1000).toISOString().slice(0, 10), amount: p.amount, fundingSource: ctx.fs, description: `Reimbursement ${p.r.formNo || p.id}${p.isPartial ? ' (partial)' : ''}: ${p.r.employeeName || ''}`.trim(), createdAt: new Date(ctx.now * 1000).toISOString() });
+    const left = round2(p.remaining - p.amount);
+    res.json({ success: true, partial: p.isPartial, remaining: left, message: p.isPartial ? `Paid ${p.amount.toFixed(2)} — ${left.toFixed(2)} still owed` : 'Reimbursement marked paid; receipt workflow tracked separately', syncWarning: !syncOk });
   } catch (err) {
-    console.error('Error paying reimbursement:', err);
-    res.status(500).json({ success: false, error: 'Database error' });
+    if (err.status) return res.status(err.status).json({ success: false, error: err.message });
+    console.error('Error paying reimbursement:', err); res.status(500).json({ success: false, error: 'Database error' });
   }
 });
 
 // Admin-only: batch-mark pending reimbursements as paid, optionally from a shared funding source.
 app.post('/api/reimbursements/batch-mark', async (req, res) => {
   const user = await getCurrentUser(req);
-  if (!user) return res.status(401).json({ success: false, error: 'Unauthorized' });
+  if (!user || user.scannerScope || (user.role !== 'superadmin' && user.approved !== 1 && user.approved !== true)) return res.status(401).json({ success: false, error: 'Unauthorized' });
   if (user.role !== 'superadmin' && user.role !== 'admin') return res.status(403).json({ success: false, error: 'Admin only' });
-  const { ids } = req.body;
-  if (!Array.isArray(ids) || ids.length === 0) return res.status(400).json({ success: false, error: 'ids must be a non-empty array' });
-  if (ids.some(id => typeof id !== 'string' || !id.trim())) return res.status(400).json({ success: false, error: 'Each id must be a non-empty string' });
-  if (ids.length > 500) return res.status(400).json({ success: false, error: 'Maximum 500 ids per request' });
+  const { ids } = req.body || {};
+  if (!Array.isArray(ids) || !ids.length || ids.length > 50 || ids.some(id => typeof id !== 'string' || !id.trim() || id.includes('/')) || new Set(ids).size !== ids.length) return res.status(400).json({ success: false, error: 'Supply 1–50 unique reimbursement IDs' });
   try {
-    const now = Math.floor(Date.now() / 1000);
-    const fs = normalizeFundingSource(req.body.fundingSource);
-    const batch = db.batch();
-    const skipped = [];
-    const toSync = [];
-    for (const id of ids) {
-      const ref = db.collection('reimbursements').doc(id);
-      const doc = await ref.get();
-      if (!doc.exists) { skipped.push({ id, reason: 'not found' }); continue; }
-      const r = doc.data();
-      if (r.status !== 'pending') { skipped.push({ id, reason: 'not pending' }); continue; }
-      batch.update(ref, { status: 'paid', fundingSource: fs, paidAt: now, paidBy: user.id, updatedAt: now });
-      if (r.liquidationId) {
-        batch.update(db.collection('liquidations').doc(r.liquidationId), { reimbursement_status: 'reimbursed', reimbursed_at: now, reimbursed_by: user.id });
-      }
-      // Same CA-balance restoration as the single-pay endpoint, batched.
-      if (r.origin === 'ca_excess' && r.caId) {
-        batch.update(db.collection('cash_advances').doc(r.caId), { balance_remaining: FieldValue.increment(r.amount), updated_at: now });
-      }
-      toSync.push({ id, amount: r.amount, formNo: r.formNo, employeeName: r.employeeName });
+    const ctx = claimPaymentContext(req, user);
+    const { plans, skipped } = await require('./server/reimbursementSettlement').settleRemaining(db, ids, ctx, n => FieldValue.increment(n));
+    let syncWarning = false;
+    for (const p of plans) {
+      const ok = await syncExpenseFundingInvestment(p.id, 'reimbursements', { date: new Date(ctx.now * 1000).toISOString().slice(0, 10), amount: p.amount, fundingSource: ctx.fs, description: `Reimbursement ${p.r.formNo || p.id}: ${p.r.employeeName || ''}`.trim() });
+      if (!ok) syncWarning = true;
     }
-    if (toSync.length > 0) await batch.commit();
-    for (const r of toSync) {
-      await syncExpenseFundingInvestment(r.id, 'reimbursements', {
-        date: new Date(now * 1000).toISOString().slice(0, 10),
-        amount: r.amount,
-        fundingSource: fs,
-        description: `Reimbursement ${r.formNo || r.id}: ${r.employeeName || ''}`.trim(),
-      });
-    }
-    const updated = toSync.length;
-    res.json({ success: true, updated, skipped, message: `Marked ${updated} as reimbursed` });
+    res.json({ success: true, updated: plans.length, skipped, syncWarning, message: `Marked ${plans.length} as reimbursed; receipt workflow tracked separately` });
   } catch (err) {
-    console.error('Error batch-marking reimbursements:', err);
+    if (err.status) return res.status(err.status).json({ success: false, error: err.message });
+    console.error('Error batch-marking reimbursements:', err); res.status(500).json({ success: false, error: 'Database error' });
+  }
+});
+
+// ── Payment transfers (payment_transfers) ─────────────────────────────────────
+// One real transfer + its proof, broken down across the CAs/reimbursements it paid.
+// A record of the money trail only: it never changes a CA balance or a claim's paid
+// amount (those stay with the approve/pay endpoints). See server/paymentTransfers.js.
+async function requireFinanceAdmin(req, res) {
+  const user = await getCurrentUser(req);
+  if (!user || user.scannerScope || (user.role !== 'superadmin' && user.approved !== 1 && user.approved !== true)) { res.status(401).json({ success: false, error: 'Unauthorized' }); return null; }
+  if (user.role !== 'superadmin' && user.role !== 'admin') { res.status(403).json({ success: false, error: 'Admin only' }); return null; }
+  return user;
+}
+
+// Validates the body and checks every allocation against its source doc and other transfers.
+async function preparePaymentTransfer(body, excludeId) {
+  const pt = require('./server/paymentTransfers');
+  const { value, error } = pt.normalizeTransferInput(body);
+  if (error) return { error };
+  value.proofRef = normalizeProofRef(body.proofRef);
+  if (body.proofRef && !value.proofRef) return { error: 'Invalid proof of payment reference' };
+  const docs = {};
+  await Promise.all(value.allocations.map(async a => {
+    const snap = await db.collection(pt.SOURCE_COLLECTION[a.type]).doc(a.id).get();
+    if (snap.exists) docs[pt.allocationKey(a)] = snap.data();
+  }));
+  const others = await db.collection('payment_transfers').where('allocationKeys', 'array-contains-any', value.allocationKeys).get();
+  const limitError = pt.applyAllocationLimits(value.allocations, docs, pt.otherAllocationTotals(others.docs.map(d => ({ id: d.id, ...d.data() })), excludeId));
+  if (limitError) return { error: limitError };
+  return { value };
+}
+
+// ?key=cash_advance:<id> | reimbursement:<id> narrows to transfers touching that document.
+app.get('/api/payment-transfers', async (req, res) => {
+  if (!(await requireFinanceAdmin(req, res))) return;
+  try {
+    const key = typeof req.query.key === 'string' ? req.query.key.trim() : '';
+    const snap = key
+      ? await db.collection('payment_transfers').where('allocationKeys', 'array-contains', key).get()
+      : await db.collection('payment_transfers').limit(1000).get();
+    const transfers = snap.docs.map(d => ({ ...d.data(), id: d.id })).sort((a, b) => String(b.date).localeCompare(String(a.date)));
+    res.json({ success: true, transfers });
+  } catch (err) {
+    console.error('Error fetching payment transfers:', err);
+    res.status(500).json({ success: false, error: 'Database error' });
+  }
+});
+
+// Optional body.id lets a transfer reuse an existing reimbursement_payments.transferId.
+app.post('/api/payment-transfers', async (req, res) => {
+  const user = await requireFinanceAdmin(req, res);
+  if (!user) return;
+  const body = req.body || {};
+  const customId = typeof body.id === 'string' ? body.id.trim() : '';
+  if (customId && !/^[A-Za-z0-9_-]{3,100}$/.test(customId)) return res.status(400).json({ success: false, error: 'Transfer id may only use letters, digits, - and _' });
+  try {
+    const { value, error } = await preparePaymentTransfer(body, null);
+    if (error) return res.status(400).json({ success: false, error });
+    const ref = customId ? db.collection('payment_transfers').doc(customId) : db.collection('payment_transfers').doc();
+    const now = Math.floor(Date.now() / 1000);
+    await ref.create({ ...value, createdBy: user.id, createdAt: now, updatedBy: user.id, updatedAt: now });
+    res.status(201).json({ success: true, id: ref.id, message: 'Transfer recorded' });
+  } catch (err) {
+    if (err && err.code === 6) return res.status(409).json({ success: false, error: 'A transfer with that id already exists' });
+    console.error('Error creating payment transfer:', err);
+    res.status(500).json({ success: false, error: 'Database error' });
+  }
+});
+
+// Full replace of the transfer's fields; omitting proofRef keeps the stored proof.
+app.put('/api/payment-transfers/:id', async (req, res) => {
+  const user = await requireFinanceAdmin(req, res);
+  if (!user) return;
+  try {
+    const ref = db.collection('payment_transfers').doc(req.params.id);
+    const snap = await ref.get();
+    if (!snap.exists) return res.status(404).json({ success: false, error: 'Transfer not found' });
+    const body = req.body || {};
+    const { value, error } = await preparePaymentTransfer(body, req.params.id);
+    if (error) return res.status(400).json({ success: false, error });
+    if (body.proofRef === undefined) value.proofRef = snap.data().proofRef || null;
+    await ref.update({ ...value, updatedBy: user.id, updatedAt: Math.floor(Date.now() / 1000) });
+    res.json({ success: true, id: ref.id, message: 'Transfer updated' });
+  } catch (err) {
+    console.error('Error updating payment transfer:', err);
+    res.status(500).json({ success: false, error: 'Database error' });
+  }
+});
+
+app.delete('/api/payment-transfers/:id', async (req, res) => {
+  if (!(await requireFinanceAdmin(req, res))) return;
+  try {
+    const ref = db.collection('payment_transfers').doc(req.params.id);
+    if (!(await ref.get()).exists) return res.status(404).json({ success: false, error: 'Transfer not found' });
+    await ref.delete();
+    res.json({ success: true, message: 'Transfer deleted' });
+  } catch (err) {
+    console.error('Error deleting payment transfer:', err);
     res.status(500).json({ success: false, error: 'Database error' });
   }
 });
@@ -2526,6 +3159,9 @@ app.delete('/api/liquidations/:id', async (req, res) => {
     // already-paid one stays as the payment record even though its source liquidation
     // is gone, same reasoning as applyLiquidationRevision's paid-amount guard.
     if (reimbursement && reimbursement.status === 'pending') {
+      if ((Number(reimbursement.paidAmount) || 0) > 0) {
+        return res.status(400).json({ success: false, error: 'This liquidation is partly reimbursed — it cannot be deleted.' });
+      }
       await reimbursementRef.delete();
     }
     await ref.delete();
@@ -2553,7 +3189,7 @@ function parseLiqRows(rowsJson) {
 async function applyLiquidationRevision(liqId, liq, revision, approver) {
   const now = Math.floor(Date.now() / 1000);
   const oldRows = parseLiqRows(liq.rows_json);
-  const newRows = parseLiqRows(revision.rows_json);
+  const { rows: newRows } = await require('./server/liquidationItemNumbers').reserveNumberedRows(db, db.collection('liquidations').doc(liqId), parseLiqRows(revision.rows_json), approver);
   const oldTotal = parseFloat(liq.total_amount) || 0;
   const newTotal = parseFloat(revision.total_amount) || 0;
 
@@ -2588,6 +3224,10 @@ async function applyLiquidationRevision(liqId, liq, revision, approver) {
   const existingReimbursement = reimbursementSnap.exists ? reimbursementSnap.data() : null;
   if (existingReimbursement && existingReimbursement.status === 'paid' && (parseFloat(existingReimbursement.amount) || 0) !== newReimbursableAmount) {
     throw Object.assign(new Error('This revision would change an already-paid reimbursement amount — resolve the payment discrepancy manually before revising.'), { status: 400 });
+  }
+
+  if (existingReimbursement && existingReimbursement.status === 'pending' && (Number(existingReimbursement.paidAmount) || 0) > 0) {
+    throw Object.assign(new Error('This liquidation is partly reimbursed — finish paying it before revising, or resolve the payment discrepancy manually.'), { status: 400 });
   }
 
   if (caRef && caDelta !== 0) {
@@ -2788,8 +3428,24 @@ app.post('/api/liquidations/:id/propose-edit', async (req, res) => {
     const isAdmin = user.role === 'superadmin' || user.role === 'admin';
     if (!isAdmin && liq.user_id !== user.id) return res.status(403).json({ success: false, error: 'Forbidden' });
     if (liq.status !== 'submitted') return res.status(400).json({ success: false, error: 'Only submitted liquidations use the edit-approval flow — edit the draft directly' });
-    const { rows_json, receipts_json, total_amount, employee_name, date_of_submission, note } = req.body;
-    const rows = parseLiqRows(rows_json);
+    if (!isAdmin) {
+      const review = await db.collection('liquidation_receipt_reviews').doc(id).get();
+      let reviewed = false;
+      try { reviewed = review.exists && require('./server/liquidationReceiptReview').reviewStatus(liq, review.data()) === 'reviewed'; } catch (_) {}
+      if (reviewed) return res.status(403).json({ success: false, error: 'This liquidation has been reviewed and is locked. Ask RJ/an admin to make changes.' });
+    }
+    const { rows_json, total_amount, employee_name, date_of_submission, note } = req.body;
+    let { receipts_json } = req.body;
+    if (receipts_json != null) {
+      // Same guard as the draft PUT: an edit only removes receipts the user deleted.
+      const guarded = require('./server/liquidationReceiptGuard').keepStoredReceipts(liq.receipts_json, receipts_json, req.body.removed_receipt_ids);
+      if (guarded.restored.length) console.warn(`[liquidation] propose-edit ${id} omitted ${guarded.restored.length} stored receipt(s) without deleting them; kept them`);
+      receipts_json = guarded.receipts;
+    }
+    if (parseLiqRows(rows_json).length === 0) return res.status(400).json({ success: false, error: 'Revision needs at least one row' });
+    if (liq.pending_revision && liq.pending_revision.proposed_by !== user.id && user.role !== 'superadmin') return res.status(409).json({ success: false, error: 'Another edit is pending approval' });
+    const prepared = await require('./server/liquidationItemNumbers').reserveNumberedRows(db, ref, parseLiqRows(rows_json), user);
+    const rows = prepared.rows.map(row => ({ ...row, physicalItemNo: prepared.numbering.numbers[row.id] }));
     if (rows.length === 0) return res.status(400).json({ success: false, error: 'Revision needs at least one row' });
     const total = parseFloat(total_amount) || 0;
     // No CA-overspend guard here, matching POST /api/liquidations and
@@ -3610,6 +4266,9 @@ app.post('/api/payroll/holidays/bulk', async (req, res) => {
   } catch (err) { res.status(500).json({ error: 'Failed to bulk save holidays' }); }
 });
 
+// ── 13th-month pay payouts (what was actually paid per employee per year) ──
+app.use(require('./server/thirteenthMonthPayouts').createThirteenthMonthPayoutsRouter({ db, requirePayrollAccess }));
+
 // ========== CALCSHEET ==========
 // Collections: calcsheet_projects, calcsheet_quotations, calcsheet_clients, calcsheet_presets
 
@@ -3651,6 +4310,15 @@ function numericRevision(q) {
   return Number.isFinite(n) ? n : 0;
 }
 
+const { pickContractSource, buildAwardSnapshot, budgetFollowsAward, isAwardLocked, AWARD_LOCK_FIELDS } = require('./server/calcsheetAward');
+// Engine hooks for the award helpers (function declarations below are hoisted).
+const AWARD_CALC = {
+  salesAmount: (q) => quotationSalesAmount(q),
+  grandTotal: (q) => quotationGrandTotal(q),
+  costBasis: (q) => quotationCostBasis(q),
+  newest: (a, b) => newestQuotation(a, b),
+};
+
 function newestQuotation(a, b) {
   const rev = numericRevision(b) - numericRevision(a);
   if (rev !== 0) return rev;
@@ -3683,7 +4351,7 @@ function quotationGrandTotal(q) {
     const smallOrderFee = Number.isFinite(Number(q.smallOrderFee)) ? Number(q.smallOrderFee) : 5000;
     const surcharge = deliveryEnabled && subtotal < minOrderThreshold ? smallOrderFee : 0;
     const deliveryTotal = deliveryFee + surcharge;
-    return (afterDiscount + deliveryTotal) * (1 + num(q.vatPct) / 100);
+    return (afterDiscount + deliveryTotal) * (1 + (q.nonVat === true ? 0 : num(q.vatPct)) / 100);
   };
 
   if (q.formulaVersion === 'legacy') {
@@ -3714,31 +4382,38 @@ function quotationGrandTotal(q) {
     return finish(generalReqtsSubtotal + componentsSubtotal + servicesSub);
   }
 
+  // EWT buffer (IOCT only) rides on every section's sell price, exactly as in
+  // calc.ts. Optional and header component lines never count toward the contract.
+  const ewtPct = num(q.ewtPct);
+  const ewtMul = 1 + ewtPct / 100;
   const generalReqtsQty = q.exportGeneralReqtsAsLot ? Math.max(1, num(q.generalReqtsExportQty) || 1) : 1;
   const hasPerLineGenMarkup = generalReqts.some((l) => l.markupPct != null);
-  const generalReqtsSubtotal = hasPerLineGenMarkup
+  const generalReqtsSubtotal = (hasPerLineGenMarkup
     ? generalReqts.reduce((s, l) => {
         const markup = l.markupPct != null ? num(l.markupPct) : num(q.generalReqMarkupPct);
         return s + lineGeneralTotal(l) * (1 + markup / 100);
       }, 0) * generalReqtsQty
-    : generalReqts.reduce((s, l) => s + lineGeneralTotal(l), 0) * generalReqtsQty * (1 + num(q.generalReqMarkupPct) / 100);
-  const componentsSubtotal = components.reduce((s, l) => {
+    : generalReqts.reduce((s, l) => s + lineGeneralTotal(l), 0) * generalReqtsQty * (1 + num(q.generalReqMarkupPct) / 100)) * ewtMul;
+  const contractComponents = components.filter((l) => !l.optional && !l.isHeader && !l.isChildHeader);
+  const componentsSubtotal = contractComponents.reduce((s, l) => {
     const costUnit = num(l.unitCost) * (num(l.forex) || 1) * (1 - num(l.discountPct) / 100);
     const adjusted = costUnit * (1 + num(l.contingencyPct) / 100);
     const markup = l.markupPct != null ? num(l.markupPct) : num(q.productMarkupPct);
-    return s + adjusted * (1 + markup / 100) * num(l.qty);
+    const ewt = l.ewtPct != null ? num(l.ewtPct) : ewtPct;
+    return s + adjusted * (1 + markup / 100) * (1 + ewt / 100) * num(l.qty);
   }, 0);
   let servicesSub;
   if (q.servicesFromManpower) {
     if (q.servicesPerLinePricing) {
+      // Per-line amounts already carry EWT (baked in by the editor).
       servicesSub = servicesLineSum();
     } else {
       const engineeringServicesQty = Math.max(1, num(q.engineeringServicesQty) || 1);
       const manpowerCost = manpower.reduce((s, m) => s + num(m.headcount) * num(m.mandays) * (num(m.dailyRate) + num(m.allowance)), 0);
-      servicesSub = manpowerCost * engineeringServicesQty * (1 + num(q.laborMarkupPct) / 100);
+      servicesSub = manpowerCost * engineeringServicesQty * (1 + num(q.laborMarkupPct) / 100) * ewtMul;
     }
   } else {
-    servicesSub = servicesLineSum();
+    servicesSub = servicesLineSum() * ewtMul;
   }
   return finish(generalReqtsSubtotal + componentsSubtotal + servicesSub);
 }
@@ -3767,12 +4442,14 @@ function quotationSalesAmount(q) {
         ? manpower.reduce((s, m) => s + num(m.headcount) * num(m.mandays) * (num(m.dailyRate) + num(m.allowance)) * (1 + contingency), 0)
         : laborCost * engineeringServicesQty;
       servicesSub = laborWithContingency * (1 + num(q.laborMarkupPct) / 100);
+      if (q.formulaVersion !== 'legacy') servicesSub *= 1 + num(q.ewtPct) / 100;
     }
   } else {
     servicesSub = servicesLineSum();
+    if (q.formulaVersion !== 'legacy') servicesSub *= 1 + num(q.ewtPct) / 100;
   }
 
-  return servicesSub * (1 - num(q.discountPct) / 100) * (1 + num(q.vatPct) / 100);
+  return servicesSub * (1 - num(q.discountPct) / 100) * (1 + (q.nonVat === true ? 0 : num(q.vatPct)) / 100);
 }
 
 // Spendable Project Budget seeded onto the Project List row at proposal→project
@@ -3847,17 +4524,19 @@ function quotationCostBasis(q) {
     return finishCost(generalReqtsCost, componentsCost, laborCost, generalReqtsSubtotal, componentsSubtotal, servicesSub, discountAmt);
   }
 
+  const ewtPct = num(q.ewtPct);
+  const ewtMul = 1 + ewtPct / 100;
   const generalReqtsQty = q.exportGeneralReqtsAsLot ? Math.max(1, num(q.generalReqtsExportQty) || 1) : 1;
   const engineeringServicesQty = q.servicesFromManpower ? Math.max(1, num(q.engineeringServicesQty) || 1) : 1;
   const generalReqtsCost = generalReqts.reduce((s, l) => s + lineGeneralTotal(l), 0) * generalReqtsQty;
   const hasPerLineGenMarkup = generalReqts.some((l) => l.markupPct != null);
-  const generalReqtsSubtotal = hasPerLineGenMarkup
+  const generalReqtsSubtotal = (hasPerLineGenMarkup
     ? generalReqts.reduce((s, l) => {
         const markup = l.markupPct != null ? num(l.markupPct) : num(q.generalReqMarkupPct);
         return s + lineGeneralTotal(l) * (1 + markup / 100);
       }, 0) * generalReqtsQty
-    : generalReqtsCost * (1 + num(q.generalReqMarkupPct) / 100);
-  const contractComponents = components.filter((l) => !l.optional);
+    : generalReqtsCost * (1 + num(q.generalReqMarkupPct) / 100)) * ewtMul;
+  const contractComponents = components.filter((l) => !l.optional && !l.isHeader && !l.isChildHeader);
   const componentsCost = contractComponents.reduce((s, l) => {
     const costUnit = num(l.unitCost) * (num(l.forex) || 1) * (1 - num(l.discountPct) / 100);
     return s + costUnit * num(l.qty);
@@ -3866,22 +4545,27 @@ function quotationCostBasis(q) {
     const costUnit = num(l.unitCost) * (num(l.forex) || 1) * (1 - num(l.discountPct) / 100);
     const adjusted = costUnit * (1 + num(l.contingencyPct) / 100);
     const markup = l.markupPct != null ? num(l.markupPct) : num(q.productMarkupPct);
-    return s + adjusted * (1 + markup / 100) * num(l.qty);
+    const ewt = l.ewtPct != null ? num(l.ewtPct) : ewtPct;
+    return s + adjusted * (1 + markup / 100) * (1 + ewt / 100) * num(l.qty);
   }, 0);
   let laborCost;
   let servicesSub;
   if (q.servicesFromManpower) {
     if (q.servicesPerLinePricing) {
       const dailyRate = manpower.reduce((s, m) => s + num(m.headcount) * (num(m.dailyRate) + num(m.allowance)), 0);
-      laborCost = services.reduce((s, l) => s + num(l.days) * dailyRate, 0);
+      laborCost = services.reduce((s, l) => {
+        const qty = l.qty != null ? num(l.qty) : num(l.days);
+        const unit = l.unitPrice != null ? num(l.unitPrice) : dailyRate;
+        return s + qty * unit;
+      }, 0);
       servicesSub = services.reduce((s, l) => s + num(l.amount), 0);
     } else {
       laborCost = manpower.reduce((s, m) => s + num(m.headcount) * num(m.mandays) * (num(m.dailyRate) + num(m.allowance)), 0) * engineeringServicesQty;
-      servicesSub = laborCost * (1 + num(q.laborMarkupPct) / 100);
+      servicesSub = laborCost * (1 + num(q.laborMarkupPct) / 100) * ewtMul;
     }
   } else {
-    servicesSub = services.reduce((s, l) => s + num(l.amount), 0);
-    laborCost = servicesSub;
+    laborCost = services.reduce((s, l) => s + num(l.amount), 0);
+    servicesSub = laborCost * ewtMul;
   }
   const subtotal = generalReqtsSubtotal + componentsSubtotal + servicesSub;
   const discountAmt = subtotal * (num(q.discountPct) / 100);
@@ -3923,10 +4607,11 @@ function contractAmountPatchFromSales(mainData, amount, quotation, project, now)
   };
 }
 
-function mapCalcsheetToMainProject(project, client, quotation, now, projectNo, partner, withActi) {
+function mapCalcsheetToMainProject(project, client, quotation, now, projectNo, partner, withActi, amounts) {
   const projectDate = parseProjectDateToUnix(project.date) || Math.floor(Date.now() / 1000);
-  const amount = quotationSalesAmount(quotation);
-  const budget = quotationCostBasis(quotation);
+  // `amounts` carries the awarded (locked) price/budget when the proposal was awarded.
+  const amount = amounts && Number.isFinite(amounts.amount) ? amounts.amount : quotationSalesAmount(quotation);
+  const budget = amounts && Number.isFinite(amounts.budget) ? amounts.budget : quotationCostBasis(quotation);
   const year = Number.isFinite(new Date(project.date || now).getFullYear())
     ? new Date(project.date || now).getFullYear()
     : new Date().getFullYear();
@@ -4037,24 +4722,25 @@ async function syncCalcsheetProjectToMainProject(projectId, options = {}) {
     db.collection('calcsheet_quotations').where('projectId', '==', projectId).get(),
   ]);
   const client = clientDoc && clientDoc.exists ? { id: clientDoc.id, ...clientDoc.data() } : null;
-  const partner = partnerDoc && partnerDoc.exists ? { id: partnerDoc.id, ...partnerDoc.data() } : null;
+  const partnerFromDoc = partnerDoc && partnerDoc.exists ? { id: partnerDoc.id, ...partnerDoc.data() } : null;
   const quotations = qSnap.docs.map((d) => {
     const { id: _stored, ...data } = d.data();
     return { ...data, id: d.id };
   });
-  const ioct = quotations.filter((q) => q.kind === 'IOCT').sort(newestQuotation)[0];
-  const acti = quotations.filter((q) => q.kind === 'ACTI').sort(newestQuotation)[0];
-  const selectedQuotation = ioct || acti;
-  // Joint-with-ACTI: the project carries a partner link, or an ACTI-kind quotation exists.
-  const withActi = !!project.partnerId || quotations.some((q) => q.kind === 'ACTI');
-  if (!selectedQuotation) {
+  // Awarded (price-locked) quotation first; else latest IOCT, fallback latest ACTI.
+  const contractSource = pickContractSource(project, quotations, AWARD_CALC);
+  // Joint-with-ACTI: a partner link, an ACTI-kind quotation, or ACTI as the customer
+  // (then the customer client doc stands in as the partner).
+  const { withActi, partner } = resolveActiFronting({ project, client, partner: partnerFromDoc, quotations });
+  if (!contractSource) {
     const err = new Error('No IOCT or ACTI quotation found to seed contract amount');
     err.status = 400;
     throw err;
   }
+  const selectedQuotation = contractSource.quotation;
 
   const linkedDoc = await findLinkedMainProject(project);
-  const salesAmount = quotationSalesAmount(selectedQuotation);
+  const salesAmount = contractSource.amount;
   // Default path when already linked: push Sales contract amount (IOCT/ACTI grand
   // total) without remapping the whole Project List row. Late price settlements
   // and quotation revisions used to leave Projects monitoring stuck on the first
@@ -4069,10 +4755,9 @@ async function syncCalcsheetProjectToMainProject(projectId, options = {}) {
       project,
       now,
     );
-    // Fill Project Budget from IOCT cost (value − margin) when the linked
-    // row still has none — never clobber a budget someone already typed.
-    const budgetSource = ioct || selectedQuotation;
-    const seededBudget = quotationCostBasis(budgetSource);
+    // Fill Project Budget from IOCT cost (value − margin), or the awarded budget,
+    // when the linked row still has none — never clobber a budget someone typed.
+    const seededBudget = contractSource.budget;
     if (!(Number(linkedData.project_budget) > 0) && seededBudget > 0) {
       amountPatch.project_budget = seededBudget;
     }
@@ -4105,13 +4790,13 @@ async function syncCalcsheetProjectToMainProject(projectId, options = {}) {
   if (linkedDoc && options.force) {
     const linkedData = linkedDoc.data() || {};
     const projectNo = linkedData.project_no || await nextIoctProjectNo(now);
-    mapped = mapCalcsheetToMainProject(project, client, selectedQuotation, now, projectNo, partner, withActi);
+    mapped = mapCalcsheetToMainProject(project, client, selectedQuotation, now, projectNo, partner, withActi, contractSource);
     mainProjectId = linkedDoc.id;
     action = 'updated';
     await linkedDoc.ref.update({ ...mapped, updated_at: now });
   } else {
     const projectNo = await nextIoctProjectNo(now);
-    mapped = mapCalcsheetToMainProject(project, client, selectedQuotation, now, projectNo, partner, withActi);
+    mapped = mapCalcsheetToMainProject(project, client, selectedQuotation, now, projectNo, partner, withActi, contractSource);
     action = project.mainProjectId ? 'recreated' : 'created';
     const ref = await db.collection('projects').add({ ...mapped, created_at: now, updated_at: now });
     mainProjectId = ref.id;
@@ -4150,7 +4835,7 @@ async function syncCalcsheetProjectToMainProject(projectId, options = {}) {
     projectNo: mapped.project_no || '',
     quotationId: selectedQuotation.id,
     quotationKind: selectedQuotation.kind,
-    amount: quotationSalesAmount(selectedQuotation),
+    amount: contractSource.amount,
   };
 }
 
@@ -4317,7 +5002,8 @@ app.put('/api/calcsheet/projects/:id', async (req, res) => {
     // the URL param) and storing it inside the document is just dead data that
     // can mask the real ID during debugging. `createdBy`/`createdByName` are
     // stamped at creation and stay factual — never updatable.
-    const { id: _ignored, createdBy: _cb, createdByName: _cbn, ...body } = req.body || {};
+    // `awarded` (the price lock) is only written by /award and /unaward.
+    const { id: _ignored, createdBy: _cb, createdByName: _cbn, awarded: _aw, ...body } = req.body || {};
     const update = { ...body, updatedAt: new Date().toISOString() };
     await db.collection('calcsheet_projects').doc(req.params.id).update(update);
     res.json({ success: true });
@@ -4344,9 +5030,8 @@ app.post('/api/calcsheet/projects/:id/link-existing', async (req, res) => {
     const mainData = mainDoc.data() || {};
     const qSnap = await db.collection('calcsheet_quotations').where('projectId', '==', req.params.id).get();
     const quotations = qSnap.docs.map((d) => { const { id: _stored, ...data } = d.data(); return { ...data, id: d.id }; });
-    const ioct = quotations.filter((q) => q.kind === 'IOCT').sort(newestQuotation)[0];
-    const acti = quotations.filter((q) => q.kind === 'ACTI').sort(newestQuotation)[0];
-    const selectedQuotation = ioct || acti;
+    const contractSource = pickContractSource(calcsheet, quotations, AWARD_CALC);
+    const selectedQuotation = contractSource ? contractSource.quotation : null;
     await calcsheetDoc.ref.update({
       mainProjectId: mainDoc.id,
       mainProjectNo: mainData.project_no || '',
@@ -4363,7 +5048,7 @@ app.post('/api/calcsheet/projects/:id/link-existing', async (req, res) => {
     const mainPatch = selectedQuotation
       ? contractAmountPatchFromSales(
           mainData,
-          quotationSalesAmount(selectedQuotation),
+          contractSource.amount,
           selectedQuotation,
           calcsheet,
           now,
@@ -4382,12 +5067,97 @@ app.post('/api/calcsheet/projects/:id/link-existing', async (req, res) => {
       ...(selectedQuotation ? {
         quotationId: selectedQuotation.id,
         quotationKind: selectedQuotation.kind,
-        amount: quotationSalesAmount(selectedQuotation),
+        amount: contractSource.amount,
       } : {}),
     });
   } catch (err) {
     console.error('[calcsheet] link-existing failed:', { id: req.params.id, err: err && err.message });
     res.status(500).json({ error: 'Failed to link to existing project' });
+  }
+});
+
+// Lock the awarded quotation's price on the project and push it to the linked
+// Project List record. Body: { quotationId, price, grandTotal, budget } — amounts
+// come from the client calc engine (the source of truth for quotation math).
+app.post('/api/calcsheet/projects/:id/award', async (req, res) => {
+  try {
+    const user = await requireActiveUser(req, res);
+    if (!user) return;
+    const { quotationId } = req.body || {};
+    if (!quotationId) return res.status(400).json({ error: 'quotationId is required' });
+    const projectRef = db.collection('calcsheet_projects').doc(req.params.id);
+    const quotationRef = db.collection('calcsheet_quotations').doc(String(quotationId));
+    const [projectDoc, quotationDoc] = await Promise.all([projectRef.get(), quotationRef.get()]);
+    if (!projectDoc.exists) return res.status(404).json({ error: 'Calcsheet project not found' });
+    if (!quotationDoc.exists) return res.status(404).json({ error: 'Quotation not found' });
+    const project = { ...projectDoc.data(), id: projectDoc.id };
+    const quotation = { ...quotationDoc.data(), id: quotationDoc.id };
+    if (String(quotation.projectId) !== String(project.id)) {
+      return res.status(400).json({ error: 'That quotation belongs to a different project' });
+    }
+    const now = new Date().toISOString();
+    const previous = project.awarded || null;
+    const awarded = buildAwardSnapshot({ quotation, body: req.body, user, now, calc: AWARD_CALC });
+
+    const batch = db.batch();
+    batch.update(projectRef, { awarded, updatedAt: now });
+    batch.update(quotationRef, { awardedAt: now, awardedBy: awarded.awardedBy, awardedById: awarded.awardedById });
+    if (previous && previous.quotationId && previous.quotationId !== quotation.id) {
+      const prevRef = db.collection('calcsheet_quotations').doc(String(previous.quotationId));
+      const prevDoc = await prevRef.get();
+      if (prevDoc.exists) batch.update(prevRef, { awardedAt: FieldValue.delete(), awardedBy: FieldValue.delete(), awardedById: FieldValue.delete() });
+    }
+    await batch.commit();
+
+    // Linked execution project: contract = awarded price; budget follows unless hand-edited.
+    let mainProject = null;
+    if (project.mainProjectId) {
+      const mainDoc = await db.collection('projects').doc(String(project.mainProjectId)).get();
+      if (mainDoc.exists) {
+        const mainData = mainDoc.data() || {};
+        const patch = contractAmountPatchFromSales(mainData, awarded.price, quotation, project, now);
+        if (awarded.budget > 0 && budgetFollowsAward(mainData.project_budget, previous)) patch.project_budget = awarded.budget;
+        await mainDoc.ref.update(patch);
+        mainProject = {
+          id: mainDoc.id,
+          previousAmount: Number(mainData.updated_contract_amount) || Number(mainData.contract_amount) || 0,
+          amount: awarded.price,
+          budget: patch.project_budget != null ? patch.project_budget : Number(mainData.project_budget) || 0,
+        };
+      }
+    }
+    res.json({ success: true, awarded, mainProject });
+  } catch (err) {
+    console.error('[calcsheet] award failed:', { id: req.params.id, err: err && err.message });
+    res.status(500).json({ error: 'Failed to lock the awarded price' });
+  }
+});
+
+// Admin-only: release the price lock (e.g. a change order needs the quotation revised).
+// The Project List amount is left as is until the project is awarded again.
+app.post('/api/calcsheet/projects/:id/unaward', async (req, res) => {
+  try {
+    const user = await requireActiveUser(req, res);
+    if (!user) return;
+    if (user.role !== 'superadmin' && user.role !== 'admin') {
+      return res.status(403).json({ error: 'Only an admin can unlock an awarded price' });
+    }
+    const projectRef = db.collection('calcsheet_projects').doc(req.params.id);
+    const projectDoc = await projectRef.get();
+    if (!projectDoc.exists) return res.status(404).json({ error: 'Calcsheet project not found' });
+    const awarded = projectDoc.data().awarded;
+    const batch = db.batch();
+    batch.update(projectRef, { awarded: FieldValue.delete(), updatedAt: new Date().toISOString() });
+    if (awarded && awarded.quotationId) {
+      const qRef = db.collection('calcsheet_quotations').doc(String(awarded.quotationId));
+      const qDoc = await qRef.get();
+      if (qDoc.exists) batch.update(qRef, { awardedAt: FieldValue.delete(), awardedBy: FieldValue.delete(), awardedById: FieldValue.delete() });
+    }
+    await batch.commit();
+    res.json({ success: true });
+  } catch (err) {
+    console.error('[calcsheet] unaward failed:', { id: req.params.id, err: err && err.message });
+    res.status(500).json({ error: 'Failed to unlock the awarded price' });
   }
 });
 
@@ -4465,7 +5235,11 @@ app.post('/api/calcsheet/quotations', async (req, res) => {
     const user = await requireActiveUser(req, res);
     if (!user) return;
     const { id: _ignored, ...body } = req.body || {};
+    // A duplicate of an awarded quotation is a new, unlocked revision.
+    AWARD_LOCK_FIELDS.forEach((k) => { delete body[k]; });
     const data = { ...body, createdAt: new Date().toISOString(), updatedAt: new Date().toISOString() };
+    // Non-VAT quotations never carry a VAT rate (keeps every reader of vatPct consistent).
+    if (data.nonVat === true) data.vatPct = 0;
     const timingError = validateQuotationPurchaseTiming(data);
     if (timingError) {
       res.status(400).json({ error: timingError });
@@ -4502,6 +5276,13 @@ app.put('/api/calcsheet/quotations/:id', async (req, res) => {
     } catch (verErr) {
       console.warn('[calcsheet] version snapshot failed (non-blocking):', verErr && verErr.message);
     }
+    if (isAwardLocked(prevData)) {
+      res.status(409).json({ error: 'This quotation was awarded, so its price is locked. Duplicate it to revise, or ask an admin to unlock it.' });
+      return;
+    }
+    AWARD_LOCK_FIELDS.forEach((k) => { delete update[k]; });
+    // Judge the merged document: a PUT of only vatPct against a stored nonVat quotation must not set a rate.
+    if ({ ...prevData, ...body }.nonVat === true) update.vatPct = 0;
     const timingError = validateQuotationPurchaseTiming({ ...prevData, ...body });
     if (timingError) {
       res.status(400).json({ error: timingError });
@@ -4569,6 +5350,10 @@ app.delete('/api/calcsheet/quotations/:id', async (req, res) => {
   try {
     const user = await requireActiveUser(req, res);
     if (!user) return;
+    const existing = await db.collection('calcsheet_quotations').doc(req.params.id).get();
+    if (existing.exists && isAwardLocked(existing.data())) {
+      return res.status(409).json({ error: 'This quotation was awarded, so it can\'t be deleted. Ask an admin to unlock it first.' });
+    }
     await db.collection('calcsheet_quotations').doc(req.params.id).delete();
     // Remove version snapshots belonging to the deleted quotation.
     const vsnap = await db.collection('calcsheet_quotation_versions').where('quotationId', '==', req.params.id).get();
@@ -5069,30 +5854,32 @@ app.get('/api/calcsheet/seq', async (req, res) => {
   }
 });
 
+// Use a Firestore transaction to atomically read-and-increment the sequence
+// counter, preventing race conditions when multiple users create projects
+// simultaneously. The meta doc is the source of truth; the data-scan
+// fallback bootstraps the counter if the doc doesn't exist yet.
+async function incrementProjectSeq() {
+  const metaRef = db.collection('calcsheet_meta').doc('seq');
+  let next = 0;
+  await db.runTransaction(async (tx) => {
+    const snap = await tx.get(metaRef);
+    if (snap.exists) {
+      const current = (snap.data() || {}).value;
+      next = (typeof current === 'number' && current > 0) ? current + 1 : 1;
+    } else {
+      // Bootstrap: scan all existing project codes to catch up
+      next = await computeNextProjectSeq();
+    }
+    tx.set(metaRef, { value: next, updatedAt: new Date().toISOString() });
+  });
+  return next;
+}
+
 app.post('/api/calcsheet/seq/increment', async (req, res) => {
   try {
     const user = await requireActiveUser(req, res);
     if (!user) return;
-
-    // Use a Firestore transaction to atomically read-and-increment the sequence
-    // counter, preventing race conditions when multiple users create projects
-    // simultaneously. The meta doc is the source of truth; the data-scan
-    // fallback bootstraps the counter if the doc doesn't exist yet.
-    const metaRef = db.collection('calcsheet_meta').doc('seq');
-    let next = 0;
-
-    await db.runTransaction(async (tx) => {
-      const snap = await tx.get(metaRef);
-      if (snap.exists) {
-        const current = (snap.data() || {}).value;
-        next = (typeof current === 'number' && current > 0) ? current + 1 : 1;
-      } else {
-        // Bootstrap: scan all existing project codes to catch up
-        next = await computeNextProjectSeq();
-      }
-      tx.set(metaRef, { value: next, updatedAt: new Date().toISOString() });
-    });
-
+    const next = await incrementProjectSeq();
     res.json({ success: true, seq: next });
   } catch (err) {
     console.error('[calcsheet] increment seq failed:', err);
@@ -5245,6 +6032,10 @@ app.get('/api/health', (req, res) => {
 
 // ========== STATIC FILES & SPA ROUTING ==========
 // ========== INVOICE / COLLECTIONS ROUTES ==========
+app.use('/api/finance-evidence', require('./server/financeEvidenceRouter').createFinanceEvidenceRouter({ db, requireActiveUser }));
+// Recurring expenses: templates + a confirm-to-post tray (admins). See server/recurringExpenses.js.
+app.use('/api/recurring-expenses', require('./server/recurringExpenses').createRecurringExpensesRouter({ db, requireActiveUser }));
+
 
 app.get('/api/invoices', async (req, res) => {
   const { project_id } = req.query;
@@ -6073,6 +6864,48 @@ async function ensureFolderByPath(token, driveId, folderPath) {
   return { id: current.id, webUrl: current.webUrl || '', name: current.name };
 }
 
+// The proxy below works on the whole corporate drive, but nothing in the app uses
+// the '00 System' tree through it (system backups are written server-side), and
+// older backups there hold credentials. So the proxy refuses that tree, by path
+// and — for routes that take an item id — by looking up where the item lives.
+const ONEDRIVE_BLOCKED_ROOTS = ['00 system'];
+
+function isBlockedDrivePath(drivePath) {
+  const segments = String(drivePath || '').replace(/\\/g, '/').split('/').map((s) => s.trim()).filter(Boolean);
+  if (segments.some((s) => s === '.' || s === '..')) return true; // URL parsing would resolve these
+  return segments.length > 0 && ONEDRIVE_BLOCKED_ROOTS.includes(segments[0].toLowerCase());
+}
+
+// Uses parentReference.path when Graph sends it; otherwise walks up parent ids
+// until the drive root, remembering the top-level folder name on the way.
+async function isBlockedDriveItem(token, driveId, itemId) {
+  let id = itemId;
+  let topLevelName = null;
+  for (let depth = 0; depth < 20; depth++) {
+    const r = await fetch(
+      `https://graph.microsoft.com/v1.0/drives/${driveId}/items/${encodeURIComponent(id)}?$select=name,parentReference,root`,
+      { headers: { Authorization: 'Bearer ' + token } }
+    );
+    if (r.status === 404 && depth === 0) return false; // the real call 404s the same way
+    if (!r.ok) throw new Error('item lookup failed ' + r.status);
+    const item = await r.json();
+    if (item.root) return depth > 0 && isBlockedDrivePath(topLevelName);
+    const parent = item.parentReference || {};
+    const at = typeof parent.path === 'string' ? parent.path.indexOf('root:') : -1;
+    if (at !== -1) {
+      let relative = parent.path.slice(at + 'root:'.length);
+      try { relative = decodeURIComponent(relative); } catch (_) { /* keep as-is */ }
+      return isBlockedDrivePath(`${relative}/${item.name || ''}`);
+    }
+    if (!parent.id) return true; // can't tell where it lives
+    topLevelName = item.name || '';
+    id = parent.id;
+  }
+  return true; // deeper than any folder the app uses
+}
+
+const ONEDRIVE_BLOCKED_RESPONSE = { error: 'This OneDrive folder is not available through the app' };
+
 function contentTypeForFilename(filename) {
   const ext = String(filename).toLowerCase().split('.').pop();
   if (ext === 'jpg' || ext === 'jpeg') return 'image/jpeg';
@@ -6089,10 +6922,22 @@ app.post('/api/onedrive/upload', async (req, res) => {
   if (!folderPath || !filename || !contentBase64) {
     return res.status(400).json({ error: 'folderPath, filename, and contentBase64 are required' });
   }
+  if (isBlockedDrivePath(folderPath)) return res.status(403).json(ONEDRIVE_BLOCKED_RESPONSE);
   try {
+    if (req.body.financeEvidenceType) {
+      const { TYPES } = require('./server/financeEvidence');
+      if (!isActiveUser(user) || (!['superadmin', 'admin'].includes(user.role) && !(user.role === 'tax_filer' && req.body.financeEvidenceType === 'bir2307'))) return res.status(403).json({ error: 'Forbidden' });
+      if (!TYPES.includes(req.body.financeEvidenceType) || !/\.(pdf|png|jpe?g|tiff?|bmp)$/i.test(filename) || /[\\/]/.test(filename)) return res.status(400).json({ error: 'Unsupported evidence file' });
+      const evidenceBytes = Buffer.from(contentBase64, 'base64');
+      if (!evidenceBytes.length || evidenceBytes.length > 25 * 1024 * 1024) return res.status(400).json({ error: 'Maximum evidence file size is 25 MB' });
+    }
     const token = await getGraphAppToken();
     const driveId = await resolveCorporateDriveId(token);
-    const folder = await ensureFolderByPath(token, driveId, folderPath);
+    const folder = req.body.financeEvidenceType && req.body.financeInvoiceId
+      ? await require('./server/financeEvidenceFolder').resolveInvoiceEvidenceFolder({
+        db, fetch, token, driveId, invoiceId: req.body.financeInvoiceId, root: folderPath,
+      })
+      : await ensureFolderByPath(token, driveId, folderPath);
     const buf = Buffer.from(contentBase64, 'base64');
     const r = await fetch(
       `https://graph.microsoft.com/v1.0/drives/${driveId}/items/${encodeURIComponent(folder.id)}:/${encodeURIComponent(filename)}:/content`,
@@ -6103,7 +6948,7 @@ app.post('/api/onedrive/upload', async (req, res) => {
       throw new Error(`Upload failed (${r.status}): ${t.slice(0, 300)}`);
     }
     const data = await r.json();
-    res.json({ ok: true, id: data.id, webUrl: data.webUrl });
+    res.json({ ok: true, id: data.id, webUrl: data.webUrl, driveId });
   } catch (err) {
     res.status(502).json({ error: 'OneDrive operation failed', detail: err.message });
   }
@@ -6116,6 +6961,7 @@ app.delete('/api/onedrive/item/:id', async (req, res) => {
   try {
     const token = await getGraphAppToken();
     const driveId = await resolveCorporateDriveId(token);
+    if (await isBlockedDriveItem(token, driveId, req.params.id)) return res.status(403).json(ONEDRIVE_BLOCKED_RESPONSE);
     const r = await fetch(
       `https://graph.microsoft.com/v1.0/drives/${driveId}/items/${encodeURIComponent(req.params.id)}`,
       { method: 'DELETE', headers: { Authorization: 'Bearer ' + token } }
@@ -6137,6 +6983,7 @@ app.get('/api/onedrive/item/:id/thumbnail', async (req, res) => {
   try {
     const token = await getGraphAppToken();
     const driveId = await resolveCorporateDriveId(token);
+    if (await isBlockedDriveItem(token, driveId, req.params.id)) return res.status(403).json(ONEDRIVE_BLOCKED_RESPONSE);
     const r = await fetch(
       `https://graph.microsoft.com/v1.0/drives/${driveId}/items/${encodeURIComponent(req.params.id)}/thumbnails/0/medium`,
       { headers: { Authorization: 'Bearer ' + token } }
@@ -6158,6 +7005,7 @@ app.get('/api/onedrive/item/:id/content', async (req, res) => {
   try {
     const token = await getGraphAppToken();
     const driveId = await resolveCorporateDriveId(token);
+    if (await isBlockedDriveItem(token, driveId, req.params.id)) return res.status(403).json(ONEDRIVE_BLOCKED_RESPONSE);
     const r = await fetch(
       `https://graph.microsoft.com/v1.0/drives/${driveId}/items/${encodeURIComponent(req.params.id)}/content`,
       { headers: { Authorization: 'Bearer ' + token } }
@@ -6186,6 +7034,7 @@ app.put('/api/onedrive/item/:id/content', async (req, res) => {
   try {
     const token = await getGraphAppToken();
     const driveId = await resolveCorporateDriveId(token);
+    if (await isBlockedDriveItem(token, driveId, req.params.id)) return res.status(403).json(ONEDRIVE_BLOCKED_RESPONSE);
     const buf = Buffer.from(contentBase64, 'base64');
     const r = await fetch(
       `https://graph.microsoft.com/v1.0/drives/${driveId}/items/${encodeURIComponent(req.params.id)}/content`,
@@ -6208,6 +7057,7 @@ app.post('/api/onedrive/ensure-folder', async (req, res) => {
   if (!user) return res.status(401).json({ error: 'Unauthorized' });
   const { path: folderPath } = req.body || {};
   if (!folderPath) return res.status(400).json({ error: 'path is required' });
+  if (isBlockedDrivePath(folderPath)) return res.status(403).json(ONEDRIVE_BLOCKED_RESPONSE);
   try {
     const token = await getGraphAppToken();
     const driveId = await resolveCorporateDriveId(token);
@@ -6224,9 +7074,11 @@ app.post('/api/onedrive/move', async (req, res) => {
   if (!user) return res.status(401).json({ error: 'Unauthorized' });
   const { itemId, destPath, name } = req.body || {};
   if (!itemId || !destPath) return res.status(400).json({ error: 'itemId and destPath are required' });
+  if (isBlockedDrivePath(destPath)) return res.status(403).json(ONEDRIVE_BLOCKED_RESPONSE);
   try {
     const token = await getGraphAppToken();
     const driveId = await resolveCorporateDriveId(token);
+    if (await isBlockedDriveItem(token, driveId, itemId)) return res.status(403).json(ONEDRIVE_BLOCKED_RESPONSE);
     const dest = await ensureFolderByPath(token, driveId, destPath);
     const r = await fetch(
       `https://graph.microsoft.com/v1.0/drives/${driveId}/items/${encodeURIComponent(itemId)}`,
@@ -6261,6 +7113,7 @@ app.post('/api/onedrive/rename', async (req, res) => {
   try {
     const token = await getGraphAppToken();
     const driveId = await resolveCorporateDriveId(token);
+    if (await isBlockedDriveItem(token, driveId, itemId)) return res.status(403).json(ONEDRIVE_BLOCKED_RESPONSE);
     const r = await fetch(
       `https://graph.microsoft.com/v1.0/drives/${driveId}/items/${encodeURIComponent(itemId)}`,
       {
@@ -6291,6 +7144,7 @@ app.post('/api/onedrive/upload-by-id', async (req, res) => {
   try {
     const token = await getGraphAppToken();
     const driveId = await resolveCorporateDriveId(token);
+    if (await isBlockedDriveItem(token, driveId, folderId)) return res.status(403).json(ONEDRIVE_BLOCKED_RESPONSE);
     const buf = Buffer.from(contentBase64, 'base64');
     const r = await fetch(
       `https://graph.microsoft.com/v1.0/drives/${driveId}/items/${encodeURIComponent(folderId)}:/${encodeURIComponent(filename)}:/content`,
@@ -6329,6 +7183,7 @@ app.get('/api/onedrive/by-path', async (req, res) => {
   const user = await getCurrentUser(req);
   if (!user) return res.status(401).json({ error: 'Unauthorized' });
   if (!req.query.path) return res.status(400).json({ error: 'path is required' });
+  if (isBlockedDrivePath(req.query.path)) return res.status(403).json(ONEDRIVE_BLOCKED_RESPONSE);
   try {
     const token = await getGraphAppToken();
     const driveId = await resolveCorporateDriveId(token);
@@ -6357,6 +7212,9 @@ app.get('/api/onedrive/children', async (req, res) => {
     const id = req.query.id ? String(req.query.id) : '';
     const path = req.query.path ? String(req.query.path) : '';
     const prefix = req.query.prefix ? String(req.query.prefix).toLowerCase() : '';
+    if (id ? await isBlockedDriveItem(token, driveId, id) : isBlockedDrivePath(path)) {
+      return res.status(403).json(ONEDRIVE_BLOCKED_RESPONSE);
+    }
     const enc = path ? path.split('/').map(encodeURIComponent).join('/') : '';
     const url = id
       ? `https://graph.microsoft.com/v1.0/drives/${driveId}/items/${encodeURIComponent(id)}/children?$top=500&$select=id,webUrl,name,folder`
@@ -6384,6 +7242,7 @@ app.post('/api/onedrive/child-folder', async (req, res) => {
   try {
     const token = await getGraphAppToken();
     const driveId = await resolveCorporateDriveId(token);
+    if (await isBlockedDriveItem(token, driveId, parentId)) return res.status(403).json(ONEDRIVE_BLOCKED_RESPONSE);
     const cr = await fetch(
       `https://graph.microsoft.com/v1.0/drives/${driveId}/items/${encodeURIComponent(parentId)}/children`,
       { method: 'POST', headers: { Authorization: 'Bearer ' + token, 'Content-Type': 'application/json' }, body: JSON.stringify({ name, folder: {}, '@microsoft.graph.conflictBehavior': 'fail' }) }
@@ -6724,13 +7583,19 @@ async function parseReceiptWithGemini(imageBase64, mimeType) {
   if (!apiKey) throw new Error('GEMINI_API_KEY not configured');
 
   const genAI = new GoogleGenerativeAI(apiKey);
-  const modelName = process.env.GEMINI_MODEL || 'gemini-3.1-flash-lite';
+  const modelName = process.env.GEMINI_MODEL || 'gemini-3.5-flash-lite';
   const model = genAI.getGenerativeModel({ model: modelName, generationConfig: { responseMimeType: 'application/json' } });
 
   const RECEIPT_PROMPT = `You are an expert AI data extraction assistant. Extract receipt data from the provided image/pdf into a strict JSON object.
 Do NOT wrap the output in markdown code blocks. Output ONLY valid, parsable JSON.
 If a value is not found or unreadable, use null.
 Remove all currency symbols (e.g., ', '₱', 'PHP') and commas from numeric values before outputting.
+
+CURRENCY RULES (the company books in Philippine pesos):
+- The peso sign '₱' looks like a 'P' with one or two horizontal strokes. It is NOT a dollar sign '$'. Amounts written with '₱' are PHP.
+- Read EVERY page of a multi-page document before answering.
+- If the document states amounts in a foreign currency (e.g. USD) AND also gives the Philippine peso equivalent anywhere (e.g. a "Tax Information" block with "Total Charges (including VAT) PHP 582.30", or an exchange-rate line), use the PHP figures for subtotal, tax and total and set currency to "PHP". Use the peso total INCLUDING VAT as "total", the peso VAT as "tax", and the peso amount before VAT as "subtotal".
+- Only report a foreign currency when no peso amount appears anywhere in the document.
 
 The JSON MUST exactly match this structure:
 {
@@ -6804,7 +7669,7 @@ async function detectCropWithGemini(imageBase64, mimeType) {
   if (!apiKey) throw new Error('GEMINI_API_KEY not configured');
 
   const genAI = new GoogleGenerativeAI(apiKey);
-  const modelName = process.env.GEMINI_CROP_MODEL || process.env.GEMINI_MODEL || 'gemini-3.1-flash-lite';
+  const modelName = process.env.GEMINI_CROP_MODEL || 'gemini-3.5-flash-lite';
   const model = genAI.getGenerativeModel({ model: modelName, generationConfig: { responseMimeType: 'application/json' } });
 
   const CROP_PROMPT = `Locate the document, receipt, or piece of paper in this photo and return the coordinates of its 4 corners.
@@ -6812,7 +7677,8 @@ Output ONLY valid JSON — no markdown, no explanation.
 Coordinates are fractions from 0.0 to 1.0 relative to image size (0,0 = top-left corner, 1,1 = bottom-right corner).
 Return corners in this exact order: topLeft, topRight, bottomRight, bottomLeft.
 Example: {"topLeft":{"x":0.05,"y":0.1},"topRight":{"x":0.9,"y":0.08},"bottomRight":{"x":0.92,"y":0.95},"bottomLeft":{"x":0.04,"y":0.93}}
-If no document is visible, return: null`;
+Include the entire paper and every printed line, including faint edges and totals; never select only the text block.
+If several receipts are visible, corners are obscured, or the paper boundary is uncertain, return: null`;
 
   const result = await model.generateContent([
     { text: CROP_PROMPT },
@@ -6820,22 +7686,10 @@ If no document is visible, return: null`;
   ]);
 
   const text = result.response.text();
+  if (text.trim() === 'null') return null;
   const jsonStr = extractJson(text);
   const parsed = JSON.parse(jsonStr);
-  if (!parsed || typeof parsed !== 'object') return null;
-
-  const clamp = (v) => Math.min(1, Math.max(0, Number(v) || 0));
-  const tl = parsed.topLeft || {};
-  const tr = parsed.topRight || {};
-  const br = parsed.bottomRight || {};
-  const bl = parsed.bottomLeft || {};
-
-  return [
-    { x: clamp(tl.x), y: clamp(tl.y) },
-    { x: clamp(tr.x), y: clamp(tr.y) },
-    { x: clamp(br.x), y: clamp(br.y) },
-    { x: clamp(bl.x), y: clamp(bl.y) },
-  ];
+  return require('./server/receiptCrop').normalizeReceiptCrop(parsed);
 }
 
 app.post('/api/receipts/detect-crop', async (req, res) => {
@@ -7104,6 +7958,27 @@ app.get('/api/overhead-expenses/summary', async (req, res) => {
 // overhead_expenses (operating expenses) for the given year. In-memory date-prefix
 // filtering mirrors the summary endpoints — NO composite index required.
 // COMPANY-WIDE for all authenticated users (management report; no per-user scoping).
+// What the company owes people for costs they paid themselves (server/dueToPeople.js).
+app.get('/api/finance/due-to-people', async (req, res) => {
+  const user = await getCurrentUser(req);
+  if (!user) return res.status(401).json({ success: false, error: 'Unauthorized' });
+  if (user.role !== 'superadmin' && user.role !== 'admin') return res.status(403).json({ success: false, error: 'Forbidden' });
+  try {
+    const [reimbSnap, draftSnap] = await Promise.all([
+      db.collection('reimbursements').where('status', '==', 'pending').get(),
+      db.collection('liquidations').where('status', '==', 'draft').get(),
+    ]);
+    const summary = require('./server/dueToPeople').summarizeDueToPeople(
+      reimbSnap.docs.map(d => ({ id: d.id, ...d.data() })),
+      draftSnap.docs.map(d => { const x = d.data(); return { id: d.id, user_id: x.user_id, employee_name: x.employee_name, total_amount: x.total_amount, form_no: x.form_no, updated_at: x.updated_at }; }),
+    );
+    res.json({ success: true, ...summary });
+  } catch (err) {
+    console.error('Error computing due-to-people:', err);
+    res.status(500).json({ success: false, error: 'Database error' });
+  }
+});
+
 app.get('/api/finance/pnl', async (req, res) => {
   const user = await getCurrentUser(req);
   if (!user) return res.status(401).json({ success: false, error: 'Unauthorized' });
@@ -7136,11 +8011,18 @@ app.get('/api/finance/pnl', async (req, res) => {
     });
 
     let operatingExpenses = 0;
+    // BIR 2551Q payments recorded under Taxes & Licenses are the percentage tax
+    // itself; they go on the percentage-tax line below, not in OPEX as well.
+    let percentageTaxPaid = 0;
     const catMap = {};
     overExpSnap.docs.forEach(doc => {
       const d = doc.data();
       if (d.date && String(d.date).startsWith(year)) {
         const amt = Number(d.amount) || 0;
+        if (d.category === 'Taxes & Licenses' && /2551Q|percentage tax/i.test(`${d.description || ''} ${d.remarks || ''}`)) {
+          percentageTaxPaid += amt;
+          return;
+        }
         operatingExpenses += amt;
         const cat = d.category || 'Uncategorized';
         catMap[cat] = (catMap[cat] || 0) + amt;
@@ -7154,7 +8036,9 @@ app.get('/api/finance/pnl', async (req, res) => {
     const grossMarginPct = revenue > 0 ? (grossProfit / revenue) * 100 : 0;
     const operatingIncome = grossProfit - operatingExpenses;
     const percentageTaxEstimate = revenueCollected * 0.03; // PH 2551Q: 3% on gross receipts (collected), not accrual
-    const netIncomeBeforeIncomeTax = operatingIncome - percentageTaxEstimate;
+    // Until every quarter is filed, recorded payments trail the estimate; never count both.
+    const percentageTax = Math.max(percentageTaxEstimate, percentageTaxPaid);
+    const netIncomeBeforeIncomeTax = operatingIncome - percentageTax;
 
     res.json({
       success: true,
@@ -7170,6 +8054,8 @@ app.get('/api/finance/pnl', async (req, res) => {
       overheadByCategory,
       operatingIncome,
       percentageTaxEstimate,
+      percentageTaxPaid,
+      percentageTax,
       netIncomeBeforeIncomeTax,
     });
   } catch (err) {
@@ -7262,13 +8148,14 @@ app.post('/api/overhead-expenses', async (req, res) => {
           if (typeof exp.deductible === 'boolean') doc.deductible = exp.deductible;
           if (exp.deductibleReason) doc.deductibleReason = String(exp.deductibleReason);
           const fundingSource = normalizeFundingSource(exp.fundingSource);
-          if (fundingSource) doc.fundingSource = fundingSource;
+          // A liquidation row is recorded by its liquidation; it never doubles as capital.
+          if (fundingSource && !(doc.sourceType === 'liquidation_sync' && isEquityFunding(fundingSource))) doc.fundingSource = fundingSource;
           batch.set(ref, doc);
           inserted.push({ id: ref.id, ...doc });
         }
         await batch.commit();
       }
-      const outOfPocketInserted = inserted.filter(exp => exp.fundingSource && exp.fundingSource.type === 'investor_outofpocket');
+      const outOfPocketInserted = inserted.filter(exp => isEquityFunding(exp.fundingSource));
       await Promise.all(outOfPocketInserted.map(exp => syncExpenseFundingInvestment(exp.id, 'overhead_expenses', exp)));
       return res.status(201).json({ success: true, count: inserted.length, expenses: inserted });
     }
@@ -7341,7 +8228,9 @@ app.patch('/api/overhead-expenses/:id', async (req, res) => {
     if (deductibleReason !== undefined) allowed.deductibleReason = deductibleReason == null ? null : String(deductibleReason);
     if (fundingSource !== undefined) {
       const nf = normalizeFundingSource(fundingSource);
-      allowed.fundingSource = (nf && nf.type === 'investor_outofpocket') ? nf : FieldValue.delete();
+      const fundingError = liquidationEquityError(snap.data(), nf);
+      if (fundingError) return res.status(400).json({ success: false, error: fundingError });
+      allowed.fundingSource = nf || FieldValue.delete();
     }
     allowed.updatedAt = new Date().toISOString();
     await ref.update(allowed);
@@ -7517,6 +8406,10 @@ app.use('/api/soa', createSoaRouter({
   ensureFolderByPath,
 }));
 // ========== END STATEMENTS OF ACCOUNT ==========
+
+// ========== BILLING STATEMENTS (BLS) + imported BLS/SOA files ==========
+app.use('/api/bls', createBlsRouter({ db, getCurrentUser }));
+// ========== END BILLING STATEMENTS ==========
 
 // ========== STATIC FILES & SPA FALLBACK ==========
 if (!process.env.K_SERVICE) {

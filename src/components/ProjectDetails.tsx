@@ -1,5 +1,5 @@
 import React, { useState, useEffect, useMemo } from 'react';
-import { useNavigate } from 'react-router-dom';
+import { useLocation, useNavigate } from 'react-router-dom';
 import {
   Box,
   Container,
@@ -51,15 +51,21 @@ import { getInvoiceStatus, computeDueDate, PAYMENT_TERMS_OPTIONS, BILL_TO_OPTION
 import dataService from '../services/dataService';
 import EditProjectDialog from './EditProjectDialog';
 import UpdateProgressDialog from './UpdateProgressDialog';
+import ProjectUpdatesCard from './ProjectUpdatesCard';
+import type { ProjectUpdate } from '../services/projectUpdatesService';
+import { useAuth } from '../contexts/AuthContext';
 import { getBudget, setBudget } from '../utils/projectBudgetStorage';
 import { resolveCalcsheetBudget } from '../utils/calcsheetBudget';
 import { useQuotationStore } from '../store/quotationStore';
+import { BudgetSpendSummary, ProposalPriceCheck } from './ProjectBudgetPanel';
 import { ResponsiveContainer, BarChart, CartesianGrid, XAxis, YAxis, Bar, Cell, Tooltip as RechartsTooltip } from 'recharts';
 import { ORDER_TRACKER_STORAGE_KEY } from './OrderTrackerPage';
 import { useOneDriveAuth } from '../contexts/OneDriveAuthContext';
 import { isCorporateOneDriveConfigured } from '../config/onedriveConfig';
 import { ensureExecutionFolder, resolveSharingUrl } from '../services/onedriveFolderService';
 import { getSoasByProject } from '../services/soaService';
+import { listBillingStatements } from '../services/billingStatementService';
+import type { BillingStatement } from '../types/BillingStatement';
 
 const PROJECT_EXPENSES_KEY = 'projectExpenses';
 const MATERIAL_REQUESTS_KEY = 'materialRequests';
@@ -546,6 +552,19 @@ const ProjectDetails: React.FC<ProjectDetailsProps> = ({ project, onBack, onProj
   const [editDialogOpen, setEditDialogOpen] = useState(false);
   const [progressDialogOpen, setProgressDialogOpen] = useState(false);
   const [budgetAmount, setBudgetAmount] = useState(0);
+  const { user: currentUser } = useAuth();
+  const location = useLocation();
+  // ?update=1 opens Post update straight away (link from a phone shortcut or reminder).
+  const openUpdateOnLoad = new URLSearchParams(location.search).get('update') === '1';
+  const [projectUpdates, setProjectUpdates] = useState<ProjectUpdate[]>([]);
+  const handleUpdatesChanged = async (rows: ProjectUpdate[], reason: 'load' | 'post' | 'delete') => {
+    setProjectUpdates(rows);
+    if (reason === 'post') {
+      // An update may have moved status / site progress; pick up the saved project.
+      const fresh = await dataService.getProject(project.id);
+      if (fresh) onProjectUpdated?.(fresh);
+    }
+  };
   const csProjects = useQuotationStore((s) => s.projects);
   const quotations = useQuotationStore((s) => s.quotations);
   const calcsheetBudget = useMemo(
@@ -656,6 +675,7 @@ const ProjectDetails: React.FC<ProjectDetailsProps> = ({ project, onBack, onProj
     }
   }, [project.id, project.project_budget, calcsheetBudget]);
 
+  const [projectBls, setProjectBls] = useState<BillingStatement[]>([]);
   const [projectSoas, setProjectSoas] = useState<Array<{ id: string; soaNo: string; date: string; status: string; recipientName: string; matchingItems: any[] }>>([]);
 
   useEffect(() => {
@@ -670,6 +690,12 @@ const ProjectDetails: React.FC<ProjectDetailsProps> = ({ project, onBack, onProj
     getSoasByProject(String(project.id))
       .then(soas => {
         if (!cancelled) setProjectSoas(soas);
+      })
+      .catch(() => {});
+
+    listBillingStatements(String(project.id))
+      .then(rows => {
+        if (!cancelled) setProjectBls(rows);
       })
       .catch(() => {});
 
@@ -892,21 +918,10 @@ const ProjectDetails: React.FC<ProjectDetailsProps> = ({ project, onBack, onProj
     return Object.entries(byCategory).map(([name, value]) => ({ name, value }));
   }, [project.id]);
 
-  const projectHealthColor = useMemo(() => {
-    const budget = budgetAmount;
-    const expenses = loadProjectExpenses().filter((e) => e.projectId === project.id);
-    const spent = expenses.reduce((sum, e) => sum + e.amount, 0);
-    const remaining = budget - spent;
-    const remainingPct = budget > 0 ? (remaining / budget) * 100 : 100;
-    if (budget <= 0) return '#9e9e9e';
-    if (remaining < 0) return '#f44336';
-    if (remainingPct <= 20) return '#ff9800';
-    return '#4caf50';
-  }, [project.id, budgetAmount]);
 
 
   const timelineEvents = useMemo(() => {
-    const events: { date: string; sortKey: string; type: 'order' | 'mrf' | 'expense' | 'milestone'; label: string; detail?: string; color: string }[] = [];
+    const events: { date: string; sortKey: string; type: 'order' | 'mrf' | 'expense' | 'milestone' | 'update'; label: string; detail?: string; color: string }[] = [];
     const poDate = project.po_date || project.start_date;
     if (poDate) {
       const d = typeof poDate === 'number' ? new Date(poDate * 1000).toISOString().slice(0, 10) : String(poDate).slice(0, 10);
@@ -926,6 +941,12 @@ const ProjectDetails: React.FC<ProjectDetailsProps> = ({ project, onBack, onProj
       const amt = dataService.formatCurrency(e.amount);
       events.push({ date: e.date!, sortKey: e.date! + 'E', type: 'expense', label: `Expense: ${desc}`, detail: amt, color: 'primary.main' });
     });
+    projectUpdates.forEach((u) => {
+      const d = String(u.date || u.created_at || '').slice(0, 10);
+      if (!d) return;
+      const note = u.note.length > 80 ? `${u.note.slice(0, 80)}…` : u.note;
+      events.push({ date: d, sortKey: d + 'U' + (u.created_at || ''), type: 'update', label: `${u.type}: ${note}`, detail: u.posted_by, color: 'secondary.main' });
+    });
     if (project.completion_date) {
       const d = typeof project.completion_date === 'number' ? new Date(project.completion_date * 1000).toISOString().slice(0, 10) : String(project.completion_date).slice(0, 10);
       const today = new Date().toISOString().slice(0, 10);
@@ -935,7 +956,7 @@ const ProjectDetails: React.FC<ProjectDetailsProps> = ({ project, onBack, onProj
     }
     events.sort((a, b) => a.sortKey.localeCompare(b.sortKey));
     return events;
-  }, [project.id, project.po_date, project.start_date, project.completion_date]);
+  }, [project.id, project.po_date, project.start_date, project.completion_date, projectUpdates]);
 
   return (
     <Container maxWidth="xl" sx={{ py: { xs: 1, sm: 4 }, px: { xs: 0.5, sm: 2, md: 3 } }}>
@@ -1298,6 +1319,14 @@ const ProjectDetails: React.FC<ProjectDetailsProps> = ({ project, onBack, onProj
               )}
             </Grid>
           </Paper>
+          <ProjectUpdatesCard
+            projectId={project.id}
+            currentUserId={currentUser?.id ?? null}
+            isSuperadmin={currentUser?.role === 'superadmin'}
+            canPost={['superadmin', 'admin', 'user'].includes(currentUser?.role || '')}
+            openOnLoad={openUpdateOnLoad}
+            onChanged={(rows, reason) => { void handleUpdatesChanged(rows, reason); }}
+          />
         </Grid>
 
         {/* Financial Summary and Billing Progress Cards - Beside Overview */}
@@ -1314,6 +1343,7 @@ const ProjectDetails: React.FC<ProjectDetailsProps> = ({ project, onBack, onProj
               <Typography variant="h5" color="primary.main">
                 {dataService.formatCurrency(project.updated_contract_amount || 0)}
               </Typography>
+              <ProposalPriceCheck project={project} onProjectUpdated={onProjectUpdated} />
             </Box>
             <Divider sx={{ my: 2 }} />
             <Box sx={{ mb: 2 }}>
@@ -1386,19 +1416,11 @@ const ProjectDetails: React.FC<ProjectDetailsProps> = ({ project, onBack, onProj
               </Typography>
             </Box>
             <Divider sx={{ my: 2 }} />
-            <Box display="flex" alignItems="center">
-              <Typography variant="subtitle2" color="textSecondary" sx={{ mr: 2 }}>
-                Project Health
+            <Box>
+              <Typography variant="subtitle2" color="textSecondary" gutterBottom>
+                Spending vs Budget
               </Typography>
-              <Box
-                sx={{
-                  width: 24,
-                  height: 24,
-                  borderRadius: '50%',
-                  backgroundColor: projectHealthColor,
-                }}
-                title={projectHealthColor === '#4caf50' ? 'Healthy' : projectHealthColor === '#ff9800' ? 'At risk' : projectHealthColor === '#f44336' ? 'Over budget' : 'No budget set'}
-              />
+              <BudgetSpendSummary projectId={project.id} budget={budgetAmount} />
             </Box>
           </Paper>
 
@@ -1920,6 +1942,54 @@ const ProjectDetails: React.FC<ProjectDetailsProps> = ({ project, onBack, onProj
                     )}
                   </Box>
                 )}
+
+                {/* Billing Statements (BLS) + filed BLS/SOA PDFs */}
+                {projectBls.length > 0 && (
+                  <Box sx={{ mt: 3, pt: 2, borderTop: '1px solid', borderColor: 'divider' }}>
+                    <Box sx={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', mb: 1 }}>
+                      <Typography variant="subtitle2" sx={{ fontWeight: 600, color: NET_PACIFIC_COLORS.primary }}>
+                        Billing Statements
+                      </Typography>
+                      <Button
+                        size="small"
+                        variant="text"
+                        endIcon={<OpenInNewIcon fontSize="small" />}
+                        onClick={() => navigate('/finance/bls')}
+                        sx={{ fontSize: '0.75rem' }}
+                      >
+                        Open Billing Statements
+                      </Button>
+                    </Box>
+                    <Stack spacing={1}>
+                      {projectBls.map((b) => (
+                        <Box
+                          key={b.id}
+                          sx={{
+                            p: 1.5, borderRadius: 1, bgcolor: '#f8fafc', border: '1px solid #e2e8f0',
+                            display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: 1,
+                          }}
+                        >
+                          <Box>
+                            <Typography variant="body2" sx={{ fontWeight: 700, fontFamily: 'monospace', color: NET_PACIFIC_COLORS.primary }}>
+                              {b.docNo}
+                            </Typography>
+                            <Typography variant="caption" color="text.secondary">
+                              {b.kind === 'SOA' ? 'Statement of Account' : 'Billing Statement'} · {b.date}
+                              {b.invoiceNo ? ` · SI ${b.invoiceNo}` : ''}
+                            </Typography>
+                          </Box>
+                          {b.file?.onedrive_web_url ? (
+                            <Button size="small" endIcon={<OpenInNewIcon fontSize="small" />} href={b.file.onedrive_web_url} target="_blank" rel="noopener noreferrer">
+                              Open in OneDrive
+                            </Button>
+                          ) : (
+                            <Chip size="small" label="Not filed in OneDrive" sx={{ fontSize: '0.7rem' }} />
+                          )}
+                        </Box>
+                      ))}
+                    </Stack>
+                  </Box>
+                )}
               </Paper>
             </Grid>
           </Grid>
@@ -2103,7 +2173,7 @@ const ProjectDetails: React.FC<ProjectDetailsProps> = ({ project, onBack, onProj
             Project Timeline & Activity
           </Typography>
           <Typography variant="body2" color="textSecondary" sx={{ mb: 2 }}>
-            Milestones, orders (Order Tracker), MRF (Material Request), and expenses (Expense Monitoring) by date.
+            Milestones, project updates, orders (Order Tracker), MRF (Material Request), and expenses (Expense Monitoring) by date.
           </Typography>
           
           <Box sx={{ pl: 2, borderLeft: '2px solid #e0e0e0' }}>

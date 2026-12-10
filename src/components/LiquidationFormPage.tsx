@@ -27,7 +27,12 @@ import {
   Snackbar,
   Tooltip,
   Checkbox,
+  Collapse,
+  Divider,
+  useMediaQuery,
 } from '@mui/material';
+import ExpandMoreIcon from '@mui/icons-material/ExpandMore';
+import ExpandLessIcon from '@mui/icons-material/ExpandLess';
 import { useLocation, useNavigate } from 'react-router-dom';
 import { Add as AddIcon, AttachFile as AttachFileIcon, CloudDone as CloudDoneIcon, CloudOff as CloudOffIcon, Delete as DeleteIcon, Edit as EditIcon, ErrorOutline as ErrorOutlineIcon, FileDownload as ExportIcon, FileUpload as ImportIcon, OpenInNew as OpenInNewIcon, Save as SaveIcon, Send as SendIcon, PictureAsPdf as PictureAsPdfIcon, PhotoCamera as PhotoCameraIcon, PhotoLibrary as PhotoLibraryIcon, UploadFile as UploadFileIcon, WarningAmber as WarningAmberIcon } from '@mui/icons-material';
 import { useOneDriveAuth } from '../contexts/OneDriveAuthContext';
@@ -47,16 +52,20 @@ import dataService from '../services/dataService';
 import { Project } from '../types/Project';
 import { useAuth } from '../contexts/AuthContext';
 import { API_BASE } from '../config/api';
+import { liquidationDocNo } from '../utils/liquidationDocNo';
 import ScanToPhoneDialog, { type DeliveredReceipt } from './ScanToPhoneDialog';
 import ScanBatch, { type LiquidationScanItem, type BatchItemFields } from './ScanBatch';
+import { DEFAULT_ROW_SORT, dateOrderItemNumbers, withPhysicalItemNumbers, sortLiquidationRows, receiptRowLabel, makeLiquidationReceiptFilename, type RowSort } from '../utils/liquidation/receiptRows';
 import ReceiptCropper from './ReceiptCropper';
+import ReceiptUploadCropDialog from './ReceiptUploadCropDialog';
 import ReceiptViewer from './ReceiptViewer';
+import LiquidationReceiptReview from './LiquidationReceiptReview';
 import { arialNarrowBase64 } from '../fonts/arialNarrowBase64';
 import { LIQUIDATION_CATEGORIES } from '../data/financeCategories';
 import { blobToBase64 } from '../utils/receipts/imageCompress';
-import { detectReceiptQuad } from '../utils/receipts/autoCrop';
+import { suggestReceiptCrop } from '../services/receiptCropService';
 import { perspectiveCropToBlob, type Quad } from '../utils/receipts/perspectiveCrop';
-import { parseReceipt, detectCropFromServer } from '../services/receiptParseService';
+import { parseReceipt } from '../services/receiptParseService';
 import {
   getReceiptParseMimeType,
   isPdfReceipt,
@@ -75,6 +84,7 @@ import {
 } from '../services/receiptDuplicateService';
 
 interface LiquidationRow {
+  physicalItemNo?: number;
   id: string;
   date: string;
   category: string;
@@ -195,13 +205,48 @@ interface CaOption {
 interface LoadedLiquidationOption {
   id: string;
   form_no: string;
+  draft_key?: string | null;
   date_of_submission: string;
   status: string;
   total_amount: number;
   ca_id?: string | null;
   reimbursement_status?: string | null;
   pending_revision?: unknown;
+  workflow_state?: string | null;
+  workflow_dates?: { handed_in?: string | null; reviewed?: string | null; reviewed_by?: string | null; reimbursed?: number | null; needs_action?: string | null };
 }
+
+// One chip per submitted form showing its current stage (server: server/liquidationWorkflow.js workflowState).
+const WORKFLOW_CHIPS: Record<string, { label: string; color: string }> = {
+  pending_edit: { label: 'Edit pending', color: '#7b1fa2' },
+  awaiting_physical: { label: 'Awaiting paper copy', color: '#757575' },
+  review_required: { label: 'Paper copy outdated', color: '#f9a825' },
+  awaiting_rj_review: { label: 'Awaiting review', color: '#1976d2' },
+  needs_action: { label: 'Needs action', color: '#c62828' },
+  awaiting_payment: { label: 'Reimb. pending', color: '#ef6c00' },
+};
+
+const workflowChip = (d: LoadedLiquidationOption): { label: string; color: string; tip: string } | null => {
+  const dt = d.workflow_dates || {};
+  const tip = [
+    dt.needs_action && `Needs action: ${dt.needs_action}`,
+    dt.handed_in && `Paper handed in ${dt.handed_in}`,
+    dt.reviewed && `reviewed${dt.reviewed_by ? ` by ${dt.reviewed_by}` : ''} ${dt.reviewed}`,
+    dt.reimbursed && `reimbursed ${new Date(dt.reimbursed * 1000).toLocaleDateString()}`,
+  ].filter(Boolean).join(' · ');
+  const state = d.workflow_state;
+  if (state === 'closed') {
+    // Closed with a reimbursement → Reimbursed; CA-settled with nothing owed → Reviewed.
+    const reimbursed = d.reimbursement_status === 'reimbursed' || !!dt.reimbursed;
+    return { label: reimbursed ? 'Reimbursed' : 'Reviewed', color: '#2e7d32', tip };
+  }
+  if (state && WORKFLOW_CHIPS[state]) return { ...WORKFLOW_CHIPS[state], tip };
+  // Unknown/legacy state: fall back to the old reimbursement chip.
+  if (d.pending_revision) return { ...WORKFLOW_CHIPS.pending_edit, tip };
+  if (d.reimbursement_status) return d.reimbursement_status === 'reimbursed'
+    ? { label: 'Reimbursed', color: '#2e7d32', tip } : { ...WORKFLOW_CHIPS.awaiting_payment, tip };
+  return null;
+};
 
 // A proposed edit to a submitted liquidation, awaiting superadmin approval.
 interface PendingRevisionInfo {
@@ -212,6 +257,9 @@ interface PendingRevisionInfo {
   proposedAt: number;
   note: string | null;
 }
+
+// Private key for an unsubmitted form: names its OneDrive receipt folder/files, never shown as the form number.
+const newDraftKey = () => `DRAFT-${Math.random().toString(36).slice(2, 8).toUpperCase()}`;
 
 const newRow = (projectName = '', projectNo = ''): LiquidationRow => ({
   id: `row-${Date.now()}-${Math.random().toString(36).slice(2)}`,
@@ -303,6 +351,154 @@ async function addLiquidationRowsToProjectExpenses(
   }
 }
 
+interface LiquidationRowCardProps {
+  row: LiquidationRow;
+  index: number;
+  projects: Project[];
+  lockedRow: boolean;
+  receiptCount: number;
+  focused: boolean;
+  primary: string;
+  rowRef?: (el: HTMLDivElement | null) => void;
+  onChange: (id: string, field: keyof LiquidationRow, value: string | number | boolean) => void;
+  onProject: (id: string, projectId: string | '') => void;
+  onScan: (id: string) => void;
+  onAttach: (id: string) => void;
+  onRemove: (id: string) => void;
+  moneyTrail?: React.ReactNode;
+}
+
+const peso = (n: number) => `₱${(Number(n) || 0).toLocaleString('en-PH', { minimumFractionDigits: 2 })}`;
+
+// Portrait-phone version of one expense line: a compact card (date, category,
+// particulars, amount, receipt buttons) that expands into labelled fields.
+function LiquidationRowCard({
+  row, index, projects, lockedRow, receiptCount, focused, primary, rowRef,
+  onChange, onProject, onScan, onAttach, onRemove, moneyTrail,
+}: LiquidationRowCardProps) {
+  // New, still-empty rows open ready to type in.
+  const [open, setOpen] = useState(() => !row.particulars && !row.amount);
+  const projectName = projects.find((p) => String(p.id) === String(row.projectId))?.project_name || row.projectName;
+  const dateLabel = (() => {
+    if (!row.date) return 'No date';
+    const d = new Date(`${row.date}T00:00:00`);
+    return Number.isNaN(d.getTime()) ? row.date : d.toLocaleDateString('en-PH', { month: 'short', day: 'numeric', year: 'numeric' });
+  })();
+  const warnings = [...(row.duplicateWarnings ?? []), ...(row.customerInfoIssues ?? [])];
+  return (
+    <Paper
+      ref={rowRef} variant="outlined"
+      sx={{
+        overflow: 'hidden', flexShrink: 0,
+        ...(focused ? { bgcolor: 'rgba(44,90,160,0.14)', outline: '2px solid', outlineColor: 'primary.main', outlineOffset: '-2px' } : {}),
+      }}
+    >
+      <Box sx={{ display: 'flex', alignItems: 'flex-start', gap: 0.5, p: 1, pr: 0.5 }}>
+        <Box onClick={() => setOpen((o) => !o)} sx={{ flex: 1, minWidth: 0, cursor: 'pointer' }}>
+          <Box sx={{ display: 'flex', alignItems: 'center', gap: 0.75, flexWrap: 'wrap' }}>
+            <Typography variant="caption" color="text.secondary">Item {row.physicalItemNo ?? '—'}</Typography>
+            <Typography variant="caption" sx={{ fontWeight: 600 }}>{dateLabel}</Typography>
+            {row.category && <Chip size="small" label={row.category} variant="outlined" sx={{ height: 20, '& .MuiChip-label': { px: 0.75, fontSize: '0.7rem' } }} />}
+            {warnings.length > 0 && (
+              <Tooltip title={warnings.join(' ')}><WarningAmberIcon fontSize="small" color="warning" /></Tooltip>
+            )}
+          </Box>
+          <Typography variant="body2" sx={{ fontWeight: 600, mt: 0.25, overflowWrap: 'anywhere' }}>
+            {row.particulars || <Box component="span" sx={{ fontStyle: 'italic', color: 'text.disabled', fontWeight: 400 }}>No particulars</Box>}
+          </Typography>
+          <Box sx={{ display: 'flex', justifyContent: 'space-between', alignItems: 'flex-end', gap: 1, mt: 0.25 }}>
+            <Typography variant="caption" color="text.secondary" sx={{ minWidth: 0, overflowWrap: 'anywhere' }}>
+              {projectName || 'No project'}{row.supplier ? ` · ${row.supplier}` : ''}
+            </Typography>
+            <Typography variant="body2" sx={{ fontFamily: 'monospace', fontWeight: 700, whiteSpace: 'nowrap', color: primary }}>{peso(row.amount)}</Typography>
+          </Box>
+        </Box>
+        <Box sx={{ display: 'flex', flexDirection: 'column', alignItems: 'center' }}>
+          <IconButton size="small" onClick={() => onAttach(row.id)} disabled={lockedRow} sx={{ color: primary }} aria-label="Attach receipt">
+            <Badge badgeContent={receiptCount} color="primary" overlap="circular"><AttachFileIcon fontSize="small" /></Badge>
+          </IconButton>
+          <IconButton size="small" onClick={() => setOpen((o) => !o)} aria-label={open ? 'Collapse' : 'Expand to edit'}>
+            {open ? <ExpandLessIcon fontSize="small" /> : <ExpandMoreIcon fontSize="small" />}
+          </IconButton>
+        </Box>
+      </Box>
+      <Collapse in={open} unmountOnExit>
+        <Divider />
+        <Box sx={{ p: 1.5, display: 'grid', gridTemplateColumns: 'repeat(2, minmax(0, 1fr))', gap: 1.5 }}>
+          <TextField
+            size="small" type="date" label="Date" value={row.date} disabled={lockedRow} InputLabelProps={{ shrink: true }}
+            onChange={(e) => onChange(row.id, 'date', e.target.value)}
+          />
+          <TextField
+            size="small" type="number" label="Amount" value={row.amount || ''} inputProps={{ min: 0, step: 0.01, inputMode: 'decimal' }}
+            onChange={(e) => onChange(row.id, 'amount', parseFloat(e.target.value) || 0)}
+          />
+          <TextField
+            select size="small" label="Category" value={row.category} disabled={lockedRow} sx={{ gridColumn: '1 / -1' }}
+            onChange={(e) => onChange(row.id, 'category', e.target.value)}
+            SelectProps={{ displayEmpty: true }} InputLabelProps={{ shrink: true }}
+          >
+            <MenuItem value=""><em>Select</em></MenuItem>
+            {LIQUIDATION_CATEGORIES.map((c) => <MenuItem key={c} value={c}>{c}</MenuItem>)}
+          </TextField>
+          <TextField
+            select size="small" label="Project" value={row.projectId === '' ? '' : String(row.projectId)} disabled={lockedRow}
+            sx={{ gridColumn: '1 / -1' }}
+            onChange={(e) => onProject(row.id, e.target.value === '' ? '' : String(e.target.value))}
+            SelectProps={{ displayEmpty: true }} InputLabelProps={{ shrink: true }}
+          >
+            <MenuItem value=""><em>Select project</em></MenuItem>
+            {projects.map((p) => (
+              <MenuItem key={p.id} value={String(p.id)}>
+                {p.project_name || `Project ${p.id}`}{(p.po_number || p.project_no) ? ` (${p.po_number || p.project_no})` : ''}
+              </MenuItem>
+            ))}
+          </TextField>
+          <TextField
+            size="small" label="PO #" value={row.projectNo}
+            onChange={(e) => onChange(row.id, 'projectNo', e.target.value)}
+          />
+          <TextField
+            size="small" label="Invoice No." value={row.invoiceNo || ''}
+            onChange={(e) => onChange(row.id, 'invoiceNo', e.target.value)}
+          />
+          <TextField
+            size="small" label="Particulars" value={row.particulars} multiline minRows={3} sx={{ gridColumn: '1 / -1' }}
+            onChange={(e) => onChange(row.id, 'particulars', e.target.value)}
+          />
+          <TextField
+            size="small" label="Supplier" value={row.supplier || ''} sx={{ gridColumn: '1 / -1' }}
+            onChange={(e) => onChange(row.id, 'supplier', e.target.value)}
+          />
+          <TextField
+            size="small" label="Remarks" value={row.remarks} sx={{ gridColumn: '1 / -1' }}
+            onChange={(e) => onChange(row.id, 'remarks', e.target.value)}
+          />
+          <Box sx={{ gridColumn: '1 / -1', display: 'flex', alignItems: 'center' }}>
+            <Checkbox
+              size="small" checked={!!row.deductible} disabled={lockedRow} sx={{ p: 0.5, mr: 0.5 }}
+              onChange={(e) => onChange(row.id, 'deductible', e.target.checked)}
+              inputProps={{ 'aria-label': 'Deductible' }}
+            />
+            <Typography variant="body2">Deductible (allowable business expense with a valid BIR receipt)</Typography>
+          </Box>
+        </Box>
+        <Box sx={{ px: 1.5, pb: 1.5, display: 'flex', alignItems: 'center', gap: 1, flexWrap: 'wrap' }}>
+          {receiptCount === 0 && (
+            <Button size="small" variant="outlined" startIcon={<PhotoCameraIcon />} disabled={lockedRow} onClick={() => onScan(row.id)}>Scan receipt</Button>
+          )}
+          <Button size="small" variant="outlined" startIcon={<AttachFileIcon />} disabled={lockedRow} onClick={() => onAttach(row.id)}>
+            Attach{receiptCount ? ` (${receiptCount})` : ''}
+          </Button>
+          {moneyTrail}
+          <Box sx={{ flex: 1 }} />
+          <Button size="small" color="error" startIcon={<DeleteIcon />} onClick={() => onRemove(row.id)}>Delete</Button>
+        </Box>
+      </Collapse>
+    </Paper>
+  );
+}
+
 export default function LiquidationFormPage() {
   const { user } = useAuth();
   const [projects, setProjects] = useState<Project[]>([]);
@@ -311,7 +507,13 @@ export default function LiquidationFormPage() {
   const [dateOfSubmission, setDateOfSubmission] = useState(() =>
     new Date().toISOString().slice(0, 10)
   );
-  const [formNo, setFormNo] = useState('');
+  // Drafts have no LQ number. `formNo` holds the real number once submitted; until then it is a
+  // private `DRAFT-xxxxxx` key that only names this form's receipt folder and file names.
+  const [formNo, setFormNo] = useState(newDraftKey);
+  const nextPhysicalItemNoRef = useRef(1);
+  const newPhysicalRow = (projectName = '', projectNo = ''): LiquidationRow => ({
+    ...newRow(projectName, projectNo), physicalItemNo: nextPhysicalItemNoRef.current++,
+  });
   const [rows, setRows] = useState<LiquidationRow[]>([]);
   const [draftId, setDraftId] = useState<string | null>(null);
   const [drafts, setDrafts] = useState<LoadedLiquidationOption[]>([]);
@@ -323,11 +525,16 @@ export default function LiquidationFormPage() {
   const [revisionMode, setRevisionMode] = useState(false);
   const [pendingRevision, setPendingRevision] = useState<PendingRevisionInfo | null>(null);
   const [loadedOptionValue, setLoadedOptionValue] = useState<string>('');
+  const [reviewContentHash, setReviewContentHash] = useState('');
+  const [reviewLocked, setReviewLocked] = useState(false);
   const [cashAdvances, setCashAdvances] = useState<CaOption[]>([]);
   // Reimbursement tracking of the currently loaded submitted no-CA liquidation.
   const [loadedReimb, setLoadedReimb] = useState<{ id: string; status: string | null; at: number | null; caId: string | null } | null>(null);
   // Receipt scans/photos attached per expense row.
   const [receipts, setReceipts] = useState<ReceiptAttachment[]>([]);
+  const [receiptCropQueue, setReceiptCropQueue] = useState<{ rowId: string; files: File[] } | null>(null);
+  // Portrait phones (< 600 px) show expense lines as cards instead of the wide table.
+  const isPhone = useMediaQuery('(max-width:599.95px)');
   const [receiptViewer, setReceiptViewer] = useState<{ receipt: ReceiptAttachment; url: string | null } | null>(null);
   const receiptInputRef = useRef<HTMLInputElement>(null);
   const receiptRowIdRef = useRef<string | null>(null);
@@ -344,11 +551,17 @@ export default function LiquidationFormPage() {
   const [scanOneEditUrl, setScanOneEditUrl] = useState<string | null>(null);
   const [scanOneEditQuad, setScanOneEditQuad] = useState<Quad | null>(null);
   const receiptsFolderRef = useRef<{ key: string; driveId: string; folderId: string } | null>(null);
+  // Receipts the user deleted since the last load/save. The server keeps any
+  // stored receipt a save leaves out unless it is listed here, so a tab that
+  // lost its receipt list can't wipe the saved one (LQ26-024-TJC).
+  const removedReceiptIdsRef = useRef<Set<string>>(new Set());
+  // Receipt ids as of the last load/save, to warn before leaving with unsaved uploads.
+  const savedReceiptIdsRef = useRef<Set<string>>(new Set());
   const { isAuthenticated: oneDriveSignedIn, getAccessToken: getOneDriveToken, login: oneDriveLogin } = useOneDriveAuth();
   const [saving, setSaving] = useState(false);
   const [submitSuccess, setSubmitSuccess] = useState<string | null>(null);
   const [caId, setCaId] = useState<string | ''>('');
-  const [sortConfig, setSortConfig] = useState<{ key: 'date' | 'amount'; direction: 'asc' | 'desc' } | null>(null);
+  const [sortConfig, setSortConfig] = useState<RowSort>(DEFAULT_ROW_SORT);
   const [deleteDialogOpen, setDeleteDialogOpen] = useState(false);
   const [isDeleting, setIsDeleting] = useState(false);
   const fileInputRef = useRef<HTMLInputElement>(null);
@@ -357,6 +570,10 @@ export default function LiquidationFormPage() {
   const [financeFocusLoading, setFinanceFocusLoading] = useState(false);
 
   const canDeleteLiquidation = draftId !== null || loadedOptionValue.startsWith('submitted:');
+  // Only a submitted liquidation has a number. A draft's `formNo` is just its private DRAFT-key
+  // (or, for drafts saved before 2026-11-12, the old preview number); it names the draft's receipt
+  // folder (submit moves the files from it) and is never shown or printed as the form's number.
+  const formNoIsFinal = loadedOptionValue.startsWith('submitted:');
   const liquidationToDeleteId = draftId ?? (loadedOptionValue.startsWith('submitted:') ? loadedOptionValue.split(':')[1] : null);
   const isAdmin = user?.role === 'superadmin' || user?.role === 'admin';
   const location = useLocation();
@@ -374,18 +591,21 @@ export default function LiquidationFormPage() {
     });
   };
 
-  const sortedRows = React.useMemo(() => {
-    if (!sortConfig) return rows;
-    return [...rows].sort((a, b) => {
-      if (sortConfig.key === 'date') {
-        const cmp = (a.date || '').localeCompare(b.date || '');
-        return sortConfig.direction === 'asc' ? cmp : -cmp;
-      }
-      const aVal = Number(a.amount) || 0;
-      const bVal = Number(b.amount) || 0;
-      return sortConfig.direction === 'asc' ? aVal - bVal : bVal - aVal;
+  const sortedRows = React.useMemo(() => sortLiquidationRows(rows, sortConfig), [rows, sortConfig]);
+
+  // A draft has no paper copy yet, so its item numbers follow date order and
+  // re-sort as lines are added or re-dated (the server does the same on save).
+  // Submitted forms keep their fixed numbers; a later line takes the next one.
+  useEffect(() => {
+    if (isViewingSubmitted || revisionMode) return;
+    const numbers = dateOrderItemNumbers(rows);
+    if (rows.every((row) => row.physicalItemNo === numbers.get(row.id))) return;
+    setRows((prev) => {
+      const next = dateOrderItemNumbers(prev);
+      return prev.map((row) => ({ ...row, physicalItemNo: next.get(row.id) }));
     });
-  }, [rows, sortConfig]);
+    nextPhysicalItemNoRef.current = rows.length + 1;
+  }, [rows, isViewingSubmitted, revisionMode]);
 
   // Default the Name field to the logged-in user only when it's still empty
   // (fresh form). Must NOT depend on `employeeName` itself — a preparer typing
@@ -413,18 +633,6 @@ export default function LiquidationFormPage() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
-  // Fetch next form number on mount (for new forms)
-  useEffect(() => {
-    if (!token || draftId !== null || formNo) return;
-    fetch(`${API_BASE}/api/liquidations/next-form-no`, { headers: { Authorization: `Bearer ${token}` } })
-      .then((r) => r.json())
-      .then((d) => {
-        if (d.success && d.form_no) {
-          setFormNo(d.form_no);
-        }
-      })
-      .catch(() => {});
-  }, [token, draftId, formNo]);
   useEffect(() => {
     if (!token) return;
     fetch(`${API_BASE}/api/liquidations`, { headers: { Authorization: `Bearer ${token}` } })
@@ -529,6 +737,10 @@ export default function LiquidationFormPage() {
 
   const attachReceiptFile = async (rowId: string, raw: File, precomputedHash?: string, targetRowOverride?: LiquidationRow) => {
     const file = await convertHeicToJpeg(raw);
+    const targetRow = targetRowOverride || rowsRef.current.find((r) => r.id === rowId);
+    const receiptId = `rcpt-${Date.now()}-${Math.random().toString(36).slice(2)}`;
+    const filename = makeLiquidationReceiptFilename({ formNo, date: targetRow?.date,
+      particulars: targetRow?.particulars || targetRow?.supplier, physicalItemNo: targetRow?.physicalItemNo, file, uniqueId: receiptId });
     const thumbnailDataUrl = file.type.startsWith('image/') ? await generateThumbnail(file) : '';
     let imageHash = precomputedHash;
     if (!imageHash && file.type.startsWith('image/')) {
@@ -537,25 +749,21 @@ export default function LiquidationFormPage() {
       } catch { /* best-effort */ }
     }
     const rec: ReceiptAttachment = {
-      id: `rcpt-${Date.now()}-${Math.random().toString(36).slice(2)}`,
+      id: receiptId,
       rowId,
-      filename: file.name,
+      filename,
       thumbnailDataUrl: thumbnailDataUrl || undefined,
       uploadStatus: 'uploading',
       file,
       imageHash: imageHash || undefined,
     };
     setReceipts((prev) => [...prev, rec]);
-    const targetRow = targetRowOverride || rowsRef.current.find((r) => r.id === rowId);
     if (targetRow) void checkRowForDuplicates(targetRow, imageHash);
     try {
       const folder = await ensureReceiptsFolder();
       const odToken = folder ? await getOneDriveToken() : null;
       if (!folder || !odToken) throw new Error('OneDrive not connected');
-      // Short unique prefix avoids two same-named phone photos overwriting
-      // each other (Graph default conflict behavior is replace).
-      const uploadName = `${rec.id.slice(-6)}_${sanitizeForOneDrive(file.name)}`;
-      const item = await uploadFileToFolderById(odToken, folder.driveId, folder.folderId, uploadName, file);
+      const item = await uploadFileToFolderById(odToken, folder.driveId, folder.folderId, rec.filename, file);
       setReceipts((prev) => prev.map((r) => r.id === rec.id
         ? { ...r, uploadStatus: 'done', oneDriveId: item.id, webUrl: item.webUrl, uploadedAt: new Date().toISOString() }
         : r));
@@ -567,10 +775,13 @@ export default function LiquidationFormPage() {
 
   const attachReceipts = async (rowId: string, files: FileList | null) => {
     if (!rowId || !files || files.length === 0) return;
-    for (const raw of Array.from(files)) {
-      await attachReceiptFile(rowId, raw);
-    }
+    const selected = Array.from(files);
+    const images = selected.filter(file => !isPdfReceipt(file));
+    if (images.length) setReceiptCropQueue({ rowId, files: images });
+    for (const pdf of selected.filter(isPdfReceipt)) await attachReceiptFile(rowId, pdf);
   };
+  const advanceReceiptCrop = () => setReceiptCropQueue(current => current && current.files.length > 1
+    ? { ...current, files: current.files.slice(1) } : null);
 
   // Each receipt scanned via the desktop multi-upload batch becomes its own new
   // row (pre-filled from the AI parse) plus an attached receipt — mirroring how
@@ -578,7 +789,7 @@ export default function LiquidationFormPage() {
   const handleScanBatchItem = async (item: LiquidationScanItem): Promise<boolean> => {
     const f = item.fields;
     const nr: LiquidationRow = {
-      ...newRow('', ''),
+      ...newPhysicalRow('', ''),
       date: f.date || new Date().toISOString().slice(0, 10),
       category: f.category || '',
       amount: Number(f.amount) > 0 ? Number(f.amount) : 0,
@@ -662,16 +873,7 @@ export default function LiquidationFormPage() {
         return;
       }
       const safeFile = await convertHeicToJpeg(file);
-      let detected = await detectReceiptQuad(safeFile);
-      if (!detected) {
-        try {
-          const imageBase64 = await blobToBase64(safeFile);
-          detected = await detectCropFromServer(imageBase64, safeFile.type || 'image/jpeg');
-        } catch { /* best-effort — fall through to the default quad */ }
-      }
-      const quad: Quad = detected ?? [
-        { x: 0.12, y: 0.14 }, { x: 0.88, y: 0.14 }, { x: 0.88, y: 0.86 }, { x: 0.12, y: 0.86 },
-      ];
+      const quad = await suggestReceiptCrop(safeFile);
       if (gen !== scanOneGenRef.current) return;
       setScanOneEdit(safeFile, quad);
     } catch (err) {
@@ -707,7 +909,48 @@ export default function LiquidationFormPage() {
     }
   };
 
-  const removeReceipt = (id: string) => setReceipts((prev) => prev.filter((r) => r.id !== id));
+  const markReceiptsRemoved = (gone: ReceiptAttachment[]) => {
+    for (const r of gone) {
+      removedReceiptIdsRef.current.add(r.id);
+      if (r.oneDriveId) removedReceiptIdsRef.current.add(r.oneDriveId);
+    }
+  };
+  const removeReceipt = (id: string) => {
+    markReceiptsRemoved(receiptsRef.current.filter((r) => r.id === id));
+    setReceipts((prev) => prev.filter((r) => r.id !== id));
+  };
+  // Call after a load or a successful save: the server copy now matches `list`.
+  const markReceiptsSaved = (list: ReceiptAttachment[]) => {
+    removedReceiptIdsRef.current = new Set();
+    savedReceiptIdsRef.current = new Set(list.map((r) => r.id));
+  };
+  // Saving while an upload runs (or after one failed) would leave that file in
+  // OneDrive with no link to it. Returns false when the save should not go ahead.
+  const receiptsReadyToSave = (): boolean => {
+    const current = receiptsRef.current;
+    const uploading = current.filter((r) => r.uploadStatus === 'uploading').length;
+    if (uploading > 0) {
+      setSubmitSuccess(`Wait for ${uploading} receipt upload${uploading === 1 ? '' : 's'} to finish before saving.`);
+      return false;
+    }
+    const failed = current.filter((r) => r.uploadStatus === 'error').length;
+    if (failed > 0) {
+      return window.confirm(`${failed} receipt${failed === 1 ? '' : 's'} failed to upload and will not be saved. Save anyway? (Cancel to retry or re-attach them first.)`);
+    }
+    return true;
+  };
+  // Warn before closing/reloading the tab with uploaded receipts that aren't saved yet.
+  useEffect(() => {
+    const onBeforeUnload = (e: BeforeUnloadEvent) => {
+      const unsaved = receiptsRef.current.some((r) => r.uploadStatus === 'uploading'
+        || (r.uploadStatus === 'done' && !savedReceiptIdsRef.current.has(r.id)));
+      if (!unsaved) return;
+      e.preventDefault();
+      e.returnValue = '';
+    };
+    window.addEventListener('beforeunload', onBeforeUnload);
+    return () => window.removeEventListener('beforeunload', onBeforeUnload);
+  }, []);
 
   // In-app viewer (with rotate) instead of always jumping out to OneDrive.
   // Prefers the in-memory File (this session's own upload, no network round-trip)
@@ -781,11 +1024,11 @@ export default function LiquidationFormPage() {
       targetId = t.rowId;
       t.consumed = true;
       const nextRows = rowsRef.current.map((row) => (row.id === targetId ? applyParsed(row) : row));
-      targetRow = nextRows.find((row) => row.id === targetId) || applyParsed(newRow('', ''));
+      targetRow = nextRows.find((row) => row.id === targetId) || applyParsed(newPhysicalRow('', ''));
       rowsRef.current = nextRows;
       setRows(nextRows);
     } else {
-      const nr = applyParsed(newRow('', ''));
+      const nr = applyParsed(newPhysicalRow('', ''));
       targetId = nr.id;
       targetRow = nr;
       const nextRows = [...rowsRef.current, nr];
@@ -864,6 +1107,7 @@ export default function LiquidationFormPage() {
     employee_number: employeeNumber,
     rows_json: rows.map((r) => ({
       id: r.id,
+      physicalItemNo: r.physicalItemNo,
       date: r.date,
       category: r.category,
       projectId: r.projectId,
@@ -885,10 +1129,12 @@ export default function LiquidationFormPage() {
     receipts_json: receipts
       .filter((r) => r.uploadStatus === 'done' && r.oneDriveId)
       .map(({ file: _f, uploadStatus: _s, ...keep }) => keep),
+    removed_receipt_ids: Array.from(removedReceiptIdsRef.current),
   });
 
   const saveDraft = async () => {
     if (!token) return;
+    if (!receiptsReadyToSave()) return;
     setSaving(true);
     setSubmitSuccess(null);
     try {
@@ -902,6 +1148,13 @@ export default function LiquidationFormPage() {
       });
       const data = await res.json().catch(() => ({}));
       if (data.success) {
+        // The server keeps stored receipts this tab didn't know about; show them.
+        const known = new Set(receiptsRef.current.map((r) => r.id));
+        const kept: ReceiptAttachment[] = (Array.isArray(data.receipts) ? data.receipts : [])
+          .filter((r: ReceiptAttachment) => r && r.id && !known.has(r.id))
+          .map((r: ReceiptAttachment) => ({ ...r, uploadStatus: 'done' as const }));
+        if (kept.length) setReceipts((prev) => [...prev, ...kept]);
+        markReceiptsSaved([...receiptsRef.current.filter((r) => r.uploadStatus === 'done' && r.oneDriveId), ...kept]);
         const newId = data.id ?? draftId;
         setDraftId(newId);
         if (newId) setLoadedOptionValue(`draft:${newId}`);
@@ -931,12 +1184,15 @@ export default function LiquidationFormPage() {
     const data = await res.json().catch(() => ({}));
     if (!data.success || !data.liquidation) return null;
     const l = data.liquidation;
+    if (l.physical_item_numbering_error) { setSubmitSuccess(l.physical_item_numbering_error); return null; }
+    setReviewContentHash(l.receipt_review_content_hash || '');
+    setReviewLocked(!!l.receipt_review_locked);
     const serverStatus = String(l.status ?? '').toLowerCase().trim();
     const submitted =
       isSubmitted ||
       serverStatus === 'submitted';
     setIsViewingSubmitted(submitted);
-    setFormNo(l.form_no || '');
+    setFormNo(l.form_no || l.draft_key || newDraftKey());
     setDateOfSubmission(l.date_of_submission || new Date().toISOString().slice(0, 10));
     setEmployeeName(l.employee_name || '');
     setEmployeeNumber(l.employee_number || '');
@@ -952,9 +1208,10 @@ export default function LiquidationFormPage() {
       raw = [];
     }
     if (!Array.isArray(raw)) raw = [];
+    nextPhysicalItemNoRef.current = 1;
     const loadedRows: LiquidationRow[] =
       raw.length === 0
-        ? [newRow('', '')]
+        ? [newPhysicalRow('', '')]
         : raw.map((r: Record<string, unknown>) => {
             const base = newRow(String(r.projectName ?? ''), String(r.projectNo ?? ''));
             const pidValue = r.projectId;
@@ -962,6 +1219,7 @@ export default function LiquidationFormPage() {
             const projectId: string | '' = pidValue !== undefined && pidValue !== null && pidValue !== '' ? String(pidValue) : '';
             return {
               id: typeof r.id === 'string' && r.id ? String(r.id) : base.id,
+              physicalItemNo: typeof r.physicalItemNo === 'number' ? r.physicalItemNo : undefined,
               date: String(r.date ?? new Date().toISOString().slice(0, 10)),
               category: String(r.category ?? ''),
               projectId,
@@ -978,7 +1236,11 @@ export default function LiquidationFormPage() {
               customerInfoIssues: Array.isArray(r.customerInfoIssues) ? (r.customerInfoIssues as string[]) : undefined,
             };
           });
-    setRows(loadedRows);
+    const physicalRows = withPhysicalItemNumbers(loadedRows);
+    nextPhysicalItemNoRef.current = Math.max(l.physical_item_numbering?.nextItemNo || 1,
+      ...physicalRows.map(row => (row.physicalItemNo || 0) + 1));
+    setSortConfig(DEFAULT_ROW_SORT);
+    setRows(physicalRows);
     let loadedReceipts: ReceiptAttachment[] = [];
     try {
       const rawReceipts = Array.isArray(l.receipts_json)
@@ -1004,6 +1266,7 @@ export default function LiquidationFormPage() {
       loadedReceipts = [];
     }
     setReceipts(loadedReceipts);
+    markReceiptsSaved(loadedReceipts);
     setDraftId(submitted ? null : l.id);
     setLoadedOptionValue(submitted ? `submitted:${l.id}` : `draft:${l.id}`);
     setLoadedReimb(
@@ -1021,6 +1284,7 @@ export default function LiquidationFormPage() {
           prRows = rawPr.map((r: Record<string, unknown>) => ({
             ...newRow(String(r.projectName ?? ''), String(r.projectNo ?? '')),
             id: typeof r.id === 'string' && r.id ? r.id : `row-${Math.random().toString(36).slice(2)}`,
+            physicalItemNo: typeof r.physicalItemNo === 'number' ? r.physicalItemNo : physicalRows.find(row => row.id === r.id)?.physicalItemNo,
             date: String(r.date ?? ''),
             category: String(r.category ?? ''),
             projectId: r.projectId != null && r.projectId !== '' ? String(r.projectId) : '',
@@ -1044,7 +1308,7 @@ export default function LiquidationFormPage() {
       setPendingRevision(null);
     }
     setSubmitSuccess(null);
-    return loadedRows;
+    return physicalRows;
   };
 
   useEffect(() => {
@@ -1146,6 +1410,7 @@ export default function LiquidationFormPage() {
       setSubmitSuccess('Add at least one row.');
       return;
     }
+    if (!receiptsReadyToSave()) return;
     setSaving(true);
     setSubmitSuccess(null);
     try {
@@ -1159,6 +1424,7 @@ export default function LiquidationFormPage() {
           total_amount: p.total_amount,
           employee_name: p.employee_name,
           date_of_submission: p.date_of_submission,
+          removed_receipt_ids: p.removed_receipt_ids,
         }),
       });
       const data = await res.json().catch(() => ({}));
@@ -1261,13 +1527,16 @@ export default function LiquidationFormPage() {
         setIsViewingSubmitted(false);
         setRevisionMode(false);
         setPendingRevision(null);
-        setRows([newRow('', '')]);
-        setFormNo('');
+        setSortConfig(DEFAULT_ROW_SORT);
+        nextPhysicalItemNoRef.current = 1;
+        setRows([newPhysicalRow('', '')]);
+        setFormNo(newDraftKey());
         setEmployeeName(user?.full_name?.trim() || user?.username || '');
         setEmployeeNumber('');
         setDateOfSubmission(new Date().toISOString().slice(0, 10));
         setCaId('');
         setReceipts([]);
+        markReceiptsSaved([]);
         setLoadedReimb(null);
         setSubmitSuccess('Liquidation deleted.');
         refreshLiquidationsList();
@@ -1287,8 +1556,10 @@ export default function LiquidationFormPage() {
         setIsViewingSubmitted(false);
         setRevisionMode(false);
         setPendingRevision(null);
-        setRows([newRow('', '')]);
-        setFormNo('');
+        setSortConfig(DEFAULT_ROW_SORT);
+        nextPhysicalItemNoRef.current = 1;
+        setRows([newPhysicalRow('', '')]);
+        setFormNo(newDraftKey());
         setEmployeeName(user?.full_name?.trim() || user?.username || '');
         setEmployeeNumber('');
         setDateOfSubmission(new Date().toISOString().slice(0, 10));
@@ -1314,24 +1585,13 @@ export default function LiquidationFormPage() {
       setSubmitSuccess('Add at least one row.');
       return;
     }
+    if (!receiptsReadyToSave()) return;
     setSaving(true);
     setSubmitSuccess(null);
     try {
-      // Get next form number if not set (for new submissions)
-      let finalFormNo = formNo;
-      if (!finalFormNo || finalFormNo.trim() === '') {
-        const res = await fetch(`${API_BASE}/api/liquidations/next-form-no`, { headers: { Authorization: `Bearer ${token}` } });
-        const data = await res.json().catch(() => ({}));
-        if (data.success && data.form_no) {
-          finalFormNo = data.form_no;
-          setFormNo(finalFormNo);
-        } else {
-          const initials = (user?.username || 'NA').toUpperCase().replace(/[^A-Z0-9]/g, '') || 'NA';
-          const yy = String(new Date().getFullYear()).slice(-2);
-          finalFormNo = `LQ${yy}-001-${initials}`;
-        }
-      }
-      const body = { ...payload(), form_no: finalFormNo, status: 'submitted' };
+      // formNo is only a preview; the server assigns the real number on submit
+      // (and moves draft receipts into that number's folder) and returns both.
+      const body = { ...payload(), status: 'submitted' };
       const url = draftId ? `${API_BASE}/api/liquidations/${draftId}` : `${API_BASE}/api/liquidations`;
       const method = draftId ? 'PUT' : 'POST';
       const res = await fetch(url, {
@@ -1341,26 +1601,22 @@ export default function LiquidationFormPage() {
       });
       const data = await res.json().catch(() => ({}));
       if (data.success) {
-        addLiquidationRowsToProjectExpenses(rows, data.id ?? draftId ?? undefined, finalFormNo, caId || undefined, receipts).catch(() => {});
+        const finalFormNo: string = data.form_no || formNo;
+        const finalReceipts: ReceiptAttachment[] = Array.isArray(data.receipts) ? data.receipts : receipts;
+        addLiquidationRowsToProjectExpenses(rows, data.id ?? draftId ?? undefined, finalFormNo, caId || undefined, finalReceipts).catch(() => {});
         setDraftId(null);
         setLoadedOptionValue('');
         setIsViewingSubmitted(false);
-        setRows([newRow('', '')]);
-        setFormNo('');
+        setSortConfig(DEFAULT_ROW_SORT);
+        nextPhysicalItemNoRef.current = 1;
+        setRows([newPhysicalRow('', '')]);
+        setFormNo(newDraftKey());
         setSubmitSuccess(caId
-          ? 'Liquidation submitted. Amount applied to CA has been deducted; expenses added to project expense.'
-          : 'Liquidation submitted as an out-of-pocket reimbursement claim (pending payback); expenses added to project expense.');
+          ? `Liquidation ${finalFormNo} submitted. Amount applied to CA has been deducted; expenses added to project expense.`
+          : `Liquidation ${finalFormNo} submitted as an out-of-pocket reimbursement claim (pending payback); expenses added to project expense.`);
         setCaId('');
         setReceipts([]);
-        // Fetch next form number for new form
-        fetch(`${API_BASE}/api/liquidations/next-form-no`, { headers: { Authorization: `Bearer ${token}` } })
-          .then((r) => r.json())
-          .then((d) => {
-            if (d.success && d.form_no) {
-              setFormNo(d.form_no);
-            }
-          })
-          .catch(() => {});
+        markReceiptsSaved([]);
         fetch(`${API_BASE}/api/liquidations`, { headers: { Authorization: `Bearer ${token}` } })
           .then((r) => r.json())
           .then((d) => {
@@ -1385,12 +1641,14 @@ export default function LiquidationFormPage() {
   };
 
   const addRow = () => {
-    setRows((prev) => [...prev, newRow('', '')]);
+    const row = newPhysicalRow('', '');
+    setRows((prev) => [...prev, row]);
   };
 
   const removeRow = (id: string) => {
     setRows((prev) => prev.filter((r) => r.id !== id));
     // Receipts belong to their row — drop them with it.
+    markReceiptsRemoved(receiptsRef.current.filter((r) => r.rowId === id));
     setReceipts((prev) => prev.filter((r) => r.rowId !== id));
   };
 
@@ -1464,11 +1722,11 @@ export default function LiquidationFormPage() {
     let logoWidth = 0;
     let logoHeight = 0;
     try {
-      const { loadLogoTransparentBackground, IOCT_LOGO_PDF_WIDTH, IOCT_LOGO_PDF_HEIGHT } = await import('../utils/logoUtils');
-      const logoUrl = `${process.env.PUBLIC_URL || ''}/logo-ioct.png`;
+      const { loadLogoTransparentBackground, IOCT_ICON_LOGO_PDF_SIZE } = await import('../utils/logoUtils');
+      const logoUrl = `${process.env.PUBLIC_URL || ''}/logo-ioct-only.png`;
       logoDataUrl = await loadLogoTransparentBackground(logoUrl);
-      logoWidth = IOCT_LOGO_PDF_WIDTH;
-      logoHeight = IOCT_LOGO_PDF_HEIGHT;
+      logoWidth = IOCT_ICON_LOGO_PDF_SIZE;
+      logoHeight = IOCT_ICON_LOGO_PDF_SIZE;
     } catch (_) {}
 
     const lineHeight = 5;
@@ -1494,10 +1752,10 @@ export default function LiquidationFormPage() {
     doc.setFontSize(10);
     doc.text(`Name: ${(employeeName || '—').trim()}`, margin, y);
     y += 10;
-    const exportRows = [...rows].sort((a, b) => (a.date || '').localeCompare(b.date || ''));
+    const exportRows = sortLiquidationRows(rows);
     const body = exportRows.length > 0
       ? exportRows.map((r, i) => [
-          String(i + 1),
+          String(r.physicalItemNo ?? '—'),
           r.date || '—',
           r.category || '—',
           (r.projectName || '—').slice(0, 25),
@@ -1511,7 +1769,7 @@ export default function LiquidationFormPage() {
     const tableStartY = y;
     const rowsPerPage = 25;
     const bottomReserve = 60;
-    const tableHead = [['No.', 'Date', 'Category', 'Project', 'PO #', 'Particulars', 'Amount', 'Remarks']];
+    const tableHead = [['Item #', 'Date', 'Category', 'Project', 'PO #', 'Particulars', 'Amount', 'Remarks']];
     const tableOpts = {
       margin: { left: margin, right: margin, bottom: bottomReserve },
       tableWidth: pageWidth - margin * 2,
@@ -1574,8 +1832,7 @@ export default function LiquidationFormPage() {
       }
       const entries: { caption: string; dataUrl: string | null }[] = [];
       for (const r of receipts) {
-        const rowIdx = rows.findIndex((x) => x.id === r.rowId);
-        const caption = `Row ${rowIdx >= 0 ? rowIdx + 1 : '—'} · ${r.filename}`;
+        const caption = `${receiptRowLabel(exportRows, r.rowId)} · ${r.filename}`;
         if (!isImageReceipt(r)) {
           entries.push({ caption: `${caption} (file — see OneDrive)`, dataUrl: null });
           continue;
@@ -1626,19 +1883,9 @@ export default function LiquidationFormPage() {
       doc.setFontSize(8);
     }
 
-    // Add footer with page number and Doc No. on all pages (Doc No. is LIQ-26-022, not LIQ-LQ26-022-RJR)
+    // Add footer with page number and Doc No. (LQ-YY-NNN-AAA) on all pages
     const totalPages = doc.getNumberOfPages();
-    const yySeqMatch = formNo.match(/^LQ(\d{2})-(\d{3})-/);
-    const legacyMatch = formNo.match(/^LQ-?(\d+)/);
-    const docNo = !formNo
-      ? 'LIQ-001'
-      : formNo.startsWith('LIQ-')
-      ? formNo
-      : yySeqMatch
-      ? `LIQ-${yySeqMatch[1]}-${yySeqMatch[2]}`
-      : legacyMatch
-      ? 'LIQ-' + legacyMatch[1]
-      : 'LIQ-' + formNo;
+    const docNo = formNoIsFinal ? liquidationDocNo(formNo) : `${liquidationDocNo('')} (not yet submitted)`;
     doc.setFontSize(8);
     for (let p = 1; p <= totalPages; p++) {
       doc.setPage(p);
@@ -1649,7 +1896,7 @@ export default function LiquidationFormPage() {
     // Filename names the CA (and therefore the project) the liquidation
     // settles against, e.g. LQ-0005_IOCT2606001-CA01.pdf — or flags it as an
     // out-of-pocket reimbursement claim.
-    const fnBase = formNo || 'form';
+    const fnBase = formNoIsFinal ? (formNo || 'form') : 'DRAFT';
     doc.save(
       caId
         ? (selectedCa?.ca_no
@@ -1665,11 +1912,11 @@ export default function LiquidationFormPage() {
   const handleExport = () => {
     const wb = XLSX.utils.book_new();
     const headerRow1 = ['Employee Name', employeeName, 'Employee Number', employeeNumber];
-    const headerRow2 = ['Date of Submission', dateOfSubmission, 'Form No.', formNo];
-    const tableHeaders = ['No.', 'Date', 'Category', 'Project Name', 'PO #', 'Particulars', 'Amount', 'Remarks'];
-    const exportRows = [...rows].sort((a, b) => (a.date || '').localeCompare(b.date || ''));
+    const headerRow2 = ['Date of Submission', dateOfSubmission, 'Form No.', formNoIsFinal ? formNo : 'DRAFT'];
+    const tableHeaders = ['Item #', 'Date', 'Category', 'Project Name', 'PO #', 'Particulars', 'Amount', 'Remarks'];
+    const exportRows = sortLiquidationRows(rows);
     const dataRows = exportRows.map((r, i) => [
-      i + 1,
+      r.physicalItemNo ?? '—',
       r.date,
       r.category,
       r.projectName,
@@ -1683,7 +1930,7 @@ export default function LiquidationFormPage() {
     // A4 print: paperSize 9 = A4, fitToPage so content fits one A4 sheet
     ws['!pageSetup'] = { paperSize: 9, fitToPage: true, fitToWidth: 1, fitToHeight: 0 };
     XLSX.utils.book_append_sheet(wb, ws, 'Liquidation');
-    const filename = `liquidation_${formNo}_${dateOfSubmission.replace(/-/g, '')}.xlsx`;
+    const filename = `liquidation_${formNoIsFinal ? formNo : 'DRAFT'}_${dateOfSubmission.replace(/-/g, '')}.xlsx`;
     XLSX.writeFile(wb, filename);
   };
 
@@ -1707,16 +1954,18 @@ export default function LiquidationFormPage() {
         if (r0[1] != null) setEmployeeName(String(r0[1]));
         if (r0[3] != null) setEmployeeNumber(String(r0[3]));
         if (r1[1] != null) setDateOfSubmission(String(r1[1]).slice(0, 10));
-        if (r1[3] != null) setFormNo(String(r1[3]));
+        if (r1[3] != null && /^LQ\d/.test(String(r1[3]))) setFormNo(String(r1[3]));
         const headerRow = raw[3] as unknown[];
-        if (!headerRow || (headerRow[0] !== 'No.' && headerRow[0] !== 1)) return;
+        if (!headerRow || (headerRow[0] !== 'No.' && headerRow[0] !== 'Item #' && headerRow[0] !== 1)) return;
         const imported: LiquidationRow[] = [];
         for (let i = 4; i < raw.length; i++) {
           const row = raw[i] as unknown[];
           if (!row || row.length < 6) continue;
           const date = row[1] != null ? String(row[1]).slice(0, 10) : new Date().toISOString().slice(0, 10);
           const amount = typeof row[6] === 'number' ? row[6] : parseFloat(String(row[6] || 0)) || 0;
-          imported.push(newRow(String(row[3] ?? ''), String(row[4] ?? '')));
+          const fromSameForm = String((raw[1] as unknown[])?.[3] || '') === formNo;
+          const existing = fromSameForm ? rows.find(existingRow => existingRow.physicalItemNo === Number(row[0])) : undefined;
+          imported.push(existing ? { ...existing } : newPhysicalRow(String(row[3] ?? ''), String(row[4] ?? '')));
           const last = imported[imported.length - 1];
           last.projectId = '';
           last.date = date;
@@ -1782,19 +2031,25 @@ export default function LiquidationFormPage() {
               value={loadedOptionValue}
               onChange={(e) => {
                 const raw = e.target.value as string;
+                const unsavedReceipts = receiptsRef.current.filter((r) => r.uploadStatus === 'uploading'
+                  || (r.uploadStatus === 'done' && !savedReceiptIdsRef.current.has(r.id))).length;
+                if (unsavedReceipts > 0 && !window.confirm(`${unsavedReceipts} receipt${unsavedReceipts === 1 ? ' is' : 's are'} uploaded but not saved to this form. Switch anyway? (Cancel, then Save Draft, to keep them linked.)`)) return;
                 if (raw === '') {
                   setIsViewingSubmitted(false);
                   setRevisionMode(false);
                   setPendingRevision(null);
                   setDraftId(null);
                   setLoadedOptionValue('');
-                  setRows([newRow('', '')]);
-                  setFormNo('');
+                  setSortConfig(DEFAULT_ROW_SORT);
+                  nextPhysicalItemNoRef.current = 1;
+                  setRows([newPhysicalRow('', '')]);
+                  setFormNo(newDraftKey());
                   setEmployeeName('');
                   setEmployeeNumber('');
                   setDateOfSubmission(new Date().toISOString().slice(0, 10));
                   setCaId('');
                   setReceipts([]);
+                  markReceiptsSaved([]);
                   setLoadedReimb(null);
                   setSubmitSuccess(null);
                   return;
@@ -1809,7 +2064,7 @@ export default function LiquidationFormPage() {
                 if (v === '') return 'Load liquidation…';
                 const id = v.includes(':') ? v.split(':')[1] : '';
                 const item = [...drafts, ...submittedLiquidations].find((d) => d.id === id);
-                return item?.form_no || `#${id}`;
+                return v.startsWith('draft:') ? 'Draft' : (item?.form_no || `#${id}`);
               }}
             >
               <MenuItem value="">
@@ -1821,7 +2076,7 @@ export default function LiquidationFormPage() {
                 </MenuItem>,
                 ...drafts.map((d) => (
                   <MenuItem key={`draft-${d.id}`} value={`draft:${d.id}`}>
-                    {d.form_no || `#${d.id}`} – {d.date_of_submission || 'no date'} (₱{Number(d.total_amount).toLocaleString('en-PH', { minimumFractionDigits: 2 })})
+                    Draft – {d.date_of_submission || 'no date'} (₱{Number(d.total_amount).toLocaleString('en-PH', { minimumFractionDigits: 2 })})
                   </MenuItem>
                 )),
               ]}
@@ -1832,17 +2087,18 @@ export default function LiquidationFormPage() {
                 ...submittedLiquidations.map((d) => (
                   <MenuItem key={`submitted-${d.id}`} value={`submitted:${d.id}`}>
                     {d.form_no || `#${d.id}`} – {d.date_of_submission || 'no date'} (₱{Number(d.total_amount).toLocaleString('en-PH', { minimumFractionDigits: 2 })})
-                    {!!d.pending_revision && (
-                      <Chip size="small" label="Edit pending" color="warning" sx={{ ml: 1, height: 18, fontSize: '0.65rem' }} />
-                    )}
-                    {d.reimbursement_status && (
-                      <Chip
-                        size="small"
-                        label={d.reimbursement_status === 'reimbursed' ? 'Reimbursed' : 'Reimb. pending'}
-                        color={d.reimbursement_status === 'reimbursed' ? 'success' : 'warning'}
-                        sx={{ ml: 1, height: 18, fontSize: '0.65rem' }}
-                      />
-                    )}
+                    {(() => {
+                      const chip = workflowChip(d);
+                      if (!chip) return null;
+                      const el = (
+                        <Chip
+                          size="small"
+                          label={chip.label}
+                          sx={{ ml: 1, height: 18, fontSize: '0.65rem', bgcolor: chip.color, color: '#fff' }}
+                        />
+                      );
+                      return chip.tip ? <Tooltip title={chip.tip}>{el}</Tooltip> : el;
+                    })()}
                   </MenuItem>
                 )),
               ]}
@@ -2022,9 +2278,9 @@ export default function LiquidationFormPage() {
               fullWidth
               size="small"
               label="Form No."
-              value={formNo}
-              onChange={(e) => setFormNo(e.target.value)}
-              disabled={isViewingSubmitted}
+              value={formNoIsFinal ? formNo : 'Draft'}
+              disabled
+              helperText={formNoIsFinal ? undefined : 'Assigned on submit'}
               sx={{ '& .MuiOutlinedInput-root': { bgcolor: 'background.paper' } }}
             />
           </Box>
@@ -2083,7 +2339,9 @@ export default function LiquidationFormPage() {
           <Box sx={{ mb: 2, p: 1.5, bgcolor: 'info.light', borderRadius: 1, border: '1px solid', borderColor: 'info.main', display: 'flex', alignItems: 'center', justifyContent: 'space-between', flexWrap: 'wrap', gap: 1 }}>
             <Box sx={{ display: 'flex', alignItems: 'center', gap: 1, flexWrap: 'wrap' }}>
               <Typography variant="body2" sx={{ color: 'info.dark', fontWeight: 500 }}>
-                Viewing submitted liquidation (read-only). Use “Propose edit” to change it in place.
+                {reviewLocked && !isAdmin
+                  ? 'Reviewed by RJ/Admin — this liquidation is locked. Ask an admin for any changes.'
+                  : 'Viewing submitted liquidation (read-only). Use “Propose edit” to change it in place.'}
               </Typography>
               {loadedReimb && (
                 <Chip
@@ -2103,7 +2361,7 @@ export default function LiquidationFormPage() {
                   color={loadedReimb.status === 'reimbursed' ? 'warning' : 'success'}
                   onClick={() => updateReimbursement(loadedReimb.status === 'reimbursed' ? 'pending' : 'reimbursed')}
                 >
-                  {loadedReimb.status === 'reimbursed' ? 'Revert to pending' : 'Mark reimbursed'}
+                  {loadedReimb.status === 'reimbursed' ? 'Revert to pending' : 'Mark reimbursed after RJ review'}
                 </Button>
               )}
               {loadedReimb && isAdmin && loadedReimb.caId && loadedReimb.status !== 'reimbursed' && (
@@ -2111,6 +2369,7 @@ export default function LiquidationFormPage() {
                   Settle this from the Reimbursements page
                 </Typography>
               )}
+              {!(reviewLocked && !isAdmin) && (
               <Button
                 variant="contained"
                 size="small"
@@ -2120,6 +2379,7 @@ export default function LiquidationFormPage() {
               >
                 {user?.role === 'superadmin' ? 'Edit (applies immediately)' : 'Propose edit'}
               </Button>
+              )}
               <Button
                 variant="outlined"
                 size="small"
@@ -2137,6 +2397,11 @@ export default function LiquidationFormPage() {
               </Button>
             </Box>
           </Box>
+        )}
+
+        {loadedLiquidationId && loadedOptionValue.startsWith('submitted:') && (
+          <LiquidationReceiptReview key={`${loadedLiquidationId}:${reviewContentHash}`} liquidationId={loadedLiquidationId} contentHash={reviewContentHash}
+            readOnly={revisionMode || !!pendingRevision} onReload={() => loadDraft(loadedLiquidationId, true)} />
         )}
 
         {revisionMode && (
@@ -2242,11 +2507,65 @@ export default function LiquidationFormPage() {
             Receiving receipts from phone… {activeScanJob.received} received. Scan more on your phone — rows are added automatically.
           </Alert>
         )}
-        <TableContainer sx={{ border: `1px solid ${theme.border}`, borderRadius: 1, flex: 1, minHeight: 0, overflow: 'auto' }}>
+        {isPhone ? (
+          <Box sx={{ flex: 1, minHeight: 0, overflow: 'auto', display: 'flex', flexDirection: 'column', gap: 1 }}>
+            {rows.length > 1 && (
+              <Box sx={{ display: 'flex', alignItems: 'center', gap: 1 }}>
+                <Typography variant="caption" color="text.secondary">Sort</Typography>
+                {(['date', 'amount'] as const).map((k) => (
+                  <Button key={k} size="small" variant={sortConfig?.key === k ? 'contained' : 'outlined'} onClick={() => handleSort(k)}
+                    sx={{ textTransform: 'capitalize', minWidth: 0 }}>
+                    {k}{sortConfig?.key === k ? (sortConfig.direction === 'asc' ? ' ↑' : ' ↓') : ''}
+                  </Button>
+                ))}
+              </Box>
+            )}
+            {rows.length === 0 ? (
+              <Typography variant="body2" color="text.secondary" sx={{ py: 3, textAlign: 'center' }}>
+                Tap "Add row" to add expense lines. Select a project per row from the list.
+              </Typography>
+            ) : (
+              sortedRows.map((row, index) => {
+                const origin = loadedLiquidationId ? liquidationRowOrigin(loadedLiquidationId, row) : null;
+                const rowToken = origin ? financeFocusToken(origin) : '';
+                const focused = Boolean(
+                  origin
+                  && focusedFinanceOrigin?.type === 'liquidation'
+                  && focusedFinanceOrigin.id === loadedLiquidationId
+                  && focusedFinanceOrigin.rowId === row.id,
+                );
+                return (
+                  <LiquidationRowCard
+                    key={row.id}
+                    row={row}
+                    index={index}
+                    projects={projects}
+                    lockedRow={isViewingSubmitted}
+                    receiptCount={receipts.filter((r) => r.rowId === row.id).length}
+                    focused={focused}
+                    primary={theme.primary}
+                    rowRef={(element) => {
+                      if (!rowToken) return;
+                      if (element) financeRowRefs.current.set(rowToken, element as unknown as HTMLTableRowElement);
+                      else financeRowRefs.current.delete(rowToken);
+                    }}
+                    onChange={updateRow}
+                    onProject={setRowProject}
+                    onScan={(id) => setScanDialog({ open: true, rowId: id })}
+                    onAttach={(id) => { receiptRowIdRef.current = id; receiptInputRef.current?.click(); }}
+                    onRemove={removeRow}
+                    moneyTrail={origin ? <MoneyTrailButton origin={origin} compact /> : undefined}
+                  />
+                );
+              })
+            )}
+          </Box>
+        ) : (
+        <TableContainer sx={{ border: `1px solid ${theme.border}`, borderRadius: 1, flex: 1, minHeight: 0, overflow: 'auto', overscrollBehaviorY: 'auto' }}>
           <Table size="small" stickyHeader>
             <TableHead>
               <TableRow sx={{ bgcolor: theme.primary + '12' }}>
-                <TableCell sx={{ fontWeight: 600, color: theme.primary, width: 48 }}>No.</TableCell>
+                <TableCell sx={{ fontWeight: 600, color: theme.primary, width: 48 }}>Item #</TableCell>
                 <TableCell sx={{ fontWeight: 600, color: theme.primary, minWidth: 110 }} sortDirection={sortConfig?.key === 'date' ? sortConfig.direction : false}>
                   <TableSortLabel
                     active={sortConfig?.key === 'date'}
@@ -2265,7 +2584,7 @@ export default function LiquidationFormPage() {
                 <TableCell sx={{ fontWeight: 600, color: theme.primary, minWidth: 120 }}>
                   PO #
                 </TableCell>
-                <TableCell sx={{ fontWeight: 600, color: theme.primary, minWidth: 160 }}>
+                <TableCell sx={{ fontWeight: 600, color: theme.primary, minWidth: 360 }}>
                   Particulars
                 </TableCell>
                 <TableCell sx={{ fontWeight: 600, color: theme.primary, minWidth: 100 }} sortDirection={sortConfig?.key === 'amount' ? sortConfig.direction : false}>
@@ -2323,13 +2642,14 @@ export default function LiquidationFormPage() {
                     aria-current={focused ? 'true' : undefined}
                     sx={{
                       '&:hover .delete-btn': { opacity: 1 },
+                      '& > .MuiTableCell-root': { verticalAlign: 'top' },
                       ...(focused ? {
                         bgcolor: 'rgba(44,90,160,0.14)',
                         outline: '2px solid', outlineColor: 'primary.main', outlineOffset: '-2px',
                       } : {}),
                     }}
                   >
-                    <TableCell sx={{ color: 'text.secondary' }}>{index + 1}</TableCell>
+                    <TableCell sx={{ color: 'text.secondary' }}>{row.physicalItemNo ?? '—'}</TableCell>
                     <TableCell>
                       <TextField
                         size="small"
@@ -2406,8 +2726,15 @@ export default function LiquidationFormPage() {
                         value={row.particulars}
                         onChange={(e) => updateRow(row.id, 'particulars', e.target.value)}
                         placeholder="Particulars"
+                        multiline
+                        minRows={3}
                         fullWidth
-                        sx={{ '& .MuiInputBase-input': { py: 0.75 } }}
+                        sx={{
+                          minWidth: 360,
+                          '& .MuiInputBase-root': { py: 1 },
+                          '& textarea': { overflowWrap: 'anywhere', lineHeight: 1.5 },
+                        }}
+                        inputProps={{ 'aria-label': `Particulars for item ${row.physicalItemNo ?? '—'}` }}
                         InputProps={row.duplicateWarnings && row.duplicateWarnings.length ? {
                           endAdornment: (
                             <Tooltip title={`Possible duplicate receipt: ${row.duplicateWarnings.join(' ')}`}>
@@ -2538,6 +2865,7 @@ export default function LiquidationFormPage() {
             </TableBody>
           </Table>
         </TableContainer>
+        )}
 
         <input
           type="file"
@@ -2565,7 +2893,7 @@ export default function LiquidationFormPage() {
             )}
             <Box sx={{ display: 'flex', flexWrap: 'wrap', gap: 1.5 }}>
               {receipts.map((r) => {
-                const rowIdx = rows.findIndex((x) => x.id === r.rowId);
+                const rowLabel = receiptRowLabel(sortedRows, r.rowId);
                 return (
                   <Box
                     key={r.id}
@@ -2586,8 +2914,8 @@ export default function LiquidationFormPage() {
                       />
                     )}
                     <Box sx={{ minWidth: 0 }}>
-                      <Typography variant="caption" sx={{ display: 'block', fontWeight: 600 }}>
-                        Row {rowIdx >= 0 ? rowIdx + 1 : '—'}
+                      <Typography variant="caption" sx={{ display: 'block', fontWeight: 600, overflowWrap: 'anywhere' }}>
+                        {rowLabel}
                       </Typography>
                       <Typography variant="caption" sx={{ display: 'block', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap', maxWidth: 150 }} title={r.filename}>
                         {r.filename}
@@ -2665,7 +2993,7 @@ export default function LiquidationFormPage() {
                 folderPath: scanFolderPath,
                 rowId: scanDialog.rowId || '',
                 label: scanDialog.rowId
-                  ? `Form ${formNo || 'draft'} — Row ${rows.findIndex((x) => x.id === scanDialog.rowId) + 1}`
+                  ? `Form ${formNo || 'draft'} — ${receiptRowLabel(sortedRows, scanDialog.rowId)}`
                   : `Form ${formNo || 'draft'}`,
               }
             : null
@@ -2675,6 +3003,9 @@ export default function LiquidationFormPage() {
           setActiveScanJob({ pairingToken, received: 0 });
         }}
       />
+      {receiptCropQueue && <ReceiptUploadCropDialog file={receiptCropQueue.files[0]}
+        onAttach={async file => { await attachReceiptFile(receiptCropQueue.rowId, file); advanceReceiptCrop(); }}
+        onSkip={advanceReceiptCrop} onCancel={() => setReceiptCropQueue(null)} />}
       {/* Crop step between photo pick and AI parse for Scan One (auto-detected corners,
           adjustable). PDFs never reach this dialog — they parse directly. */}
       <Dialog open={!!scanOneEditUrl} onClose={() => {}} maxWidth="xs" fullWidth>

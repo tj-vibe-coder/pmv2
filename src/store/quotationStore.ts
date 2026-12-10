@@ -1,6 +1,7 @@
 import { create } from 'zustand';
 import { nanoid } from 'nanoid';
 import type {
+  AwardedQuotation,
   Client,
   ID,
   LaborRolePreset,
@@ -15,13 +16,15 @@ import type {
 import { seedClients, seedSalesContacts } from '../data/quotationClients';
 import { seedLaborPresets, starterGeneralReqts } from '../data/quotationPresets';
 import { quotationCode } from '../utils/calcsheet/codes';
+import { awardFigures } from '../utils/calcsheet/awardFigures';
 import type { InstallMaterialPrice } from '../utils/calcsheet/installationMaterials';
 import { getOneDriveTokenStore } from '../services/onedriveTokenStore';
 import { isCorporateOneDriveConfigured } from '../config/onedriveConfig';
 import { ensureProposalFolder, ensureWonExecutionLayout } from '../services/onedriveFolderService';
+import { API_BASE } from '../config/api';
 
 // API base — talks to pmv2's Express server
-const API_BASE = process.env.REACT_APP_API_URL ?? (process.env.NODE_ENV === 'development' ? 'http://localhost:3001' : '');
+// Dev: the host the page was loaded from (so a phone on the LAN reaches the API); prod: same origin. See config/api.ts.
 const BASE = `${API_BASE}/api/calcsheet`;
 
 const normalizeLaborPresets = (presets: LaborRolePreset[]): LaborRolePreset[] =>
@@ -97,6 +100,10 @@ interface Actions {
   updateProject: (id: ID, patch: Partial<Project>) => Promise<void>;
   deleteProject: (id: ID) => Promise<void>;
   syncMainProject: (id: ID, opts?: { force?: boolean }) => Promise<SyncMainProjectResult>;
+  // Lock the awarded quotation's price/budget on the project (and its linked Project List row).
+  awardQuotation: (projectId: ID, quotationId: ID) => Promise<AwardResult>;
+  // Admin-only: release the price lock.
+  unawardProject: (projectId: ID) => Promise<void>;
 
   // Quotations
   createQuotation: (projectId: ID, kind: QuotationKind, recipientId: ID | null, scopeCategory?: QuotationScopeCategory) => Promise<Quotation>;
@@ -111,9 +118,6 @@ interface Actions {
   // Saved-version history for a quotation (newest first). Not cached in the store —
   // fetched on demand when the History dialog opens.
   fetchQuotationVersions: (id: ID) => Promise<QuotationVersion[]>;
-  // Read one quotation fresh from the server without touching store state.
-  // Used by the editor's Live sync to pick up rows written outside the UI.
-  fetchQuotationFresh: (id: ID, projectId: ID) => Promise<Quotation | null>;
   deleteQuotationVersion: (quotationId: ID, versionId: ID) => Promise<void>;
 
   // Presets
@@ -134,6 +138,11 @@ interface Actions {
   updateSettings: (patch: CalcsheetSettings) => Promise<void>;
 
   resetAll: () => Promise<void>;
+}
+
+export interface AwardResult {
+  awarded: AwardedQuotation;
+  mainProject: { id: string; previousAmount: number; amount: number; budget: number } | null;
 }
 
 export interface SyncMainProjectResult {
@@ -204,6 +213,11 @@ function mergeSalesContactsWithUsers(
   return merged;
 }
 
+// IOCT is a non-VAT taxpayer (percentage tax), so new IOCT quotations start with
+// Non-VAT on. Flip this to false when IOCT registers for VAT — the VAT-EX /
+// VAT-IN options stay available per quotation either way.
+const IOCT_NON_VAT_DEFAULT = true;
+
 const blankQuotation = (
   projectId: ID,
   kind: QuotationKind,
@@ -237,6 +251,8 @@ const blankQuotation = (
   globalContingencyPct: 0,
   discountPct: 0,
   vatPct: 0,
+  // ACTI quotations keep the existing VAT behaviour.
+  nonVat: kind === 'IOCT' && IOCT_NON_VAT_DEFAULT,
   // Any scope that can include physical goods (Supply only, or Both) defaults
   // the delivery fee + minimum-order surcharge on — the team can still switch
   // it off inline (this is just the starting value, not locked like the
@@ -528,6 +544,44 @@ export const useQuotationStore = create<State & Actions>()((set, get) => ({
       quotations: get().quotations.filter((q) => q.projectId !== id),
     });
   },
+  awardQuotation: async (projectId, quotationId) => {
+    const quotation = get().quotations.find((q) => q.id === quotationId);
+    if (!quotation) throw new Error('Quotation not found');
+    const figures = awardFigures(quotation);
+    const res = await api<AwardResult & { success: boolean }>('POST', `/projects/${projectId}/award`, {
+      quotationId,
+      price: figures.price,
+      grandTotal: figures.grandTotal,
+      budget: figures.budget,
+    });
+    const { awarded } = res;
+    set({
+      projects: get().projects.map((p) => (p.id === projectId ? { ...p, awarded, updatedAt: now() } : p)),
+      quotations: get().quotations.map((q) => {
+        if (q.projectId !== projectId) return q;
+        if (q.id === quotationId) return { ...q, awardedAt: awarded.awardedAt, awardedBy: awarded.awardedBy, awardedById: awarded.awardedById };
+        if (!q.awardedAt) return q;
+        const { awardedAt: _a, awardedBy: _b, awardedById: _c, ...rest } = q;
+        return rest as Quotation;
+      }),
+    });
+    return { awarded, mainProject: res.mainProject ?? null };
+  },
+  unawardProject: async (projectId) => {
+    await api('POST', `/projects/${projectId}/unaward`, {});
+    set({
+      projects: get().projects.map((p) => {
+        if (p.id !== projectId) return p;
+        const { awarded: _a, ...rest } = p;
+        return { ...rest, updatedAt: now() } as Project;
+      }),
+      quotations: get().quotations.map((q) => {
+        if (q.projectId !== projectId || !q.awardedAt) return q;
+        const { awardedAt: _a, awardedBy: _b, awardedById: _c, ...rest } = q;
+        return rest as Quotation;
+      }),
+    });
+  },
   syncMainProject: async (id, opts = {}) => {
     const res = await api<SyncMainProjectResult>('POST', `/projects/${id}/sync-main`, {
       force: !!opts.force,
@@ -643,13 +697,6 @@ export const useQuotationStore = create<State & Actions>()((set, get) => ({
     await api('DELETE', `/quotations/${id}`);
     set({ quotations: get().quotations.filter((q) => q.id !== id) });
   },
-  fetchQuotationFresh: async (id, projectId) => {
-    const res = await api<{ quotations: Quotation[] }>(
-      'GET',
-      `/quotations?projectId=${encodeURIComponent(projectId)}`,
-    );
-    return (res.quotations ?? []).find((q) => q.id === id) ?? null;
-  },
   fetchQuotationVersions: async (id) => {
     const res = await api<{ versions: QuotationVersion[] }>('GET', `/quotations/${id}/versions`);
     return res.versions ?? [];
@@ -687,6 +734,10 @@ export const useQuotationStore = create<State & Actions>()((set, get) => ({
       createdAt: now(),
       updatedAt: now(),
     };
+    // A duplicate is a new, unlocked revision (e.g. a change order on an awarded quotation).
+    delete copy.awardedAt;
+    delete copy.awardedBy;
+    delete copy.awardedById;
     // Duplicating a legacy snapshot produces an editable revision under the current formulation.
     // importedFrom is preserved for provenance.
     if (original.formulaVersion === 'legacy') {

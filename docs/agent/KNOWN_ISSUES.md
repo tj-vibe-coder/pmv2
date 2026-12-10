@@ -1,5 +1,76 @@
 # Known Issues
 
+## Physical item references versus chronological row positions — LQ016 fixed and verified; hosted release pending (2026-10-15)
+
+Date/amount sorting previously renumbered printed references. LQ016 physicalItem7 is stored position4; correcting its date must retain7, not become1. ADR-0005 introduces an immutable row-ID ledger initialized from verified saved chronology, with metadata-only hash/mapping guards and non-reused numbers. Local API/UI/tests and actual Chrome/XLSX/PDF numbering checks pass. Tab3 verified the one-form production ledger initialization, then the authorized LQ016 date correction; Item7 remains fixed and all27 references/readback match. The old hosted code does not enforce this contract until this release deploys. No broad backfill. Source includes pending/reserved references; abandoned edits may leave intentional gaps. This supersedes mutable sorted-position receipt-label behavior below.
+
+## LQ009 missing source and overlapping LQ016 rows (2026-10-15)
+
+Direct Firestore read confirms migrated liquidation `0UQNejKRDq4LDS92fZGt`/LQ26-009-KKS is absent. Finance's verified backups show presentAug27/absentSep29, with four filed expenses totaling2100 later matching LQ016 under new row IDs. Original project/overhead expense references survive; deletion actor/reason and actual duplication are unproven. Restore/reconciliation is separate authorized work; no duplicate payable should be synthesized from the unapproved4934 revision. Report in Finance memory `2026-10-15-kim-lq009-missing-record.md`.
+
+
+## Sorted liquidation receipt labels/captions — corrected locally (2026-10-15)
+
+The table/PDF could sort by date while thumbnail/QR/PDF receipt captions used raw-array positions, showing the wrong row number. Labels now resolve stable receipt rowId against current displayed rows or PDF export rows. New forms default oldest-first, with stable equal dates/undated rows last. Actual9-row/9-receipt Chrome check passes both date directions; filenames for new uploads capture form/date/details plus uniqueness. Sorting does not rename existing cloud files or change saved links/review hashes. Fix is local in isolated release, not deployed.
+
+
+## Liquidation table wheel scroll trap — fixed locally (2026-10-15)
+
+Global `.MuiTableContainer-root { overscroll-behavior: contain }` also traps vertical wheel scroll over a horizontal-only table. LiquidationFormPage now overrides only the vertical axis to auto. Native Chrome wheel test confirms page movement and retained table horizontal scroll. Avoid applying scroll containment to an axis that should chain to page scrolling; dialogs/drawers retain their existing isolation. Fix is local in isolated release, not deployed.
+
+## SI008 historical execution folder needs explicit mapping (2026-10-15)
+
+Tab 2 real read-only review found SI008/project_3 has no executionFolderId or linked Calcsheet mapping and no IOCT2602001-prefix folder in 2026. Existing legacy `ACTI2512-02-RPP Additional Temperature & RH Integration -B1 PH2` folder exists (item `01DAS753QJOWGSVVFOJVDYYAQGJSQ5O7WS`). The corrected fail-closed upload resolver needs an explicit confirmed folder mapping; it does not infer identity from this unrelated legacy name. No SI008 upload/mapping write attempted. This remains follow-up; alternate-year/pagination/ambiguous-stale/child-creation live cases also lack fixtures.
+
+
+## BIR2307 upload folder/extension defects — corrected locally (2026-10-15)
+
+Tab 2's real SI013 upload confirmed a parallel unsuffixed execution tree and `.pdf.pdf` filename. Fix is local in `/tmp/ioct-finance-evidence-release`: invoice/project identity replaces cached title/current-year composition; saved IDs take precedence, then canonical customer-suffix mapping across flat/all years; unresolved/ambiguous/stale mapping blocks upload. Only Sales Invoice child creation is allowed under resolved item ID. Filename extension is appended once after stem truncation. Regression checks pass. Tab 2 passed actual SI013 upload/hash/folder/filename and typed-link retry/panel-refresh/reopen persistence checks; saved business snapshots were independently compared by Tab 3. The corrected code is included in the current release candidate. Other-year, pagination, ambiguous/stale mappings and child creation remain untested against live services.
+
+Preserve pending/unlinked test copy `01DAS753RFBFISMRB2HVHKHPL65NNRB2EE` and Chrome sessionStorage metadata. Do not re-upload, move/delete or auto-link it. Port3305 guarded review and existing served build are unchanged. Source report: `/Users/reuelrivera/IOCT CoWork/IOCT Finance/docs/agent/memory/log/2026-10-15-bir2307-onedrive-upload-test.md`. No deployment performed.
+
+
+## Mobile CA request Edit missing — inherited main gap (2026-10-15)
+
+Tab 2 actual-data review found 10 Edit controls at desktop1280px and none at phone360px for actual RJR on `/finance/expense-monitoring/ca-form`. Phone cards omit the existing desktop `superadmin || own pending` condition and `openRequestEdit` action. Source verification confirms CAFormPage is unchanged between main and PR144. No fix included in this review update; report in Finance memory `2026-10-15-pm-local-real-data-check.md`.
+
+## Finance feature integration with mobile layouts (2026-10-15)
+
+The finance feature branch predates main's mobile cards. A clean textual application leaves mobile Collections referencing removed scan-upload handlers and mobile Reimbursements without the new workflow labels/payment history, with paid amounts presented as due. Release integration corrects both paths and adds phone-card regression coverage. Preserve both mobile and desktop behavior when changing invoice document actions or reimbursement workflow presentation. Production remains unchanged until the release is merged/deployed and verified.
+
+## Physical receipt workflow W1/W2 — corrected locally (2026-10-14)
+
+Independent Chrome/fixture review found two P2 issues, now corrected locally with public-router/UI regressions: unknown/inconsistent settlement stays open until explicit paid/zero-due provenance exists; returned copies prominently show RJ's reason, returner and time separately from original handover details. New return events capture the authenticated name; older events fall back to the recorded actor ID. Independent fix recheck passed 2026-10-15: original public-router probe, settlement controls, actual Chrome return summary, 96 Node +22 React/WHT tests, TypeScript and focused lint. W1/W2 are closed for local fixture behavior; real-service gates remain. Reproduction/recheck scope: `docs/agent/LIQUIDATION_WORKFLOW_REVIEW_2026-10-14.md`. No production changes or deployment.
+
+## Physical receipt workflow rollout (2026-10-14)
+
+Historical paid claims lacking physical submission/RJ confirmation intentionally remain **paid and open**; they are not marked unpaid and cannot be selected for another payout. Generic earlier admin reviews do not establish RJ receipt confirmation. Normal payout now requires current review or an explicit urgent-payment reason; rollout should communicate this new rule before deployment. New open/closed/all reimbursement queries are bounded at 500 records and need pagination if the dataset grows beyond that limit.
+
+The safe fixture now uses RJR, STAFF and OTHER accounts (any password), two submitted forms and actual reimbursement handlers against in-memory transactions. Restart its process to load changes. Production/real OneDrive/emulator validation is still separate; no real service mutations were used.
+
+## Liquidation manual review scope (2026-10-14)
+
+Manual receipt review fingerprints the saved form data and receipt references; an external file's bytes changed in place under the same OneDrive identity are not automatically detected. The feature records a human original/scanned-receipt check and requires re-review when stored form content/links change. It does not infer historical reviews or payment approval. Legacy malformed JSON stays loadable in the existing form, but cannot receive a review until corrected. Migration 002 has no backfill/database writes.
+
+## Independent finance evidence review — F1–F3 corrected locally (2026-10-14)
+
+Review reproduced three P2 issues, now corrected locally with regressions: rollback preserves shared metadata referenced outside its removable manifest set (including inactive links/overlapping batches); retired zero allocations do not constrain matched/party checks; successful Refresh explicitly discards stale reference/certificate drafts so reopening uses current revisions. Independent recheck passed: original rollback/allocation probes, both actual Chrome editor conflict→refresh→reopen→save flows, 74 Node tests and 12 React/WHT tests. The three findings are closed for local fixture behavior; real service integration gates remain. Actual Chrome fixture review works through the authorized AppleScript bridge, although CUI's browser origin allowlist still blocks port 3300. Details/reproduction/checks: `docs/agent/FINANCE_EVIDENCE_REVIEW_2026-10-14.md`. The original review made no application fixes; Tab 4 subsequently implemented the corrections. No production writes/deployment.
+
+## Finance evidence release validation (2026-10-14)
+
+Checked-in reimbursement per-line/proof/shared-transfer route parity is now corrected and contract-tested in both API copies. Deployed API capabilities remain unverified; no deployment was performed. Functions runtime modules are generated by `scripts/prepare-functions.js`; tests package them in an isolated fixture without overwriting unrelated Functions code. Test-support utilities are excluded from runtime packaging.
+
+Finance evidence operates without migration through the legacy invoice scan adapter. Migration 001 apply/rollback has transaction-fixture coverage but has not run in a real Firestore emulator: this machine lacks Java and Firebase CLI. Real OneDrive upload/link validation and authenticated browser review remain pending. The existing local app redirected to login; CUI denied navigation to the in-memory fixture preview on port 3300 because that origin is not allowlisted. No credentials or production writes were used.
+
+HTTPS-only legacy references are URL-identified until a confirmed drive/item pair exists; do not guess drive IDs or merge files by filename. Standalone certificate availability remains distinct from received history and packs. Invoice evidence queries are bounded to 200 links/history to 50 events; larger histories need explicit pagination before increasing these limits.
+
+
+## Closed cash advance edit amounts
+
+CA detail edits preserve closed issued amounts because returned/write-off settlements already exist. Superadmins can correct closed request details only when the breakdown total stays unchanged. Approved edits adjust remaining balance by the amount difference; investor funding sync follows the existing best-effort convention outside the Firestore transaction.
+
+
+
 ## AI Assist project citations now use `/projects/:id`
 
 Hands-free P1 added a real `/projects/:id` route that loads `ProjectMonitoringApp`. Opportunity and quotation citation routes were already real. Collections/progress still use the `sessionStorage.selectedProjectId` bridge onto `/dashboard` as a fallback.
