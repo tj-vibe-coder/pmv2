@@ -15,8 +15,14 @@ import { subheaderBefore } from './subheaders';
 import { componentExportDetails } from './componentExportDetails';
 
 // Keep words whole — react-pdf hyphenates by default ("trans-port"), which
-// reads badly in item descriptions.
-Font.registerHyphenationCallback((word) => [word]);
+// reads badly in item descriptions. Registered on first export rather than at
+// import, so tests that mock @react-pdf/renderer without `Font` still load.
+let hyphenationDisabled = false;
+function disableHyphenation() {
+  if (hyphenationDisabled) return;
+  Font?.registerHyphenationCallback?.((word) => [word]);
+  hyphenationDisabled = true;
+}
 
 // Section titles carry minPresenceAhead={70} and table header rows {40}, so a
 // title + column header never sit alone at the bottom of a page — they move to
@@ -1185,6 +1191,7 @@ export async function exportQuotationPdf(
   salesContacts: SalesContact[],
   options: { save?: boolean; layout?: QuotationPdfLayout } = {},
 ): Promise<{ blob: Blob; filename: string }> {
+  disableHyphenation();
   const renderAt = (scaleOverride?: number) => pdf(
     <QuotationDoc
       quotation={quotation}
