@@ -330,6 +330,9 @@ function buildStyles(scale: number, plain = false) {
     // Non-last member of a grouped LOT — no rule until the group ends.
     trGroupCont: {},
     sumTotalInner: { flexDirection: 'row' },
+    // Plain-format heading rows (see headingRow in QuotationDoc).
+    trHeadingFill: {},
+    cSubLabel: {},
   } as const;
 
   if (!plain) return StyleSheet.create(base);
@@ -382,12 +385,18 @@ function buildStyles(scale: number, plain = false) {
       flexDirection: 'row', padding: `${s(2.5)} ${s(6)}`, paddingLeft: s(18),
     },
     cChildHeaderLabel: { fontSize: s(8.5), fontStyle: 'italic', color: TEXT },
+    // Heading rows are cell rows (column lines continue); a BOM header is shaded.
+    trHeadingFill: { backgroundColor: '#f2f2f2' },
+    cSubLabel: { fontSize: s(8.5), fontWeight: 700, color: TEXT },
 
-    th: { flexDirection: 'row', backgroundColor: HEAD_BG, fontSize: s(9) },
+    th: { flexDirection: 'row', backgroundColor: HEAD_BG, fontSize: s(9), borderTop: colRule },
     // One box around each item table (header + all deliverables) — no rules
-    // between individual items.
-    tableWrap: { border: `0.75px solid ${BOX}` },
-    sumWrap: { border: `0.75px solid ${BOX}` },
+    // between individual items. The box sides are drawn by the first / last
+    // cell of every row (not the wrapper), so at a page break they stop at the
+    // last row on the page instead of running down into the empty space; the
+    // wrapper only closes the bottom after the last row.
+    tableWrap: { borderBottom: colRule },
+    sumWrap: { borderBottom: colRule },
     tr: { flexDirection: 'row', fontSize: s(9), marginTop: -ROW_OVERLAP },
     trGroupCont: {},
     inlineSubheader: {
@@ -399,20 +408,20 @@ function buildStyles(scale: number, plain = false) {
       padding: `${s(3)} ${s(4)}`,
     },
 
-    cItem: { width: '10%', paddingLeft: s(4), paddingTop: s(3) + ROW_OVERLAP, paddingBottom: s(3), borderRight: colRule },
+    cItem: { width: '10%', paddingLeft: s(4), paddingTop: s(3) + ROW_OVERLAP, paddingBottom: s(3), borderLeft: colRule, borderRight: colRule },
     cDesc: { width: '48%', paddingLeft: s(6), paddingRight: s(4), paddingTop: s(3) + ROW_OVERLAP, paddingBottom: s(3), borderRight: colRule },
     cQty: { width: '8%', paddingTop: s(3) + ROW_OVERLAP, paddingBottom: s(3), textAlign: 'center', borderRight: colRule },
     cUom: { width: '8%', paddingTop: s(3) + ROW_OVERLAP, paddingBottom: s(3), textAlign: 'center', borderRight: colRule },
     cUnit: { width: '13%', paddingRight: s(4), paddingTop: s(3) + ROW_OVERLAP, paddingBottom: s(3), textAlign: 'right', borderRight: colRule },
-    cTotal: { width: '13%', paddingRight: s(4), paddingTop: s(3) + ROW_OVERLAP, paddingBottom: s(3), textAlign: 'right' },
+    cTotal: { width: '13%', paddingRight: s(4), paddingTop: s(3) + ROW_OVERLAP, paddingBottom: s(3), textAlign: 'right', borderRight: colRule },
 
     summaryBlock: { marginTop: s(10) },
-    sumTh: { flexDirection: 'row', backgroundColor: HEAD_BG, color: TEXT, fontSize: s(9) },
+    sumTh: { flexDirection: 'row', backgroundColor: HEAD_BG, color: TEXT, fontSize: s(9), borderTop: colRule },
     sumRow: { flexDirection: 'row', fontSize: s(9), marginTop: -ROW_OVERLAP },
-    sumItem: { flex: 1, paddingLeft: s(4), paddingTop: s(3) + ROW_OVERLAP, paddingBottom: s(3), borderRight: colRule },
+    sumItem: { flex: 1, paddingLeft: s(4), paddingTop: s(3) + ROW_OVERLAP, paddingBottom: s(3), borderLeft: colRule, borderRight: colRule },
     sumQty: { width: '10%', paddingTop: s(3) + ROW_OVERLAP, paddingBottom: s(3), textAlign: 'center', borderRight: colRule },
     sumUom: { width: '10%', paddingTop: s(3) + ROW_OVERLAP, paddingBottom: s(3), textAlign: 'center', borderRight: colRule },
-    sumPrice: { width: '20%', paddingRight: s(4), paddingTop: s(3) + ROW_OVERLAP, paddingBottom: s(3), textAlign: 'right' },
+    sumPrice: { width: '20%', paddingRight: s(4), paddingTop: s(3) + ROW_OVERLAP, paddingBottom: s(3), textAlign: 'right', borderRight: colRule },
     sumFooterRow: { flexDirection: 'row', justifyContent: 'flex-end', padding: `${s(3)} ${s(4)}`, fontSize: s(9) },
     sumTotalRow: { padding: 0, marginTop: s(2) },
     sumTotalInner: {
@@ -488,6 +497,33 @@ function QuotationDoc({ quotation, project, recipient, customer, salesContacts, 
   const refNo = quotationExportRefNo(project.code, recipient?.code, quotation.revision);
   const logoUrl = typeof window !== 'undefined' ? `${window.location.origin}${issuer.logo}` : issuer.logo;
   const dateSent = quotationDate(quotation.dateSent);
+
+  // Group heading rows inside an item table: a BOM header / child header
+  // line, or a line's sub-heading. In the plain (IOCT) format they are full
+  // rows of cells, so the column lines run straight through them, and they
+  // keep at least the next item with them at a page break (no heading left
+  // alone at the bottom of a page). Other formats keep their single bar.
+  function headingRow(label: string, kind: 'header' | 'child' | 'sub', key?: string) {
+    if (!plain) {
+      if (kind === 'sub') return <Text style={styles.inlineSubheader} key={key}>{label}</Text>;
+      return (
+        <View style={kind === 'child' ? styles.trChildHeader : styles.trHeader} key={key}>
+          <Text style={kind === 'child' ? styles.cChildHeaderLabel : styles.cHeaderLabel}>{label}</Text>
+        </View>
+      );
+    }
+    const labelStyle = kind === 'header' ? styles.cHeaderLabel : kind === 'child' ? styles.cChildHeaderLabel : styles.cSubLabel;
+    return (
+      <View style={kind === 'header' ? [styles.tr, styles.trHeadingFill] : styles.tr} key={key} wrap={false} minPresenceAhead={40}>
+        <Text style={styles.cItem}>{' '}</Text>
+        <View style={styles.cDesc}><Text style={labelStyle}>{label}</Text></View>
+        <Text style={styles.cQty}>{' '}</Text>
+        <Text style={styles.cUom}>{' '}</Text>
+        <Text style={styles.cUnit}>{' '}</Text>
+        <Text style={styles.cTotal}>{' '}</Text>
+      </View>
+    );
+  }
 
   // Auto-numbering helper: assigns sequential codes (A-0010, A-0020...).
   // Grouped items share one code — only the first item in each group gets a new number.
@@ -722,11 +758,7 @@ function QuotationDoc({ quotation, project, recipient, customer, salesContacts, 
                 </View>
                 {contractComponents.map((l, index) => {
                   if (l.isHeader || l.isChildHeader) {
-                    return (
-                      <View style={l.isChildHeader ? styles.trChildHeader : styles.trHeader} key={l.id}>
-                        <Text style={l.isChildHeader ? styles.cChildHeaderLabel : styles.cHeaderLabel}>{l.description}</Text>
-                      </View>
-                    );
+                    return headingRow(l.description, l.isChildHeader ? 'child' : 'header', l.id);
                   }
                   const subheader = subheaderBefore(contractComponents, index);
                   if (l.group) {
@@ -743,7 +775,7 @@ function QuotationDoc({ quotation, project, recipient, customer, salesContacts, 
                     // no per-unit price is disclosed for the members.
                     const itemized = quotation.componentGroupDisplay?.[l.group] === 'itemized';
                     return <View key={l.id}>
-                      {subheader && <Text style={styles.inlineSubheader}>{subheader}</Text>}
+                      {subheader && headingRow(subheader, 'sub')}
                       <View style={isLast ? styles.tr : [styles.tr, styles.trGroupCont]} wrap={false}>
                         <Text style={styles.cItem}>{isFirst ? codesB.get(l.id) : ''}</Text>
                         <ComponentDesc l={l} styles={styles} hidePartNumbers={!!quotation.hidePartNumbersInPdf} />
@@ -755,7 +787,7 @@ function QuotationDoc({ quotation, project, recipient, customer, salesContacts, 
                     </View>;
                   }
                   return <View key={l.id}>
-                    {subheader && <Text style={styles.inlineSubheader}>{subheader}</Text>}
+                    {subheader && headingRow(subheader, 'sub')}
                     <View style={styles.tr} wrap={false}>
                       <Text style={styles.cItem}>{codesB.get(l.id)}</Text>
                       <ComponentDesc l={l} styles={styles} hidePartNumbers={!!quotation.hidePartNumbersInPdf} />
@@ -813,14 +845,12 @@ function QuotationDoc({ quotation, project, recipient, customer, salesContacts, 
                       quotation.services.forEach((l, index) => {
                         if (l.isHeader || l.isChildHeader) {
                           rendered.push(
-                            <View style={l.isChildHeader ? styles.trChildHeader : styles.trHeader} key={l.id}>
-                              <Text style={l.isChildHeader ? styles.cChildHeaderLabel : styles.cHeaderLabel}>{l.description}</Text>
-                            </View>,
+                            headingRow(l.description, l.isChildHeader ? 'child' : 'header', l.id),
                           );
                           return;
                         }
                         const subheader = subheaderBefore(quotation.services, index);
-                        if (subheader) rendered.push(<Text style={styles.inlineSubheader} key={`subheader-${l.id}`}>{subheader}</Text>);
+                        if (subheader) rendered.push(headingRow(subheader, 'sub', `subheader-${l.id}`));
                         const itemized = !!quotation.servicesItemizedExport;
                         const rawQty = l.qty ?? l.days ?? 0;
                         const lineQty = rawQty > 0 ? rawQty : 1;
@@ -893,16 +923,12 @@ function QuotationDoc({ quotation, project, recipient, customer, salesContacts, 
                     const midId = priced[groupedLotDisplayIndex(priced.length)]?.id;
                     return quotation.services.map((l, i) => {
                       if (l.isHeader || l.isChildHeader) {
-                        return (
-                          <View style={l.isChildHeader ? styles.trChildHeader : styles.trHeader} key={l.id}>
-                            <Text style={l.isChildHeader ? styles.cChildHeaderLabel : styles.cHeaderLabel}>{l.description}</Text>
-                          </View>
-                        );
+                        return headingRow(l.description, l.isChildHeader ? 'child' : 'header', l.id);
                       }
                       const showLotTotal = l.id === midId;
                       return (
                         <View key={l.id}>
-                          {subheaderBefore(quotation.services, i) && <Text style={styles.inlineSubheader}>{subheaderBefore(quotation.services, i)}</Text>}
+                          {subheaderBefore(quotation.services, i) && headingRow(subheaderBefore(quotation.services, i)!, 'sub')}
                           <View style={styles.tr} wrap={false}>
                             <Text style={styles.cItem}>{codesC.get(l.id)}</Text>
                             <Text style={styles.cDesc}>{l.description}</Text>
@@ -918,15 +944,11 @@ function QuotationDoc({ quotation, project, recipient, customer, salesContacts, 
                 ) : (
                   quotation.services.map((l, index) => {
                     if (l.isHeader || l.isChildHeader) {
-                      return (
-                        <View style={l.isChildHeader ? styles.trChildHeader : styles.trHeader} key={l.id}>
-                          <Text style={l.isChildHeader ? styles.cChildHeaderLabel : styles.cHeaderLabel}>{l.description}</Text>
-                        </View>
-                      );
+                      return headingRow(l.description, l.isChildHeader ? 'child' : 'header', l.id);
                     }
                     return (
                       <View key={l.id}>
-                        {subheaderBefore(quotation.services, index) && <Text style={styles.inlineSubheader}>{subheaderBefore(quotation.services, index)}</Text>}
+                        {subheaderBefore(quotation.services, index) && headingRow(subheaderBefore(quotation.services, index)!, 'sub')}
                       <View style={styles.tr} wrap={false}>
                         <Text style={styles.cItem}>{codesC.get(l.id)}</Text>
                         <Text style={styles.cDesc}>{l.description}</Text>
@@ -1069,7 +1091,7 @@ function QuotationDoc({ quotation, project, recipient, customer, salesContacts, 
             </View>
             {optionalComponents.map((l, index) => (
               <View key={l.id}>
-                {subheaderBefore(optionalComponents, index) && <Text style={styles.inlineSubheader}>{subheaderBefore(optionalComponents, index)}</Text>}
+                {subheaderBefore(optionalComponents, index) && headingRow(subheaderBefore(optionalComponents, index)!, 'sub')}
               <View style={styles.tr} wrap={false}>
                 <Text style={styles.cItem}>{codesOpt.get(l.id)}</Text>
                 <ComponentDesc l={l} styles={styles} hidePartNumbers={!!quotation.hidePartNumbersInPdf} />
