@@ -360,7 +360,7 @@ function buildStyles(scale: number, plain = false) {
   return StyleSheet.create({
     ...base,
     logo: { width: s(46), height: s(28.3), objectFit: 'contain', marginBottom: s(3) },
-    brandName: { fontSize: s(9), color: TEXT, marginBottom: 0 },
+    brandName: { fontSize: s(9), fontWeight: 700, color: TEXT, marginBottom: 0 },
     brandLine: { fontSize: s(9), color: TEXT, lineHeight: 1.3 },
     headerRight: { width: '45%', alignItems: 'flex-end' },
     qTitle: { fontSize: s(16), fontWeight: 700, color: TEXT, marginBottom: s(6), lineHeight: 1 },
