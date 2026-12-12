@@ -128,6 +128,8 @@ export interface PanelIo {
   /** 24 V DC supply picked in the PLC / BMS configurator: output rating (A) and count. */
   psuA?: number;
   psuQty?: number;
+  /** Its part number — drawn from the manufacturer CAD on the panel layout when it's in the symbol library. */
+  psuPartNo?: string;
   /** Heat the controller electronics give off inside the panel (W): CPU, I/O modules, switches, HMI. */
   electronicsW?: number;
   /** 24 V DC load actually drawn (A), for the supply losses. */

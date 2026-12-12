@@ -1,6 +1,7 @@
 import { Box, Typography } from '@mui/material';
 import type { Layer, View } from '../../utils/calcsheet/panelLayout';
 import { expandView, sheetScale, viewBox } from '../../utils/calcsheet/panelDrawing';
+import { symbolPath } from '../../utils/calcsheet/panelSymbols';
 
 // On-screen preview of one drawing view — the same primitives and scale as the
 // PDF / DXF, drawn as SVG in model millimetres.
@@ -20,6 +21,7 @@ export default function PanelDrawingPreview({ view, height = 440 }: { view: View
             const stroke = p.layer === 'DIM' ? DIM_COLOR : '#222';
             const sw = STROKE_MM[p.layer] * k;
             if (p.t === 'rect') return <rect key={i} x={p.x} y={p.y} width={p.w} height={p.h} fill={p.fill ?? 'none'} stroke={stroke} strokeWidth={sw} />;
+            if (p.t === 'sym') return <path key={i} d={symbolPath(p.key)} transform={`translate(${p.x} ${p.y})`} fill="none" stroke={stroke} strokeWidth={0.13 * k} />;
             if (p.t === 'line') return <line key={i} x1={p.x1} y1={p.y1} x2={p.x2} y2={p.y2} stroke={stroke} strokeWidth={sw} strokeDasharray={p.dash ? `${2 * k} ${1 * k}` : undefined} />;
             return (
               <text key={i} x={p.x} y={p.y} fontSize={p.h} fontFamily="Helvetica, Arial, sans-serif" fill={p.layer === 'DIM' ? DIM_COLOR : '#222'}

@@ -8,7 +8,7 @@ import ChevronRightIcon from '@mui/icons-material/ChevronRight';
 import CallSplitIcon from '@mui/icons-material/CallSplit';
 import MergeIcon from '@mui/icons-material/CallMerge';
 import AddIcon from '@mui/icons-material/Add';
-import { DUCT_H_H, DUCT_V_W, type PanelLayout, type Placed } from '../../utils/calcsheet/panelLayout';
+import { DUCT_H_H, DUCT_V_W, unitWidth, type PanelLayout, type Placed } from '../../utils/calcsheet/panelLayout';
 import {
   addRow, joinWithNext, moveItem, nudgeItem, removeRow, restack, cloneLayout, rowAt, splitItem,
   type EditResult, type ItemRef,
@@ -289,7 +289,7 @@ export default function PanelLayoutEditor({ open, layout: initial, autoLayout, o
                         )}
                         {r.items.map((it, ii) => {
                           const isSel = sel?.bay === bi && sel.row === ri && sel.item === ii;
-                          const unit = it.w / it.count;
+                          const unit = unitWidth(it);
                           const step = Math.max(1, Math.ceil(10 / unit));
                           return (
                             <g key={ii} style={{ cursor: 'grab', opacity: drag?.moved && drag.ref.bay === bi && drag.ref.row === ri && drag.ref.item === ii ? 0.35 : 1 }}

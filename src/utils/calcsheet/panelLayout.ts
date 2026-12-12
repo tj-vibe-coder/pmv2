@@ -63,12 +63,19 @@ export interface LayoutGroup {
   zone: 'power' | 'control' | 'relays' | 'terminals';
   /** What it is, for the unit-by-unit row-detail drawing (absent = a plain device block). */
   kind?: DeviceKind;
+  /** Symbol of one unit (panelSymbols.ts key), for the layout editor and drawings. */
+  sym?: string;
+  /** Rail each piece of a run needs on top of its units — end stops and end plate (mm). */
+  extraW?: number;
 }
 
 /** Device kinds drawn in detail on the row sheets. */
 export type DeviceKind = 'terminal' | 'terminal2' | 'fuse' | 'terminalIn' | 'relay' | 'mcb' | 'device';
 
-export interface Placed { tag: string; label: string; x: number; y: number; w: number; h: number; count: number; zone: LayoutGroup['zone']; kind?: DeviceKind }
+/** `w` includes `extraW` (end stops / end plate), so one unit is (w − extraW) / count. */
+export interface Placed { tag: string; label: string; x: number; y: number; w: number; h: number; count: number; zone: LayoutGroup['zone']; kind?: DeviceKind; sym?: string; extraW?: number }
+/** Width of one unit of a placed run, without its end stops / end plate. */
+export const unitWidth = (it: Placed) => (it.w - (it.extraW ?? 0)) / Math.max(1, it.count);
 export interface Row { y: number; h: number; items: Placed[] }
 export interface BayLayout { plate: { w: number; h: number }; rows: Row[] }
 export interface PanelLayout {
@@ -133,14 +140,17 @@ export function layoutPanel(groups: LayoutGroup[], enclosure: EnclosureSpec, bay
         else { if (!newRow(needH)) { fail(); break; } r = row as Row; }
       }
       const room = usableW - x;
-      const fitN = g.splittable ? Math.min(left, Math.floor(room / g.unitW)) : (g.unitW <= room ? 1 : 0);
+      const extra = g.extraW ?? 0;
+      const fitN = g.splittable ? Math.min(left, Math.floor((room - extra) / g.unitW)) : (g.unitW <= room ? 1 : 0);
       if (fitN <= 0) { if (!newRow(needH)) { fail(); break; } continue; }
       r.items.push({
         tag: g.count > 1 && !g.splittable ? `${g.tag}${n}` : g.tag, label: g.label,
-        x: DUCT_V_W + GAP + x, y: r.y + (r.h - g.unitH) / 2, w: fitN * g.unitW, h: g.unitH, count: fitN, zone: g.zone,
+        x: DUCT_V_W + GAP + x, y: r.y + (r.h - g.unitH) / 2, w: fitN * g.unitW + extra, h: g.unitH, count: fitN, zone: g.zone,
         ...(g.kind ? { kind: g.kind } : {}),
+        ...(g.sym ? { sym: g.sym } : {}),
+        ...(extra ? { extraW: extra } : {}),
       });
-      x += fitN * g.unitW + (g.splittable ? 0 : GAP);
+      x += fitN * g.unitW + extra + (g.splittable ? 0 : GAP);
       left -= fitN;
       n += 1;
     }
@@ -188,11 +198,14 @@ export const DIMS = {
 // ── Drawing model (real mm) ──────────────────────────────────────────────
 export type Layer = 'OUTLINE' | 'PLATE' | 'DUCT' | 'RAIL' | 'DEVICE' | 'DIM' | 'TEXT' | 'HIDDEN';
 export type Shape =
-  | { t: 'rect'; layer: Layer; x: number; y: number; w: number; h: number; fill?: string }
+  /** noStroke: fill only (a device's opaque backing) — left out of the DXF. */
+  | { t: 'rect'; layer: Layer; x: number; y: number; w: number; h: number; fill?: string; noStroke?: boolean }
   | { t: 'line'; layer: Layer; x1: number; y1: number; x2: number; y2: number; dash?: boolean }
   /** size and dy are in PAPER mm (the height it prints at, whatever the scale). */
   | { t: 'text'; layer: Layer; x: number; y: number; text: string; size: number; anchor?: 'start' | 'middle' | 'end'; rotate?: number; dy?: number }
-  | { t: 'dim'; layer: 'DIM'; x1: number; y1: number; x2: number; y2: number; offset: number; text?: string };
+  | { t: 'dim'; layer: 'DIM'; x1: number; y1: number; x2: number; y2: number; offset: number; text?: string }
+  /** A device symbol (panelSymbols.ts key) with its top-left at x, y — a block in the DXF. */
+  | { t: 'sym'; layer: Layer; key: string; x: number; y: number };
 
 /** A view: shapes in its own mm coordinates (y down), with its extent. */
 export interface View { title: string; w: number; h: number; shapes: Shape[] }
@@ -202,37 +215,52 @@ const dimV = (y1: number, y2: number, x: number, offset: number, text?: string):
 
 /** Front view of the joined bays (doors closed), with overall dimensions. */
 export function frontView(layout: PanelLayout): View {
-  const e = layout.enclosure;
-  const n = layout.bays.length;
-  const W = e.w * n;
+  return enclosureFrontView(layout.bays.map(() => layout.enclosure));
+}
+
+/** Front view of enclosures joined side by side (they may differ in width), with overall dimensions. */
+export function enclosureFrontView(encs: EnclosureSpec[]): View {
+  const n = encs.length;
+  const W = encs.reduce((s, e) => s + e.w, 0);
+  const H = Math.max(...encs.map((e) => e.h));
   const shapes: Shape[] = [];
+  let x = 0;
   for (let i = 0; i < n; i++) {
-    const x = i * e.w;
-    shapes.push({ t: 'rect', layer: 'OUTLINE', x, y: 0, w: e.w, h: e.h - e.plinth });
+    const e = encs[i];
+    const top = H - e.h; // bays share the floor line
+    const at = (s: Shape): Shape => (s.t === 'rect' ? { ...s, y: s.y + top } : s);
+    const push = (s: Shape) => shapes.push(at(s));
+    push({ t: 'rect', layer: 'OUTLINE', x, y: 0, w: e.w, h: e.h - e.plinth });
     // Doors: 2 leaves above 800 mm wide.
     const leaves = e.w > 800 ? 2 : 1;
     for (let l = 0; l < leaves; l++) {
       const lx = x + 20 + (l * (e.w - 40)) / leaves;
       const lw = (e.w - 40) / leaves - (leaves > 1 ? 4 : 0);
-      shapes.push({ t: 'rect', layer: 'OUTLINE', x: lx, y: 20, w: lw, h: e.h - e.plinth - 40 });
+      push({ t: 'rect', layer: 'OUTLINE', x: lx, y: 20, w: lw, h: e.h - e.plinth - 40 });
       const hx = l === 0 && leaves === 2 ? lx + lw - 25 : lx + (leaves === 2 ? 15 : lw - 25);
-      shapes.push({ t: 'rect', layer: 'OUTLINE', x: hx, y: (e.h - e.plinth) / 2 - 60, w: 10, h: 120 }); // handle
+      push({ t: 'rect', layer: 'OUTLINE', x: hx, y: (e.h - e.plinth) / 2 - 60, w: 10, h: 120 }); // handle
     }
-    if (e.plinth) {
-      shapes.push({ t: 'rect', layer: 'OUTLINE', x, y: e.h - e.plinth, w: e.w, h: e.plinth, fill: '#d9d9d9' });
-    }
-    if (n > 1) shapes.push({ t: 'text', layer: 'TEXT', x: x + e.w / 2, y: 0, dy: -2, text: `BAY ${i + 1}`, size: 3, anchor: 'middle' });
+    if (e.plinth) push({ t: 'rect', layer: 'OUTLINE', x, y: e.h - e.plinth, w: e.w, h: e.plinth, fill: '#d9d9d9' });
+    if (n > 1) shapes.push({ t: 'text', layer: 'TEXT', x: x + e.w / 2, y: top, dy: -2, text: `BAY ${i + 1}`, size: 3, anchor: 'middle' });
+    x += e.w;
   }
-  shapes.push(dimH(0, W, e.h, 120, `${W}`));
-  if (n > 1) shapes.push(dimH(0, e.w, e.h, 60, `${e.w}`));
-  shapes.push(dimV(0, e.h, W, 120, `${e.h}`));
-  if (e.plinth) shapes.push(dimV(e.h - e.plinth, e.h, 0, -80, `${e.plinth}`)); // plinth, on the left so it clears the overall height
-  return { title: `FRONT VIEW — ${n} × ${e.label}`, w: W, h: e.h, shapes };
+  const e0 = encs[0];
+  const same = encs.every((e) => e.key === e0.key && e.w === e0.w && e.h === e0.h);
+  shapes.push(dimH(0, W, H, 120, `${W}`));
+  if (n > 1) shapes.push(dimH(0, e0.w, H, 60, `${e0.w}`));
+  shapes.push(dimV(0, H, W, 120, `${H}`));
+  if (e0.plinth) shapes.push(dimV(H - e0.plinth, H, 0, -80, `${e0.plinth}`)); // plinth, on the left so it clears the overall height
+  const what = same ? `${n} × ${e0.label}` : encs.map((e) => `${e.w}W`).join(' + ');
+  return { title: `FRONT VIEW — ${what}`, w: W, h: H, shapes };
 }
 
 /** Side view with the depth. */
 export function sideView(layout: PanelLayout): View {
-  const e = layout.enclosure;
+  return enclosureSideView(layout.enclosure);
+}
+
+/** Side view of one enclosure with its depth. */
+export function enclosureSideView(e: EnclosureSpec): View {
   const shapes: Shape[] = [
     { t: 'rect', layer: 'OUTLINE', x: 0, y: 0, w: e.d, h: e.h - e.plinth },
     { t: 'line', layer: 'HIDDEN', x1: e.d - 40, y1: 0, x2: e.d - 40, y2: e.h - e.plinth, dash: true }, // mounting plate
@@ -262,7 +290,7 @@ export function plateView(layout: PanelLayout, bayIndex: number): View {
       // Terminal / relay runs: division lines at least ~12 mm apart, so a run of
       // 5 mm terminals still reads as a strip (not a black bar) at 1:10.
       if (it.count > 1) {
-        const unit = it.w / it.count;
+        const unit = unitWidth(it);
         const step = Math.max(1, Math.ceil(12 / unit));
         for (let k = step; k < it.count; k += step) shapes.push({ t: 'line', layer: 'DEVICE', x1: it.x + k * unit, y1: it.y, x2: it.x + k * unit, y2: it.y + it.h });
       }
@@ -410,7 +438,7 @@ export function rowDetailViews(layout: PanelLayout): View[] {
     const units: Unit[] = [];
     [...r.items].sort((a, c) => a.x - c.x).forEach((it) => {
       const single = !numbered(it);
-      const uw = it.w / it.count;
+      const uw = unitWidth(it);
       for (let k = 0; k < it.count; k++) {
         let tag = it.tag;
         if (!single) { const key = it.tag; counters[key] = (counters[key] ?? 0) + 1; tag = unitTag(it, counters[key], false); }

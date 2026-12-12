@@ -24,6 +24,7 @@ import {
   DIMS, DUCT_V_W, ENCLOSURES, MAX_BAYS, autoEnclosure, customEnclosure, layoutPanel, plateOf,
   type DeviceKind, type EnclosureKey, type LayoutGroup, type PanelLayout,
 } from './panelLayout';
+import { WAGO_KEYS, genericKey, getSymbol, runExtraW, type GenericKind } from './panelSymbols';
 
 export type PanelSection = 'panel' | 'terminals' | 'wiring';
 
@@ -175,31 +176,37 @@ function sticks(pieces: number, pieceMm: number, stickMm = 2000): number {
 /** The panel's devices as layout runs: power row, controller, relays, terminal strips. */
 function panelGroups(raw: PanelInputs, io: PanelIo, psuQty: number, branches: number): LayoutGroup[] {
   const g: LayoutGroup[] = [];
-  const run = (tag: string, label: string, d: { w: number; h: number }, count: number, zone: LayoutGroup['zone'], splittable = true, kind?: DeviceKind) => {
-    if (count > 0) g.push({ tag, label, unitW: d.w, unitH: d.h, count, splittable, zone, ...(kind ? { kind } : {}) });
+  const run = (tag: string, label: string, d: { w: number; h: number }, count: number, zone: LayoutGroup['zone'], splittable = true, kind?: DeviceKind, sym?: string) => {
+    const extraW = sym ? runExtraW(sym) : 0;
+    if (count > 0) g.push({ tag, label, unitW: d.w, unitH: d.h, count, splittable, zone, ...(kind ? { kind } : {}), ...(sym ? { sym } : {}), ...(extraW ? { extraW } : {}) });
   };
-  run('X0', 'Incoming 230 V terminals', DIMS.tbIn4, 2, 'power', true, 'terminalIn');
-  run('Q0', 'Main breaker 2P', DIMS.mcb2p, 1, 'power', false, 'mcb');
-  run('Q1', 'Branch breakers 2P', DIMS.mcb2p, branches, 'power', true, 'mcb');
-  run('B1', 'Thermostat', DIMS.thermostat, 1, 'power', false);
-  if (raw.socket) run('XS1', 'Service socket', DIMS.socket, 1, 'power', false);
+  const gen = (kind: GenericKind, d: { w: number; h: number }) => genericKey(kind, d.w, d.h);
+  run('X0', 'Incoming 230 V terminals', DIMS.tbIn4, 2, 'power', true, 'terminalIn', '2004-1201');
+  run('Q0', 'Main breaker 2P', DIMS.mcb2p, 1, 'power', false, 'mcb', gen('mcb', DIMS.mcb2p));
+  run('Q1', 'Branch breakers 2P', DIMS.mcb2p, branches, 'power', true, 'mcb', gen('mcb', DIMS.mcb2p));
+  run('B1', 'Thermostat', DIMS.thermostat, 1, 'power', false, undefined, gen('thermostat', DIMS.thermostat));
+  if (raw.socket) run('XS1', 'Service socket', DIMS.socket, 1, 'power', false, undefined, gen('socket', DIMS.socket));
   const psuA = Math.max(0, Number(raw.psuA) || 0);
-  run('G', `24 V DC supply ${psuA} A`, DIMS.psu(psuA), psuQty, 'power', false);
+  // The PLC configurator's supply, drawn from the manufacturer CAD when it's in the library.
+  const psuSym = io.psuPartNo && io.psuA === psuA && WAGO_KEYS.includes(io.psuPartNo) ? getSymbol(io.psuPartNo) : null;
+  const psuDims = psuSym ? { w: psuSym.w, h: psuSym.h } : DIMS.psu(psuA);
+  run('G', `24 V DC supply ${psuA} A`, psuDims, psuQty, 'power', false, undefined, psuSym ? psuSym.key : gen('psu', psuDims));
   // Controller devices from the PLC / BMS configuration (or one block of its rail length).
   const seen: Record<string, number> = {};
   if (io.devices?.length) {
     io.devices.forEach((d) => {
       seen[d.tag] = (seen[d.tag] ?? 0) + 1;
-      run(`${d.tag}${seen[d.tag]}`, d.label, { w: d.widthMm, h: d.heightMm }, 1, 'control', false);
+      const kind: GenericKind = d.tag === 'W' ? 'switch' : seen[d.tag] === 1 && d.tag === 'A' ? 'cpu' : 'module';
+      run(`${d.tag}${seen[d.tag]}`, d.label, { w: d.widthMm, h: d.heightMm }, 1, 'control', false, undefined, genericKey(kind, d.widthMm, d.heightMm));
     });
-  } else if (io.deviceRailMm > 0) run('A1', `Controller (${io.source || 'PLC / BMS'})`, { w: 15, h: 120 }, Math.ceil(io.deviceRailMm / 15), 'control');
+  } else if (io.deviceRailMm > 0) run('A1', `Controller (${io.source || 'PLC / BMS'})`, { w: 15, h: 120 }, Math.ceil(io.deviceRailMm / 15), 'control', true, undefined, genericKey('module', 15, 120));
   if (raw.terminals) {
-    run('K', 'Interposing relays (DO)', DIMS.relay, io.dq, 'relays', true, 'relay');
-    run('X1', '24 V DC distribution', DIMS.tbStd, 2 * io.distPoints, 'terminals', true, 'terminal');
-    run('X2', 'DI terminals, 2-level', DIMS.tb2Level, io.di, 'terminals', true, 'terminal2');
-    run('X3', 'Analog fuse terminals', DIMS.tbFuse, io.a2 + 2 * io.a4, 'terminals', true, 'fuse');
-    run('X3', 'Analog terminals', DIMS.tbStd, io.a2 + 2 * io.a4, 'terminals', true, 'terminal');
-    run('PE', 'PE terminals', DIMS.tbStd, 2, 'terminals', true, 'terminal');
+    run('K', 'Interposing relays (DO)', DIMS.relay, io.dq, 'relays', true, 'relay', '857-304');
+    run('X1', '24 V DC distribution', DIMS.tbStd, 2 * io.distPoints, 'terminals', true, 'terminal', '2002-1201');
+    run('X2', 'DI terminals, 2-level', DIMS.tb2Level, io.di, 'terminals', true, 'terminal2', '2002-2201');
+    run('X3', 'Analog fuse terminals', DIMS.tbFuse, io.a2 + 2 * io.a4, 'terminals', true, 'fuse', '2002-1611/1000-541');
+    run('X3', 'Analog terminals', DIMS.tbStd, io.a2 + 2 * io.a4, 'terminals', true, 'terminal', '2002-1201');
+    run('PE', 'PE terminals', DIMS.tbStd, 2, 'terminals', true, 'terminal', '2002-1207');
   }
   return g;
 }

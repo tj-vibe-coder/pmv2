@@ -1216,7 +1216,7 @@ function configurePlcFor(raw: PlcInputs, priceOf?: (key: string) => number): Plc
     distPoints: (cpu.drawA > 0 ? cpuUnits : 0) + stations + potentialGroups + (panel ? inp.hmiQty : 0) + sw.qty + psuQty
       + (central && !central.fallback ? central.modules + (central.ps ? 1 : 0) : 0),
     deviceRailMm: stations * (50 + 12.5) + ioModules * 15 + (is1200 ? 110 : 0),
-    ...(psu ? { psuA: psu.ratingA, psuQty } : {}),
+    ...(psu ? { psuA: psu.ratingA, psuQty, psuPartNo: psu.partNo } : {}),
   };
   if (inp.terminals && need.di + need.do + a2 + a4 > 0) {
     const strip = terminalStrip({

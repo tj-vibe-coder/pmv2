@@ -4,12 +4,14 @@
 // panelDrawingPdf.ts, the on-screen preview in PanelDrawingPreview.tsx.
 
 import type { Layer, Shape, View } from './panelLayout';
+import { getSymbol } from './panelSymbols';
 
 /** Primitives in MODEL mm (y down). Text height is in model mm here (paper size × scale). */
 export type Prim =
   | { t: 'rect'; layer: Layer; x: number; y: number; w: number; h: number; fill?: string }
   | { t: 'line'; layer: Layer; x1: number; y1: number; x2: number; y2: number; dash?: boolean }
-  | { t: 'text'; layer: Layer; x: number; y: number; text: string; h: number; anchor: 'start' | 'middle' | 'end'; rotate: number };
+  | { t: 'text'; layer: Layer; x: number; y: number; text: string; h: number; anchor: 'start' | 'middle' | 'end'; rotate: number }
+  | { t: 'sym'; layer: Layer; key: string; x: number; y: number };
 
 /** Standard drawing scales (1 : k). */
 export const SCALES = [2, 5, 10, 15, 20, 25, 30, 40, 50];
@@ -24,7 +26,7 @@ export function expandView(view: View, k: number): Prim[] {
   const ext = 1 * k;          // extension past the dimension line
   const txt = 2.5 * k;        // dimension text height
   view.shapes.forEach((s: Shape) => {
-    if (s.t === 'rect' || s.t === 'line') { out.push(s); return; }
+    if (s.t === 'rect' || s.t === 'line' || s.t === 'sym') { out.push(s); return; }
     if (s.t === 'text') {
       out.push({ t: 'text', layer: s.layer, x: s.x, y: s.y + (s.dy ?? 0) * k, text: s.text, h: s.size * k, anchor: s.anchor ?? 'start', rotate: s.rotate ?? 0 });
       return;
@@ -60,6 +62,7 @@ export function viewBox(view: View, k: number): { x: number; y: number; w: numbe
   expandView(view, k).forEach((p) => {
     if (p.t === 'rect') { x0 = Math.min(x0, p.x); y0 = Math.min(y0, p.y); x1 = Math.max(x1, p.x + p.w); y1 = Math.max(y1, p.y + p.h); }
     else if (p.t === 'line') { x0 = Math.min(x0, p.x1, p.x2); y0 = Math.min(y0, p.y1, p.y2); x1 = Math.max(x1, p.x1, p.x2); y1 = Math.max(y1, p.y1, p.y2); }
+    else if (p.t === 'sym') { const sy = getSymbol(p.key); x0 = Math.min(x0, p.x); y0 = Math.min(y0, p.y); x1 = Math.max(x1, p.x + sy.w); y1 = Math.max(y1, p.y + sy.h); }
     else { y0 = Math.min(y0, p.y - p.h * 1.2); y1 = Math.max(y1, p.y + p.h * 0.4); x0 = Math.min(x0, p.x - p.h); x1 = Math.max(x1, p.x + p.h); }
   });
   const pad = 4 * k;
@@ -94,6 +97,26 @@ export function composeSheet(title: string, views: View[]): Sheet {
     return p;
   });
   return { title, views: placed };
+}
+
+/**
+ * Views stacked top to bottom at 1 : k, as many sheets as it takes — for the
+ * rail-row details, drawn big enough that every terminal number reads.
+ */
+export function composeColumns(title: string, views: View[], k: number): Sheet[] {
+  const top = SHEET.margin + 14;
+  const bottom = SHEET.h - SHEET.margin - 8;
+  const sheets: Sheet[] = [];
+  let cur: PlacedView[] = [];
+  let y = top;
+  views.forEach((v) => {
+    const b = viewBox(v, k);
+    if (cur.length && y + b.h / k > bottom) { sheets.push({ title, views: cur }); cur = []; y = top; }
+    cur.push({ view: v, k, ox: (SHEET.w - b.w / k) / 2 - b.x / k, oy: y - b.y / k });
+    y += b.h / k + 4;
+  });
+  if (cur.length) sheets.push({ title, views: cur });
+  return sheets.map((s, i) => (sheets.length > 1 ? { ...s, title: `${title} (${i + 1}/${sheets.length})` } : s));
 }
 
 /** Scale of the row-detail sheets (1 : ROW_DETAIL_K). */
@@ -154,6 +177,23 @@ export function panelDrawingDxf(views: View[], plotK = 10): string {
   layers.forEach((l) => { g(0, 'LAYER'); g(2, l); g(70, 0); g(62, LAYER_COLOR[l]); g(6, l === 'HIDDEN' ? 'HIDDEN' : 'CONTINUOUS'); });
   g(0, 'ENDTAB');
   g(0, 'ENDSEC');
+  // Device symbols as blocks (insertion point = top-left), so each device can be moved as one piece.
+  const symKeys = Array.from(new Set(views.flatMap((v) => v.shapes.filter((s): s is Extract<Shape, { t: 'sym' }> => s.t === 'sym').map((s) => s.key))));
+  const blockName = (key: string) => key.replace(/^gen:/, 'GEN_').replace(/[^A-Za-z0-9_-]/g, '_').toUpperCase();
+  if (symKeys.length) {
+    g(0, 'SECTION'); g(2, 'BLOCKS');
+    symKeys.forEach((key) => {
+      const sym = getSymbol(key);
+      g(0, 'BLOCK'); g(8, '0'); g(2, blockName(key)); g(70, 0); g(10, 0); g(20, 0); g(30, 0); g(3, blockName(key));
+      sym.p.forEach((pl) => {
+        g(0, 'POLYLINE'); g(8, '0'); g(66, 1); g(10, 0); g(20, 0); g(30, 0); g(70, 0);
+        for (let i = 0; i < pl.length; i += 2) { g(0, 'VERTEX'); g(8, '0'); g(10, pl[i] / 10); g(20, -pl[i + 1] / 10); g(30, 0); }
+        g(0, 'SEQEND'); g(8, '0');
+      });
+      g(0, 'ENDBLK'); g(8, '0');
+    });
+    g(0, 'ENDSEC');
+  }
   g(0, 'SECTION'); g(2, 'ENTITIES');
   const line = (layer: Layer, x1: number, y1: number, x2: number, y2: number) => {
     g(0, 'LINE'); g(8, layer); g(10, x1); g(20, -y1); g(30, 0); g(11, x2); g(21, -y2); g(31, 0);
@@ -171,6 +211,7 @@ export function panelDrawingDxf(views: View[], plotK = 10): string {
         line(p.layer, dx + p.x + p.w, p.y + p.h, dx + p.x, p.y + p.h);
         line(p.layer, dx + p.x, p.y + p.h, dx + p.x, p.y);
       } else if (p.t === 'line') line(p.dash ? 'HIDDEN' : p.layer, dx + p.x1, p.y1, dx + p.x2, p.y2);
+      else if (p.t === 'sym') { g(0, 'INSERT'); g(8, p.layer); g(2, blockName(p.key)); g(10, dx + p.x); g(20, -p.y); g(30, 0); }
       else {
         const just = p.anchor === 'middle' ? 1 : p.anchor === 'end' ? 2 : 0;
         g(0, 'TEXT'); g(8, p.layer); g(10, dx + p.x); g(20, -p.y); g(30, 0); g(40, p.h); g(1, p.text);

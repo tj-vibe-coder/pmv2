@@ -8,7 +8,7 @@
 // devices as the auto layout (layoutSignature) — change the I/O and the
 // edits are dropped. Pure logic.
 
-import { DUCT_H_H, DUCT_V_W, GAP, ROW_MIN, type PanelLayout, type Placed, type Row } from './panelLayout';
+import { DUCT_H_H, DUCT_V_W, GAP, ROW_MIN, unitWidth, type PanelLayout, type Placed, type Row } from './panelLayout';
 
 /** Where an item is: bay, row (within the bay) and item index (within the row). */
 export interface ItemRef { bay: number; row: number; item: number }
@@ -18,7 +18,7 @@ export interface EditResult { layout: PanelLayout; error?: string }
 export const NEW_ROW_H = 120;
 
 const round = (n: number) => Math.round(n * 100) / 100;
-const unitW = (it: Placed) => round(it.w / it.count);
+const unitW = (it: Placed) => round(unitWidth(it));
 
 /**
  * What the layout holds, independent of where things are: enclosure, bay
@@ -150,9 +150,11 @@ export function splitItem(l0: PanelLayout, ref: ItemRef, first: number): EditRes
   if (!r || !it) return { layout: l0, error: 'Nothing selected' };
   const n = Math.round(first);
   if (it.count < 2 || n < 1 || n >= it.count) return { layout: l0, error: `Split -${it.tag} between 1 and ${it.count - 1}` };
-  const u = it.w / it.count;
-  const a: Placed = { ...it, count: n, w: round(n * u) };
-  const b: Placed = { ...it, count: it.count - n, w: round((it.count - n) * u), x: round(it.x + n * u) };
+  // Each piece is a run of its own, with its own end stops / end plate (extraW).
+  const u = unitWidth(it);
+  const e = it.extraW ?? 0;
+  const a: Placed = { ...it, count: n, w: round(n * u + e) };
+  const b: Placed = { ...it, count: it.count - n, w: round((it.count - n) * u + e), x: round(it.x + a.w) };
   r.items.splice(ref.item, 1, a, b);
   return { layout: restack(l) };
 }
@@ -167,7 +169,8 @@ export function joinWithNext(l0: PanelLayout, ref: ItemRef): EditResult {
   const a = r.items[i];
   const b = r.items[i + 1];
   if (!a || !b || a.tag !== b.tag || a.label !== b.label || unitW(a) !== unitW(b)) return { layout: l0, error: 'The next item in the row is not part of the same run' };
-  const joined: Placed = { ...a, count: a.count + b.count, w: round(a.w + b.w) };
+  // One run again: one set of end stops / end plate instead of two.
+  const joined: Placed = { ...a, count: a.count + b.count, w: round(a.w + b.w - (a.extraW ?? 0)) };
   r.items.splice(i, 2, joined);
   const { min, max } = rowLimits(l);
   const packed = packRow(r.items, joined, min, max);
