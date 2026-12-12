@@ -2,7 +2,7 @@ import { useEffect, useMemo, useState } from 'react';
 import {
   Alert, Badge, Box, Button, Checkbox, Chip, Collapse, Dialog, DialogActions, DialogContent, DialogTitle, FormControl,
   IconButton, InputAdornment, InputLabel, LinearProgress, ListItemText, MenuItem, OutlinedInput, Paper,
-  Select, Snackbar, Stack, Switch, FormControlLabel,
+  Select, Snackbar, Stack, Switch, FormControlLabel, Tab, Tabs,
   Table, TableBody, TableCell, TableHead, TableRow, TableSortLabel, TextField, Typography, Tooltip,
   useMediaQuery, useTheme,
 } from '@mui/material';
@@ -18,7 +18,8 @@ import ArrowDownwardIcon from '@mui/icons-material/ArrowDownward';
 import HistoryIcon from '@mui/icons-material/History';
 import CloudSyncIcon from '@mui/icons-material/CloudSync';
 import FileDownloadIcon from '@mui/icons-material/FileDownload';
-import { Link } from 'react-router-dom';
+import { Link, useSearchParams } from 'react-router-dom';
+import { bookFromParam, projectBook } from '../../utils/calcsheet/projectBook';
 import { useQuotationStore } from '../../store/quotationStore';
 import type { ProjectStatus, Project, OpportunityGrade, Quotation, QuotationKind } from '../../types/Quotation';
 import { PROJECT_STATUSES, projectStatusLabel, OPPORTUNITY_GRADES, opportunityGradeLabel } from '../../types/Quotation';
@@ -127,6 +128,13 @@ function saveListPrefs(prefs: ListPrefs) {
 
 export default function Projects() {
   const projects = useQuotationStore((s) => s.projects);
+  const [searchParams, setSearchParams] = useSearchParams();
+  const book = bookFromParam(searchParams.get('book'));
+  const setBook = (next: QuotationKind) => setSearchParams((prev) => {
+    const params = new URLSearchParams(prev);
+    if (next === 'ACTI') params.set('book', 'acti'); else params.delete('book');
+    return params;
+  }, { replace: true });
   const clients = useQuotationStore((s) => s.clients);
   const quotations = useQuotationStore((s) => s.quotations);
   const deleteProject = useQuotationStore((s) => s.deleteProject);
@@ -272,20 +280,22 @@ export default function Projects() {
   const startNew = () => setOpen(true);
 
   // Memoize per-project data so sort/filter doesn't re-scan quotations N times per render
-  const enriched = useMemo(() => projects.map((p) => {
+  const allEnriched = useMemo(() => projects.map((p) => {
     const customer = clients.find((c) => c.id === p.customerId);
     const partner = clients.find((c) => c.id === p.partnerId);
     const qs = quotations.filter((q) => q.projectId === p.id);
+    const bk = projectBook(p, qs);
     const line = (q: Quotation) => ({
       kind: q.kind,
       revision: q.revision || '00',
       total: salesAccountedTotal(q, computeTotals(q)),
       servicesOnly: q.salesValueScope === 'services_only',
     });
-    // One line per kind (IOCT first): the awarded quotation when the project was
-    // won on that kind, otherwise the highest revision. The rest go in a tooltip.
+    // Only the project's own book's quotations count here (an IOCT project's
+    // ACTI quotation stays on its detail page): the awarded quotation when the
+    // project was won on it, otherwise the highest revision. The rest go in a tooltip.
     const current: Partial<Record<QuotationKind, Quotation>> = {};
-    const kinds = Array.from(new Set<QuotationKind>(['IOCT', 'ACTI', ...qs.map((q) => q.kind)]));
+    const kinds: QuotationKind[] = [bk];
     const totals = kinds.flatMap((kind) => {
       const revs = qs
         .filter((q) => q.kind === kind)
@@ -298,10 +308,16 @@ export default function Projects() {
     const grandTotal = totals.reduce((sum, t) => Math.max(sum, t.total), 0);  // use max kind as the "headline"
     const hasLegacy = qs.some((q) => q.formulaVersion === 'legacy');
     const year = p.date ? new Date(p.date).getFullYear() : 0;
-    // IOCT margin follows the IOCT line shown in the Sales column.
-    const margin = current.IOCT ? ioctMargin(computeTotals(current.IOCT)) : null;
-    return { p, customer, partner, totals, grandTotal, hasLegacy, year, margin };
+    // Margin follows the line shown in the Sales column.
+    const margin = current[bk] ? ioctMargin(computeTotals(current[bk] as Quotation)) : null;
+    return { p, customer, partner, totals, grandTotal, hasLegacy, year, margin, book: bk };
   }), [projects, clients, quotations]);
+
+  const bookCounts = useMemo(() => ({
+    IOCT: allEnriched.filter((e) => e.book === 'IOCT').length,
+    ACTI: allEnriched.filter((e) => e.book === 'ACTI').length,
+  }), [allEnriched]);
+  const enriched = useMemo(() => allEnriched.filter((e) => e.book === book), [allEnriched, book]);
 
   // Derive year options from data
   const yearOptions = useMemo(() => {
@@ -565,6 +581,16 @@ export default function Projects() {
         </Stack>
       </Stack>
 
+      {/* One company's book at a time, so IOCT and ACTI figures never mix. */}
+      <Tabs
+        value={book}
+        onChange={(_, v: QuotationKind) => setBook(v)}
+        sx={{ borderBottom: 1, borderColor: 'divider', minHeight: 40, '& .MuiTab-root': { minHeight: 40, textTransform: 'none', fontWeight: 600 } }}
+      >
+        <Tab value="IOCT" label={`IOCT (${bookCounts.IOCT})`} />
+        <Tab value="ACTI" label={`ACTI (${bookCounts.ACTI})`} />
+      </Tabs>
+
       {/* Bulk auto-link progress */}
       {bulkLinkProgress && bulkLinkProgress.running && (
         <Paper sx={{ p: 2 }}>
@@ -692,7 +718,7 @@ export default function Projects() {
                     <MenuItem value="customer">Customer</MenuItem>
                     <MenuItem value="status">Status</MenuItem>
                     <MenuItem value="grandTotal">Sales</MenuItem>
-                    <MenuItem value="margin">IOCT Margin</MenuItem>
+                    <MenuItem value="margin">{book} Margin</MenuItem>
                   </TextField>
                   <IconButton onClick={() => setSortDir((d) => (d === 'asc' ? 'desc' : 'asc'))} aria-label={sortDir === 'asc' ? 'Ascending' : 'Descending'}>
                     {sortDir === 'asc' ? <ArrowUpwardIcon fontSize="small" /> : <ArrowDownwardIcon fontSize="small" />}
@@ -702,7 +728,7 @@ export default function Projects() {
               </Stack>
             </Collapse>
             <Stack direction="row" alignItems="center" justifyContent="space-between">
-              <Typography variant="caption" color="text.secondary">{sorted.length} of {projects.length}</Typography>
+              <Typography variant="caption" color="text.secondary">{sorted.length} of {enriched.length}</Typography>
               {anyFilterActive && (
                 <Button size="small" onClick={clearFilters} startIcon={<ClearIcon />}>Clear</Button>
               )}
@@ -730,7 +756,7 @@ export default function Projects() {
           {filterControls}
           <Box sx={{ flex: 1 }} />
           <Typography variant="caption" color="text.secondary">
-            {sorted.length} of {projects.length}
+            {sorted.length} of {enriched.length}
           </Typography>
           {anyFilterActive && (
             <Button size="small" onClick={clearFilters} startIcon={<ClearIcon />}>Clear</Button>
@@ -803,7 +829,7 @@ export default function Projects() {
           {sorted.length === 0 && (
             <Paper variant="outlined" sx={{ p: 3, textAlign: 'center', color: 'text.secondary', gridColumn: '1 / -1' }}>
               <Typography variant="body2">
-                {projects.length === 0 ? 'No projects yet — tap "New project" to start' : 'No projects match the current filters'}
+                {enriched.length === 0 ? `No ${book} projects yet` : 'No projects match the current filters'}
               </Typography>
             </Paper>
           )}
@@ -824,7 +850,7 @@ export default function Projects() {
               <SortHeader k="status" label="Status" />
               <SortHeader k="grade" label="Grade" />
               <SortHeader k="grandTotal" label="Sales" align="right" />
-              <SortHeader k="margin" label="IOCT Margin" align="right" />
+              <SortHeader k="margin" label={`${book} Margin`} align="right" />
               <TableCell align="right">Actions</TableCell>
             </TableRow>
           </TableHead>
@@ -1030,8 +1056,8 @@ export default function Projects() {
             {sorted.length === 0 && (
               <TableRow>
                 <TableCell colSpan={10} align="center" sx={{ color: 'text.secondary', py: 4 }}>
-                  {projects.length === 0
-                    ? 'No projects yet — click "New project" to start'
+                  {enriched.length === 0
+                    ? `No ${book} projects yet`
                     : 'No projects match the current filters'}
                 </TableCell>
               </TableRow>

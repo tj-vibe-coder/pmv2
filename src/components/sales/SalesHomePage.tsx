@@ -1,5 +1,6 @@
 import React, { useMemo, useState } from 'react';
-import { Link } from 'react-router-dom';
+import { Link, useSearchParams } from 'react-router-dom';
+import { bookFromParam, projectBook } from '../../utils/calcsheet/projectBook';
 import {
   Box,
   Typography,
@@ -17,6 +18,8 @@ import {
   TableContainer,
   TableHead,
   TableRow,
+  Tab,
+  Tabs,
 } from '@mui/material';
 import {
   Bar,
@@ -30,7 +33,7 @@ import {
   YAxis,
 } from 'recharts';
 import { useQuotationStore } from '../../store/quotationStore';
-import type { Project, ProjectStatus, Quotation } from '../../types/Quotation';
+import type { Project, ProjectStatus, Quotation, QuotationKind } from '../../types/Quotation';
 import { projectStatusLabel } from '../../types/Quotation';
 import { computeTotals, ioctMargin } from '../../utils/calcsheet/calc';
 
@@ -110,28 +113,36 @@ const SalesHomePage: React.FC = () => {
   const quotations = useQuotationStore((s) => s.quotations);
   const clients = useQuotationStore((s) => s.clients);
   const initialized = useQuotationStore((s) => s.initialized);
+  const [searchParams, setSearchParams] = useSearchParams();
+  const book = bookFromParam(searchParams.get('book'));
+  const setBook = (next: QuotationKind) => setSearchParams((prev) => {
+    const params = new URLSearchParams(prev);
+    if (next === 'ACTI') params.set('book', 'acti'); else params.delete('book');
+    return params;
+  }, { replace: true });
 
   const currentYear = String(new Date().getFullYear());
   const [trendYear, setTrendYear] = useState<string>(currentYear);
 
   const enriched = useMemo<EnrichedProject[]>(() => {
-    return projects.map((p) => {
+    // Only the selected book's projects, valued on that book's own quotations,
+    // so IOCT and ACTI figures never add up together.
+    return projects.flatMap((p) => {
       const qs = quotations.filter((q) => q.projectId === p.id);
-      const latestIoct = qs.filter((q) => q.kind === 'IOCT').sort(newest)[0];
-      // Headline value follows the sync-main convention: latest IOCT, fallback latest ACTI
-      const headline = latestIoct ?? qs.filter((q) => q.kind === 'ACTI').sort(newest)[0];
+      if (projectBook(p, qs) !== book) return [];
+      const headline = qs.filter((q) => q.kind === book).sort(newest)[0];
       const customer = clients.find((c) => c.id === p.customerId);
-      return {
+      return [{
         p,
         customerName: customer?.name ?? 'Unassigned',
         value: headline ? computeTotals(headline).grandTotal : 0,
-        margin: latestIoct ? ioctMargin(computeTotals(latestIoct)) : null,
+        margin: headline ? ioctMargin(computeTotals(headline)) : null,
         year: (p.date || '').slice(0, 4),
         month: (p.date || '').slice(0, 7),
         sentDate: headline?.dateSent || p.date || '',
-      };
+      }];
     });
-  }, [projects, quotations, clients]);
+  }, [projects, quotations, clients, book]);
 
   const kpis = useMemo(() => {
     const open = enriched.filter((e) => e.p.status === 'draft' || e.p.status === 'for_review' || e.p.status === 'sent');
@@ -260,6 +271,16 @@ const SalesHomePage: React.FC = () => {
         </Typography>
       </Box>
 
+      {/* One company's book at a time, so IOCT and ACTI figures never mix. */}
+      <Tabs
+        value={book}
+        onChange={(_, v: QuotationKind) => setBook(v)}
+        sx={{ mb: 1.5, borderBottom: 1, borderColor: 'divider', minHeight: 40, '& .MuiTab-root': { minHeight: 40, textTransform: 'none', fontWeight: 600 } }}
+      >
+        <Tab value="IOCT" label="IOCT" />
+        <Tab value="ACTI" label="ACTI" />
+      </Tabs>
+
       <Grid container spacing={1.5} sx={{ mb: 1.5 }}>
         {/* Pipeline value (draft + sent) */}
         <Grid size={{ xs: 6, sm: 3 }}>
@@ -308,11 +329,11 @@ const SalesHomePage: React.FC = () => {
           </Card>
         </Grid>
 
-        {/* Average IOCT margin */}
+        {/* Average margin of the selected book */}
         <Grid size={{ xs: 6, sm: 3 }}>
           <Card sx={{ background: `linear-gradient(135deg, ${NET_PACIFIC_COLORS.warning} 0%, #ffeaa7 100%)`, color: '#2d3436' }}>
             <CardContent sx={{ p: 2 }}>
-              <Typography variant="body2" sx={{ mb: 0.5, opacity: 0.9 }}>Avg IOCT Margin</Typography>
+              <Typography variant="body2" sx={{ mb: 0.5, opacity: 0.9 }}>Avg {book} Margin</Typography>
               <Typography variant="h5" component="div" sx={{ fontWeight: 700, lineHeight: 1.1 }}>
                 {kpis.avgMarginPct === null ? '—' : `${kpis.avgMarginPct.toFixed(1)}%`}
               </Typography>

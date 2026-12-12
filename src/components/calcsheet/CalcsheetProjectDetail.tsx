@@ -1,5 +1,6 @@
 import { useMemo, useRef, useState } from 'react';
 import { Link, useNavigate, useParams } from 'react-router-dom';
+import { projectBook } from '../../utils/calcsheet/projectBook';
 import {
   Alert, Box, Button, Checkbox, Chip, Dialog, DialogActions, DialogContent, DialogTitle,
   Divider, FormControlLabel, IconButton, LinearProgress, MenuItem, Paper, Stack, Switch, Table,
@@ -1189,7 +1190,7 @@ export default function ProjectDetail() {
             <EditIcon fontSize="small" />
           </IconButton>
         </Stack>
-        <Button component={Link} to="/sales/calcsheet/projects" variant="text" size="small">← All projects</Button>
+        <Button component={Link} to={projectBook(project, quotations) === 'ACTI' ? '/sales/calcsheet/projects?book=acti' : '/sales/calcsheet/projects'} variant="text" size="small">← All projects</Button>
       </Stack>
 
       <Paper sx={{ p: 2 }}>
