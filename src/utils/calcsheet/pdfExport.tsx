@@ -479,7 +479,8 @@ interface Props {
   scaleOverride?: number;
 }
 
-function QuotationDoc({ quotation, project, recipient, customer, salesContacts, layout, scaleOverride }: Props) {
+// `customer` (the end user) is still passed in but no longer printed.
+function QuotationDoc({ quotation, project, recipient, salesContacts, layout, scaleOverride }: Props) {
   const totals = computeTotals(quotation);
   // IOCT-only pricing buffer folded into markup — never printed as its own
   // line/label. See Quotation.ewtPct.
@@ -677,16 +678,6 @@ function QuotationDoc({ quotation, project, recipient, customer, salesContacts, 
             <Text style={styles.projectLabel}>Project</Text>
             <Text style={styles.projectName}>{project.name}</Text>
           </View>
-          {/* End user: the project's customer, when the quotation is addressed
-              to someone else (e.g. a contractor or system integrator). */}
-          {customer && customer.name && customer.name !== recipient?.name && (
-            <View style={styles.projectRow}>
-              <Text style={styles.projectLabel}>End User</Text>
-              <Text style={styles.projectName}>
-                {customer.name}{customer.address ? ` – ${customer.address}` : ''}
-              </Text>
-            </View>
-          )}
         </View>
 
         {/* ─── GREETING ─── */}
