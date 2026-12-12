@@ -31,6 +31,8 @@ function disableHyphenation() {
 // ─── Branding ────────────────────────────────────────────────────────────────
 const PRIMARY = '#2c5aa0';
 const TEXT = '#222';
+// Email addresses in the plain (IOCT) format — standard hyperlink blue.
+const EMAIL_BLUE = '#0563c1';
 const TEXT_LIGHT = '#666';
 const SECTION_BG = '#EAF0F8';
 const BORDER = '#999';
@@ -333,6 +335,8 @@ function buildStyles(scale: number, plain = false) {
     // Plain-format heading rows (see headingRow in QuotationDoc).
     trHeadingFill: {},
     cSubLabel: {},
+    emailText: {},
+    bulletRow: {}, bulletMark: {}, bulletText: {},
   } as const;
 
   if (!plain) return StyleSheet.create(base);
@@ -365,12 +369,12 @@ function buildStyles(scale: number, plain = false) {
     metaValue: { width: s(110), textAlign: 'left' },
 
     recipient: { marginBottom: s(8), marginTop: s(2) },
-    recipientName: { fontSize: s(9) },
+    recipientName: { fontSize: s(9), fontWeight: 700 },
     recipientLine: { fontSize: s(9) },
 
     projectRow: { flexDirection: 'row', marginBottom: 1 },
-    projectLabel: { fontSize: s(9), color: TEXT, width: s(70) },
-    projectName: { fontSize: s(9), color: TEXT, flex: 1 },
+    projectLabel: { fontSize: s(9), fontWeight: 700, color: TEXT, width: s(70) },
+    projectName: { fontSize: s(9), fontWeight: 700, color: TEXT, flex: 1 },
     projectBlock: { marginBottom: s(10) },
 
     sectionBar: sectionTitle,
@@ -389,7 +393,7 @@ function buildStyles(scale: number, plain = false) {
     trHeadingFill: { backgroundColor: '#f2f2f2' },
     cSubLabel: { fontSize: s(8.5), fontWeight: 700, color: TEXT },
 
-    th: { flexDirection: 'row', backgroundColor: HEAD_BG, fontSize: s(9), borderTop: colRule },
+    th: { flexDirection: 'row', backgroundColor: HEAD_BG, fontSize: s(9), fontWeight: 700, borderTop: colRule },
     // One box around each item table (header + all deliverables) — no rules
     // between individual items. The box sides are drawn by the first / last
     // cell of every row (not the wrapper), so at a page break they stop at the
@@ -416,7 +420,7 @@ function buildStyles(scale: number, plain = false) {
     cTotal: { width: '13%', paddingRight: s(4), paddingTop: s(3) + ROW_OVERLAP, paddingBottom: s(3), textAlign: 'right', borderRight: colRule },
 
     summaryBlock: { marginTop: s(10) },
-    sumTh: { flexDirection: 'row', backgroundColor: HEAD_BG, color: TEXT, fontSize: s(9), borderTop: colRule },
+    sumTh: { flexDirection: 'row', backgroundColor: HEAD_BG, color: TEXT, fontSize: s(9), fontWeight: 700, borderTop: colRule },
     sumRow: { flexDirection: 'row', fontSize: s(9), marginTop: -ROW_OVERLAP },
     sumItem: { flex: 1, paddingLeft: s(4), paddingTop: s(3) + ROW_OVERLAP, paddingBottom: s(3), borderLeft: colRule, borderRight: colRule },
     sumQty: { width: '10%', paddingTop: s(3) + ROW_OVERLAP, paddingBottom: s(3), textAlign: 'center', borderRight: colRule },
@@ -435,13 +439,17 @@ function buildStyles(scale: number, plain = false) {
     termsTitle: { fontWeight: 700, fontSize: s(12), marginBottom: s(2) },
     termSubtitle: { fontWeight: 700, marginTop: s(6), marginBottom: s(1), fontSize: s(10) },
     termText: { fontSize: s(8.5), lineHeight: 1.35 },
+    bulletRow: { flexDirection: 'row', fontSize: s(8.5), marginBottom: s(1) },
+    bulletMark: { width: s(10), paddingLeft: s(2) },
+    bulletText: { flex: 1 },
 
     closing: { marginTop: s(10), fontSize: s(9) },
     signatures: { flexDirection: 'row', marginTop: s(12), gap: s(32) },
     sigHeader: { fontSize: s(9), marginBottom: s(32) },
     sigName: { fontSize: s(9) },
     sigSub: { fontSize: s(9) },
-    sigEmail: { fontSize: s(9), color: TEXT, marginTop: 0 },
+    sigEmail: { fontSize: s(9), color: EMAIL_BLUE, marginTop: 0 },
+    emailText: { color: EMAIL_BLUE },
 
     footerRule: { display: 'none' },
   });
@@ -523,6 +531,24 @@ function QuotationDoc({ quotation, project, recipient, customer, salesContacts, 
         <Text style={styles.cTotal}>{' '}</Text>
       </View>
     );
+  }
+
+  // Terms body as automatic bullets (IOCT format): one bullet per line of
+  // text, with a hanging indent. A "-", "•" or "*" typed at the start of a
+  // line (the defaults and older saved terms have "- ") is dropped so it
+  // isn't doubled. No lineHeight on the text: on a flex child in a row,
+  // react-pdf doubles the row height.
+  function termBullets(...texts: (string | undefined)[]) {
+    return texts
+      .flatMap((t) => (t || '').split('\n'))
+      .map((l) => l.replace(/^\s*[-•*]\s*/, '').trim())
+      .filter(Boolean)
+      .map((line, i) => (
+        <View key={i} style={styles.bulletRow} wrap={false}>
+          <Text style={styles.bulletMark}>•</Text>
+          <Text style={styles.bulletText}>{line}</Text>
+        </View>
+      ));
   }
 
   // Auto-numbering helper: assigns sequential codes (A-0010, A-0020...).
@@ -640,7 +666,7 @@ function QuotationDoc({ quotation, project, recipient, customer, salesContacts, 
           <Text style={styles.recipientName}>{recipient?.name ?? '—'}</Text>
           {recipContact?.name && <Text style={styles.recipientLine}>{recipContact.name}</Text>}
           {recipContact?.position && <Text style={styles.recipientLine}>{recipContact.position}</Text>}
-          {recipContact?.email && <Text style={styles.recipientLine}>{recipContact.email}</Text>}
+          {recipContact?.email && <Text style={[styles.recipientLine, styles.emailText]}>{recipContact.email}</Text>}
           {recipContact?.phone && <Text style={styles.recipientLine}>{recipContact.phone}</Text>}
           {recipient?.address && <Text style={styles.recipientLine}>{recipient.address}</Text>}
         </View>
@@ -1122,46 +1148,33 @@ function QuotationDoc({ quotation, project, recipient, customer, salesContacts, 
               </Text>
             )}
             <Text style={styles.termSubtitle}>Scope of Work</Text>
-            <Text style={styles.termText}>
-              {to.scopeOfWork || DEFAULT_SCOPE_OF_WORK}
-            </Text>
+            {termBullets(to.scopeOfWork || DEFAULT_SCOPE_OF_WORK)}
           </View>
 
           {to.exclusions && (
             <>
               <Text style={styles.termSubtitle}>Exclusions</Text>
-              {to.exclusions.split('\n').filter(Boolean).map((line, i) => (
-                <Text key={i} style={styles.termText}>{line}</Text>
-              ))}
+              {termBullets(to.exclusions)}
             </>
           )}
 
           <Text style={styles.termSubtitle}>Basis of Proposal</Text>
-          <Text style={styles.termText}>
-            {to.basisOfProposal || defaultBasisOfProposal(issuer.name)}
-          </Text>
+          {termBullets(to.basisOfProposal || defaultBasisOfProposal(issuer.name))}
 
           <Text style={styles.termSubtitle}>Validity of Offer</Text>
-          <Text style={styles.termText}>
-            - This quotation is valid for {numToWords(quotation.validityDays)} ({quotation.validityDays}) calendar days from issuance.
-          </Text>
+          {termBullets(`This quotation is valid for ${numToWords(quotation.validityDays)} (${quotation.validityDays}) calendar days from issuance.`)}
 
           <Text style={styles.termSubtitle}>Delivery</Text>
-          {(to.deliveryLines || defaultDeliveryText(quotation.deliveryTerms)).split('\n').filter(Boolean).map((line, i) => (
-            <Text key={i} style={styles.termText}>{line}</Text>
-          ))}
+          {termBullets(to.deliveryLines || defaultDeliveryText(quotation.deliveryTerms))}
 
           <Text style={styles.termSubtitle}>Payment Terms</Text>
-          <Text style={styles.termText}>- {quotation.paymentTerms}.</Text>
+          {termBullets(`${(quotation.paymentTerms || '').replace(/\.+\s*$/, '')}.`)}
 
           <Text style={styles.termSubtitle}>Warranty</Text>
-          <Text style={styles.termText}>
-            - {numToWords(quotation.warrantyMonths).charAt(0).toUpperCase() + numToWords(quotation.warrantyMonths).slice(1)} ({quotation.warrantyMonths}) months
-            from project completion and acceptance, covering defects in materials and workmanship under normal operating conditions.
-          </Text>
-          <Text style={styles.termText}>
-            {to.warrantyExclusion || DEFAULT_WARRANTY_EXCLUSION}
-          </Text>
+          {termBullets(
+            `${numToWords(quotation.warrantyMonths).charAt(0).toUpperCase() + numToWords(quotation.warrantyMonths).slice(1)} (${quotation.warrantyMonths}) months from project completion and acceptance, covering defects in materials and workmanship under normal operating conditions.`,
+            to.warrantyExclusion || DEFAULT_WARRANTY_EXCLUSION,
+          )}
         </View>
 
         {/* ─── CLOSING ─── */}

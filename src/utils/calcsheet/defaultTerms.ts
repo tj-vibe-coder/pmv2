@@ -22,6 +22,22 @@ export function defaultDeliveryText(deliveryTerms?: string): string {
   return `- ${deliveryTerms || 'Delivery is 1-2 weeks, upon receipt of a technically and commercially clarified purchase order.'}\n- Delivery terms shall be DDP – Client's Plant Site, unless otherwise specified.`;
 }
 
+// True when a quotation has no delivery lead time of its own yet — neither
+// the first Delivery line (`deliveryTerms`) nor a hand-written Delivery block
+// (`termsOverrides.deliveryLines`) — so the PDF would fall back to the
+// generic "1-2 weeks" wording. The editor asks for a lead time on save then.
+export function deliveryLeadTimeMissing(q: { deliveryTerms?: string; termsOverrides?: { deliveryLines?: string } }): boolean {
+  return !(q.deliveryTerms || '').trim() && !(q.termsOverrides?.deliveryLines || '').trim();
+}
+
+// The first Delivery line from a lead time typed at save ("4-6 weeks").
+// A full sentence starting with "Delivery" is kept as typed.
+export function deliveryLeadSentence(leadTime: string): string {
+  const t = leadTime.trim().replace(/^-\s*/, '');
+  if (/^delivery\b/i.test(t)) return t;
+  return `Delivery is ${t.replace(/[.\s]+$/, '')}, upon receipt of a technically and commercially clarified purchase order.`;
+}
+
 export const DEFAULT_WARRANTY_EXCLUSION =
   '- Warranty excludes improper installation, unauthorized modifications, misuse, abnormal conditions, power surges, environmental damage, or force majeure events.';
 

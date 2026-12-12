@@ -29,7 +29,7 @@ import {
   componentSellingUnit, lineGeneralTotal, manpowerCost, manpowerTotalCost, manpowerDailyRate,
   formatDiscountPct, discountPctFromAmount, discountPctFromTargetNet,
 } from '../../utils/calcsheet/calc';
-import { ISSUER_NAMES, DEFAULT_SCOPE_OF_WORK, defaultBasisOfProposal, defaultDeliveryText, defaultTaxStatusTerm, DEFAULT_WARRANTY_EXCLUSION } from '../../utils/calcsheet/defaultTerms';
+import { ISSUER_NAMES, DEFAULT_SCOPE_OF_WORK, defaultBasisOfProposal, defaultDeliveryText, defaultTaxStatusTerm, DEFAULT_WARRANTY_EXCLUSION, deliveryLeadSentence, deliveryLeadTimeMissing } from '../../utils/calcsheet/defaultTerms';
 import { quotationRefNo } from '../../utils/calcsheet/codes';
 import { sanitizeNumericText, parseLenientFloat, parseLenientInt } from '../../utils/calcsheet/numberInput';
 import { FloatingTotalsWidget } from './FloatingTotalsWidget';
@@ -477,6 +477,10 @@ export default function QuotationEditor() {
   // every time either dialog opens — this is a manual "I looked" gate, not a
   // one-time setting.
   const [saveTermsConfirmed, setSaveTermsConfirmed] = useState(false);
+  // Save asks for the delivery lead time when the quotation has none yet
+  // (decided when the save dialog opens).
+  const [askLeadTime, setAskLeadTime] = useState(false);
+  const [leadTimeText, setLeadTimeText] = useState('');
   const [exportConfirmOpen, setExportConfirmOpen] = useState(false);
   const [exportTermsConfirmed, setExportTermsConfirmed] = useState(false);
   const [pendingExportLayout, setPendingExportLayout] = useState<QuotationPdfLayout>('standard');
@@ -669,6 +673,8 @@ export default function QuotationEditor() {
     }
     setRemarkText('');
     setSaveTermsConfirmed(false);
+    setAskLeadTime(deliveryLeadTimeMissing(quotation));
+    setLeadTimeText('');
     setRemarkDialogOpen(true);
   };
 
@@ -685,14 +691,20 @@ export default function QuotationEditor() {
     void exportPdf(pendingExportLayout);
   };
 
+  const leadTimeNeeded = askLeadTime && !leadTimeText.trim();
+  const canConfirmSave = saveTermsConfirmed && !leadTimeNeeded;
+
   const confirmSave = async (remark: string) => {
+    if (!canConfirmSave || !draft) return;
     setRemarkDialogOpen(false);
     setSaving(true);
     try {
+      // Lead time typed in the save dialog becomes the first Delivery line.
+      const toSave: Quotation = askLeadTime ? { ...draft, deliveryTerms: deliveryLeadSentence(leadTimeText) } : draft;
       // Send the full draft as the patch — the store's updateQuotation handles
       // PUT to the server and updates local state on success. The remark is
       // attached server-side to the version snapshot of the pre-save state.
-      const savedQuotation = await update(quotation.id, draft, remark.trim());
+      const savedQuotation = await update(quotation.id, toSave, remark.trim());
       setDraft(savedQuotation);
       setToast({ msg: 'Saved', sev: 'success' });
     } catch (err) {
@@ -2698,7 +2710,7 @@ export default function QuotationEditor() {
         onKeyDown={(e) => {
           if (e.key === 'Enter' && !e.shiftKey) {
             e.preventDefault();
-            if (saveTermsConfirmed) void confirmSave(remarkText);
+            if (canConfirmSave) void confirmSave(remarkText);
           }
         }}
       >
@@ -2718,11 +2730,28 @@ export default function QuotationEditor() {
             onChange={(e) => setRemarkText(e.target.value)}
           />
           <Divider sx={{ my: 2 }} />
+          {askLeadTime && (
+            <TextField
+              fullWidth
+              required
+              size="small"
+              label="Delivery lead time"
+              placeholder="e.g. 4-6 weeks"
+              value={leadTimeText}
+              onChange={(e) => setLeadTimeText(e.target.value)}
+              helperText="No delivery lead time is set on this quotation yet. It goes on the first Delivery line of the Terms."
+              sx={{ mb: 1.5 }}
+            />
+          )}
           <Typography variant="caption" color="text.secondary" sx={{ display: 'block', mb: 0.5 }}>
-            Current Delivery terms on this quotation:
+            {askLeadTime ? 'Delivery terms after this save:' : 'Current Delivery terms on this quotation:'}
           </Typography>
           <Box sx={{ p: 1, mb: 1.5, bgcolor: 'action.hover', borderRadius: 1, whiteSpace: 'pre-line' }}>
-            <Typography variant="caption" color="text.secondary">{effectiveDeliveryText}</Typography>
+            <Typography variant="caption" color="text.secondary">
+              {askLeadTime
+                ? defaultDeliveryText(deliveryLeadSentence(leadTimeText.trim() || '…'))
+                : effectiveDeliveryText}
+            </Typography>
           </Box>
           <FormControlLabel
             control={
@@ -2744,7 +2773,7 @@ export default function QuotationEditor() {
             variant="contained"
             color="primary"
             startIcon={<SaveIcon />}
-            disabled={!saveTermsConfirmed}
+            disabled={!canConfirmSave}
             onClick={() => confirmSave(remarkText)}
           >
             Save
