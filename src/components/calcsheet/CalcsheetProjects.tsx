@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useState } from 'react';
 import {
-  Alert, Badge, Box, Button, Checkbox, Chip, Collapse, Dialog, DialogActions, DialogContent, DialogTitle, FormControl,
+  Alert, Badge, Box, Button, Card, CardActionArea, CardContent, Checkbox, Chip, Collapse, Dialog, DialogActions,
+  DialogContent, DialogTitle, FormControl,
   IconButton, InputAdornment, InputLabel, LinearProgress, ListItemText, MenuItem, OutlinedInput, Paper,
   Select, Snackbar, Stack, Switch, FormControlLabel, Tab, Tabs,
   Table, TableBody, TableCell, TableHead, TableRow, TableSortLabel, TextField, Typography, Tooltip,
@@ -39,6 +40,29 @@ import {
 const statusColors: Record<ProjectStatus, 'default' | 'primary' | 'success' | 'error' | 'warning' | 'info'> = {
   draft: 'default', for_review: 'info', sent: 'primary', won: 'success', lost: 'error', inactive: 'warning',
 };
+
+// See docs/DESIGN_PHILOSOPHY.md §2 — copied into every page that needs it.
+const NET_PACIFIC_COLORS = {
+  primary: '#2c5aa0',
+  secondary: '#1e4a72',
+  accent1: '#4f7bc8',
+  accent2: '#3c6ba5',
+  success: '#00b894',
+  warning: '#fdcb6e',
+  error: '#e84393',
+  info: '#74b9ff',
+};
+
+const DAY_MS = 86400000;
+// "Needs follow-up": a proposal sitting with the customer and untouched for
+// 2+ weeks — the one status most likely to quietly go stale.
+const FOLLOW_UP_IDLE_DAYS = 14;
+function isNeedsFollowUp(p: Project): boolean {
+  if (p.status !== 'sent') return false;
+  const lastTouched = p.updatedAt || p.date;
+  const idleDays = lastTouched ? (Date.now() - new Date(lastTouched).getTime()) / DAY_MS : Infinity;
+  return idleDays >= FOLLOW_UP_IDLE_DAYS;
+}
 
 // Status options come from the shared PROJECT_STATUSES list in types/Quotation.ts.
 const STATUS_OPTIONS: ProjectStatus[] = PROJECT_STATUSES;
@@ -263,6 +287,9 @@ export default function Projects() {
   const [legacyFilter, setLegacyFilter] = useState<'all' | 'legacy' | 'current'>(initPrefs.legacyFilter);
   const [ongoingOnly, setOngoingOnly] = useState(initPrefs.ongoingOnly);
   const [hideInactive, setHideInactive] = useState(initPrefs.hideInactive);
+  // Not persisted like the rest of ListPrefs — it's a one-tap KPI-card toggle,
+  // meant to reset on reload rather than silently filter future visits.
+  const [followUpOnly, setFollowUpOnly] = useState(false);
   const [sortKey, setSortKey] = useState<SortKey>(initPrefs.sortKey);
   const [sortDir, setSortDir] = useState<SortDir>(initPrefs.sortDir);
 
@@ -319,6 +346,24 @@ export default function Projects() {
   }), [allEnriched]);
   const enriched = useMemo(() => allEnriched.filter((e) => e.book === book), [allEnriched, book]);
 
+  // Top-of-page KPI strip — scoped to the current book (IOCT/ACTI tab) but
+  // ignoring the search/status/etc. filters below, so the numbers stay a
+  // stable overview even while the table is filtered down.
+  const kpiStats = useMemo(() => {
+    let active = 0;
+    let followUp = 0;
+    let won = 0;
+    let ungraded = 0;
+    for (const { p } of enriched) {
+      const terminal = p.status === 'lost' || p.status === 'inactive';
+      if (!terminal) active++;
+      if (p.status === 'won') won++;
+      else if (!terminal && !p.opportunityGrade) ungraded++;
+      if (isNeedsFollowUp(p)) followUp++;
+    }
+    return { active, followUp, won, ungraded };
+  }, [enriched]);
+
   // Derive year options from data
   const yearOptions = useMemo(() => {
     const ys = Array.from(new Set(enriched.map((e) => e.year).filter((y) => y > 0))).sort((a, b) => b - a);
@@ -342,9 +387,10 @@ export default function Projects() {
       if (legacyFilter === 'legacy' && !hasLegacy) return false;
       if (legacyFilter === 'current' && hasLegacy) return false;
       if (ongoingOnly && !p.ongoing) return false;
+      if (followUpOnly && !isNeedsFollowUp(p)) return false;
       return true;
     });
-  }, [enriched, search, statusFilter, customerFilter, yearFilter, legacyFilter, ongoingOnly, hideInactive]);
+  }, [enriched, search, statusFilter, customerFilter, yearFilter, legacyFilter, ongoingOnly, hideInactive, followUpOnly]);
 
   // Sort
   const sorted = useMemo(() => {
@@ -418,6 +464,7 @@ export default function Projects() {
   const clearFilters = () => {
     setSearch(''); setStatusFilter([]); setCustomerFilter('all');
     setYearFilter('all'); setLegacyFilter('all'); setOngoingOnly(false); setHideInactive(true);
+    setFollowUpOnly(false);
   };
 
   const handleExportList = async () => {
@@ -442,7 +489,7 @@ export default function Projects() {
   };
 
   const anyFilterActive = search || statusFilter.length > 0 || customerFilter !== 'all'
-    || yearFilter !== 'all' || legacyFilter !== 'all' || ongoingOnly;
+    || yearFilter !== 'all' || legacyFilter !== 'all' || ongoingOnly || followUpOnly;
 
   // Filters tucked behind the filter button on cards (search stays visible, so it doesn't count).
   const hasHiddenFilters = statusFilter.length > 0 || customerFilter !== 'all' || yearFilter !== 'all'
@@ -590,6 +637,52 @@ export default function Projects() {
         <Tab value="IOCT" label={`IOCT (${bookCounts.IOCT})`} />
         <Tab value="ACTI" label={`ACTI (${bookCounts.ACTI})`} />
       </Tabs>
+
+      {/* KPI strip — at-a-glance counts for the current book, before the filters/table */}
+      <Box sx={{ display: 'grid', gridTemplateColumns: { xs: 'repeat(2, minmax(0, 1fr))', sm: 'repeat(4, minmax(0, 1fr))' }, gap: { xs: 1, sm: 1.5 } }}>
+        <Card sx={{ background: `linear-gradient(135deg, ${NET_PACIFIC_COLORS.primary} 0%, ${NET_PACIFIC_COLORS.accent1} 100%)`, color: 'white' }}>
+          <CardContent sx={{ p: { xs: 1.25, sm: 2 }, '&:last-child': { pb: { xs: 1.25, sm: 2 } } }}>
+            <Typography variant="body2" sx={{ mb: 0.5, opacity: 0.9, fontSize: { xs: '0.75rem', sm: '0.875rem' } }}>Active</Typography>
+            <Typography variant="h5" component="div" sx={{ fontWeight: 700, lineHeight: 1.1, fontSize: { xs: '1.15rem', sm: '1.5rem' } }}>{kpiStats.active}</Typography>
+            <Typography variant="caption" sx={{ opacity: 0.8, display: { xs: 'none', sm: 'block' } }}>{book} book · not lost/inactive</Typography>
+          </CardContent>
+        </Card>
+        <Card
+          sx={{
+            background: kpiStats.followUp > 0
+              ? 'linear-gradient(135deg, #e53935 0%, #ef9a9a 100%)'
+              : `linear-gradient(135deg, ${NET_PACIFIC_COLORS.warning} 0%, #ffeaa7 100%)`,
+            color: kpiStats.followUp > 0 ? 'white' : '#2d3436',
+            outline: followUpOnly ? '3px solid' : 'none',
+            outlineColor: NET_PACIFIC_COLORS.secondary,
+            outlineOffset: 2,
+          }}
+        >
+          <CardActionArea onClick={() => setFollowUpOnly((v) => !v)} sx={{ height: '100%' }}>
+            <CardContent sx={{ p: { xs: 1.25, sm: 2 }, '&:last-child': { pb: { xs: 1.25, sm: 2 } } }}>
+              <Typography variant="body2" sx={{ mb: 0.5, opacity: 0.9, fontSize: { xs: '0.75rem', sm: '0.875rem' } }}>Needs follow-up</Typography>
+              <Typography variant="h5" component="div" sx={{ fontWeight: 700, lineHeight: 1.1, fontSize: { xs: '1.15rem', sm: '1.5rem' } }}>{kpiStats.followUp}</Typography>
+              <Typography variant="caption" sx={{ opacity: 0.85, display: { xs: 'none', sm: 'block' } }}>
+                {followUpOnly ? 'showing only these · tap to clear' : `sent, ${FOLLOW_UP_IDLE_DAYS}+ days quiet · tap to filter`}
+              </Typography>
+            </CardContent>
+          </CardActionArea>
+        </Card>
+        <Card sx={{ background: `linear-gradient(135deg, ${NET_PACIFIC_COLORS.success} 0%, #55efc4 100%)`, color: 'white' }}>
+          <CardContent sx={{ p: { xs: 1.25, sm: 2 }, '&:last-child': { pb: { xs: 1.25, sm: 2 } } }}>
+            <Typography variant="body2" sx={{ mb: 0.5, opacity: 0.9, fontSize: { xs: '0.75rem', sm: '0.875rem' } }}>Won</Typography>
+            <Typography variant="h5" component="div" sx={{ fontWeight: 700, lineHeight: 1.1, fontSize: { xs: '1.15rem', sm: '1.5rem' } }}>{kpiStats.won}</Typography>
+            <Typography variant="caption" sx={{ opacity: 0.8, display: { xs: 'none', sm: 'block' } }}>{book} book · all time</Typography>
+          </CardContent>
+        </Card>
+        <Card sx={{ background: `linear-gradient(135deg, ${NET_PACIFIC_COLORS.info} 0%, #a29bfe 100%)`, color: 'white' }}>
+          <CardContent sx={{ p: { xs: 1.25, sm: 2 }, '&:last-child': { pb: { xs: 1.25, sm: 2 } } }}>
+            <Typography variant="body2" sx={{ mb: 0.5, opacity: 0.9, fontSize: { xs: '0.75rem', sm: '0.875rem' } }}>Ungraded</Typography>
+            <Typography variant="h5" component="div" sx={{ fontWeight: 700, lineHeight: 1.1, fontSize: { xs: '1.15rem', sm: '1.5rem' } }}>{kpiStats.ungraded}</Typography>
+            <Typography variant="caption" sx={{ opacity: 0.8, display: { xs: 'none', sm: 'block' } }}>active, no A/B/C grade set</Typography>
+          </CardContent>
+        </Card>
+      </Box>
 
       {/* Bulk auto-link progress */}
       {bulkLinkProgress && bulkLinkProgress.running && (
