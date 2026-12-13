@@ -46,6 +46,7 @@ const ISSUER_INFO = {
       'Region IV-A (Calabarzon), 4024',
     ],
     tin: 'TIN: 697-029-976-00000',
+    email: '',
     // Icon-only mark (no "IO Control Technologie" wordmark). Wordmark version is at /logo-ioct.png.
     logo: '/logo-ioct-only-tight.png', // icon cropped to the mark (no white padding)
     footer: 'IO Control Technologie, OPC',
@@ -57,7 +58,8 @@ const ISSUER_INFO = {
       'Gavino Maderan, General Mariano Alvarez,',
       'Cavite 4117, Philippines',
     ],
-    tin: '',
+    tin: 'VAT Reg TIN: 008-133-926-000',
+    email: 'sales.actech.inc@gmail.com',
     logo: '/logo-acti.png',
     footer: 'Advance Controle Technologie, Inc.',
   },
@@ -337,9 +339,110 @@ function buildStyles(scale: number, plain = false) {
     cSubLabel: {},
     emailText: {},
     bulletRow: {}, bulletMark: {}, bulletText: {},
+    // ACTI letter-format pieces (never rendered in the plain IOCT format).
+    hdrRow: {}, hdrLogo: {}, hdrName: {}, hdrOffice: {}, hdrOfficeLine: {}, hdrRule: {},
+    addrRow: {}, addrCol: {}, addrColRight: {}, addrLabel: {}, addrBold: {}, addrLine: {}, addrRef: {}, dblRule: {},
+    kvRow: {}, kvLabel: {}, kvColon: {}, kvValue: {},
+    totCellLabel: {}, totCellAmount: {}, totCellTag: {}, totFinalRow: {}, totFinalLabel: {}, totFinalAmount: {}, totFinalTag: {},
+    sigLine: {},
   } as const;
 
-  if (!plain) return StyleSheet.create(base);
+  if (!plain) {
+    // ─── ACTI letter format ──────────────────────────────────────────────────
+    // Follows ACTI's issued quotation letter (QTN260630_LBI_020), cleaned up:
+    // logo + company name left, office address right, heavy rule; Attention
+    // block left, ref / date / ACTI contact right; double rule; full-grid item
+    // tables; the summary grid ends in VAT-EX / VAT / big TOTAL (PHP) rows;
+    // "Label : value" terms; Prepared by / Checked and Approved by; centred
+    // "Page N of M" only. Black on white — the logo carries the colour.
+    const GRID = '#3a3a3a';
+    const grid = `0.75px solid ${GRID}`;
+    const OVL = 0.6; // rows overlap so per-row column lines join without seams
+    const cell = { paddingTop: s(3) + OVL, paddingBottom: s(3) };
+    const plainTitle = {
+      color: TEXT, fontWeight: 700, fontSize: s(10), letterSpacing: 0.2,
+      marginTop: s(10), marginBottom: s(3), padding: 0, backgroundColor: undefined,
+    };
+    return StyleSheet.create({
+      ...base,
+      page: { ...base.page, paddingTop: s(30) },
+      hdrRow: { flexDirection: 'row', justifyContent: 'space-between', alignItems: 'flex-end' },
+      hdrLogo: { width: s(78), height: s(44), objectFit: 'contain', objectPositionX: 0, marginBottom: s(2) },
+      hdrName: { fontSize: s(10.5), fontWeight: 700, color: TEXT, letterSpacing: 0.3 },
+      hdrOffice: { width: '38%' },
+      hdrOfficeLine: { fontSize: s(8.5), color: TEXT, lineHeight: 1.35 },
+      hdrRule: { borderBottom: `2.5px solid ${TEXT}`, marginTop: s(6), marginBottom: s(10) },
+
+      addrRow: { flexDirection: 'row', justifyContent: 'space-between' },
+      addrCol: { width: '58%' },
+      addrColRight: { width: '38%' },
+      addrLabel: { fontSize: s(9), color: TEXT, marginBottom: s(6) },
+      addrBold: { fontSize: s(9.5), fontWeight: 700, color: TEXT },
+      addrLine: { fontSize: s(9), color: TEXT, lineHeight: 1.35 },
+      addrRef: { fontSize: s(9.5), fontWeight: 700, color: TEXT, marginBottom: s(6) },
+      dblRule: { borderTop: `1.5px solid ${TEXT}`, borderBottom: `0.75px solid ${TEXT}`, height: 3.5, marginTop: s(10), marginBottom: s(8) },
+
+      kvRow: { flexDirection: 'row', fontSize: s(9), marginBottom: s(1.5) },
+      kvLabel: { width: s(92), color: TEXT },
+      kvColon: { width: s(8), color: TEXT },
+      // No lineHeight here: on a flex child in a row, react-pdf doubles the row height.
+      kvValue: { flex: 1, color: TEXT },
+
+      sectionBar: plainTitle,
+      sectionBarGray: plainTitle,
+      summaryBar: { ...plainTitle, marginTop: 0 },
+
+      // Full grid: the wrapper draws top / left / right, every row its own
+      // bottom rule, every cell but the last a column rule.
+      tableWrap: { borderTop: grid, borderLeft: grid, borderRight: grid },
+      sumWrap: { borderTop: grid, borderLeft: grid, borderRight: grid },
+      th: { flexDirection: 'row', fontWeight: 700, fontSize: s(9), borderBottom: grid, backgroundColor: '#f2f2f2' },
+      sumTh: { flexDirection: 'row', fontWeight: 700, fontSize: s(9), borderBottom: grid, backgroundColor: '#f2f2f2' },
+      tr: { flexDirection: 'row', fontSize: s(9), borderBottom: grid, marginTop: -OVL },
+      // Grouped LOT rows read as one item: no rule until the group ends.
+      trGroupCont: { borderBottomWidth: 0 },
+      trHeader: { flexDirection: 'row', borderBottom: grid, marginTop: -OVL, padding: `${s(3) + OVL} ${s(6)} ${s(3)}` },
+      cHeaderLabel: { fontSize: s(9), fontWeight: 700, color: TEXT },
+      trChildHeader: { flexDirection: 'row', borderBottom: grid, marginTop: -OVL, padding: `${s(2.5) + OVL} ${s(6)} ${s(2.5)}`, paddingLeft: s(18) },
+      cChildHeaderLabel: { fontSize: s(9), fontStyle: 'italic', color: TEXT },
+      inlineSubheader: { color: TEXT, fontWeight: 700, fontSize: s(8.5), padding: `${s(3)} ${s(6)} ${s(1)}` },
+      cItem: { width: '10%', textAlign: 'center', borderRight: grid, ...cell },
+      cDesc: { width: '48%', paddingLeft: s(6), paddingRight: s(4), borderRight: grid, ...cell },
+      cQty: { width: '8%', textAlign: 'center', borderRight: grid, ...cell },
+      cUom: { width: '8%', textAlign: 'center', borderRight: grid, ...cell },
+      cUnit: { width: '13%', paddingRight: s(4), textAlign: 'right', borderRight: grid, ...cell },
+      cTotal: { width: '13%', paddingRight: s(4), textAlign: 'right', ...cell },
+      // Section sub-total: a closed grid row under the table.
+      trSub: {
+        flexDirection: 'row', justifyContent: 'flex-end', fontSize: s(9),
+        borderLeft: grid, borderRight: grid, borderBottom: grid,
+      },
+      subInner: { flexDirection: 'row', padding: `${s(3)} ${s(4)}` },
+
+      summaryBlock: { marginTop: s(10) },
+      sumRow: { flexDirection: 'row', fontSize: s(9), borderBottom: grid, marginTop: -OVL },
+      totCellLabel: { flex: 1, paddingLeft: s(6), borderRight: grid, ...cell },
+      totCellAmount: { width: '28%', paddingRight: s(6), textAlign: 'right', borderRight: grid, ...cell },
+      totCellTag: { width: '14%', textAlign: 'center', ...cell },
+      // Cells stretch to the row height (full column lines); top padding centres the smaller text.
+      totFinalRow: { flexDirection: 'row', borderBottom: `1.5px solid ${TEXT}`, borderTop: `1.5px solid ${TEXT}`, marginTop: -OVL },
+      totFinalLabel: { flex: 1, paddingRight: s(8), textAlign: 'right', fontSize: s(9), fontWeight: 700, borderRight: grid, paddingTop: s(8) },
+      totFinalAmount: { width: '28%', paddingRight: s(6), textAlign: 'right', fontSize: s(15), fontWeight: 700, borderRight: grid, paddingVertical: s(4) },
+      totFinalTag: { width: '14%', textAlign: 'center', fontSize: s(13), fontWeight: 700, paddingTop: s(5.3) },
+
+      terms: { marginTop: s(12) },
+      termText: { fontSize: s(9), lineHeight: 1.35 },
+      closing: { marginTop: s(10), fontSize: s(9) },
+      signatures: { flexDirection: 'row', marginTop: s(14), gap: s(40) },
+      sigHeader: { fontSize: s(9), marginBottom: s(30) },
+      sigLine: { borderTop: `0.75px solid ${TEXT}`, marginBottom: s(3), width: '85%' },
+      sigName: { fontSize: s(9), fontWeight: 700 },
+      sigSub: { fontSize: s(9) },
+      sigEmail: { fontSize: s(9), color: TEXT, marginTop: 0 },
+
+      footerRule: { display: 'none' },
+    });
+  }
 
   // ─── IOCT plain style ──────────────────────────────────────────────────────
   // Monochrome document: bold black section titles (no colour bars), light
@@ -499,11 +602,33 @@ function QuotationDoc({ quotation, project, recipient, salesContacts, layout, sc
   // IOCT proposals use the plain monochrome format; ACTI keeps its navy letterhead style.
   const plain = quotation.kind === 'IOCT';
   const styles = buildStyles(scale, plain);
-  const amountColor = plain ? TEXT : PRIMARY;
+  const amountColor = TEXT;
   // Row that carries a grouped LOT's code-less price: first row in the plain
   // format (reads top-down like the reference), middle row in the navy format.
   const lotRowIndex = (n: number) => (plain ? 0 : groupedLotDisplayIndex(n));
   const refNo = quotationExportRefNo(project.code, recipient?.code, quotation.revision);
+  // ACTI summary: the rows under the section totals, ending in the big
+  // "TOTAL (PHP) =" row (like ACTI's issued letter: VAT-EX, VAT 12%, VAT-IN).
+  const actiTotalRows: { label: string; amount: string; tag?: string; final?: boolean }[] = (() => {
+    const exTag = nonVat ? '' : 'VAT-EX';
+    const rows: { label: string; amount: string; tag?: string; final?: boolean }[] = [
+      { label: 'Sub total', amount: NUM(totals.subtotal), tag: exTag },
+    ];
+    if (quotation.discountPct > 0) {
+      rows.push({ label: `Discount (${formatDiscountPct(quotation.discountPct)}%)`, amount: `(${NUM(totals.discount)})` });
+      rows.push({ label: 'Net of discount', amount: NUM(totals.subtotal - totals.discount), tag: exTag });
+    }
+    if ((totals.deliveryFee ?? 0) > 0) rows.push({ label: 'Delivery fee', amount: NUM(totals.deliveryFee ?? 0) });
+    if ((totals.smallOrderSurcharge ?? 0) > 0) rows.push({ label: 'Small-order surcharge', amount: NUM(totals.smallOrderSurcharge ?? 0) });
+    if (nonVat) rows.push({ label: 'VAT', amount: 'N/A (Non-VAT)' });
+    else if (quotation.vatPct > 0) rows.push({ label: `VAT ${quotation.vatPct}%`, amount: NUM(totals.vat) });
+    rows.push({
+      label: 'TOTAL (PHP) =', amount: NUM(totals.grandTotal), final: true,
+      tag: nonVat ? '' : quotation.vatPct > 0 ? 'VAT-IN' : 'VAT-EX',
+    });
+    // Nothing between the sub total and the total: show the total only.
+    return rows.length === 2 ? rows.slice(1) : rows;
+  })();
   const logoUrl = typeof window !== 'undefined' ? `${window.location.origin}${issuer.logo}` : issuer.logo;
   const dateSent = quotationDate(quotation.dateSent);
 
@@ -613,80 +738,140 @@ function QuotationDoc({ quotation, project, recipient, salesContacts, layout, sc
     <Document>
       <Page size="A4" style={styles.page}>
         <View style={styles.footerRule} fixed />
-        <Text style={styles.footerLeft} fixed>{issuer.name}</Text>
-        {/* Ref no. is already in the header; the plain (IOCT) footer leaves it out. */}
-        {!plain && <Text style={styles.footerCenter} fixed>QTN Ref: {refNo}</Text>}
+        {/* IOCT footer: company name (+ page number). ACTI: centred page number only. */}
+        {plain && <Text style={styles.footerLeft} fixed>{issuer.name}</Text>}
 
 
 
-        {/* ─── HEADER ─── */}
-        <View style={styles.header}>
-          <View style={styles.headerLeft}>
-            {/* eslint-disable-next-line jsx-a11y/alt-text */}
-            <Image src={logoUrl} style={styles.logo} />
-            <Text style={styles.brandName}>{issuer.name}</Text>
-            {issuer.addressLines.map((line, i) => (
-              <Text key={i} style={styles.brandLine}>{line}</Text>
-            ))}
-            {issuer.tin && <Text style={styles.brandLine}>{issuer.tin}</Text>}
+        {plain ? (
+          <>
+          {/* ─── HEADER ─── */}
+          <View style={styles.header}>
+            <View style={styles.headerLeft}>
+              {/* eslint-disable-next-line jsx-a11y/alt-text */}
+              <Image src={logoUrl} style={styles.logo} />
+              <Text style={styles.brandName}>{issuer.name}</Text>
+              {issuer.addressLines.map((line, i) => (
+                <Text key={i} style={styles.brandLine}>{line}</Text>
+              ))}
+              {issuer.tin && <Text style={styles.brandLine}>{issuer.tin}</Text>}
+            </View>
+            <View style={styles.headerRight}>
+              {(() => {
+                const dateText = format(dateSent, 'd MMMM yyyy');
+                const validityText = `${quotation.validityDays} days`;
+                // Plain format: "QUOTATION" is sized to span exactly the meta
+                // block — from the start of "Ref No." to the end of the longest
+                // value — and the block sits flush right.
+                const labelW = Math.round(56 * scale * 100) / 100;
+                const valueW = Math.max(...[refNo, dateText, validityText].map((t) => helveticaWidth(t, 9 * scale))) + 1;
+                const blockW = labelW + valueW;
+                const metaValue = plain ? [styles.metaValue, { width: valueW }] : styles.metaValue;
+                return (
+                  <View style={plain ? { width: blockW } : undefined}>
+                    <Text style={plain ? [styles.qTitle, { fontSize: blockW / QUOTATION_BOLD_EM }] : styles.qTitle}>QUOTATION</Text>
+                    <View style={styles.metaRow}>
+                      <Text style={styles.metaLabel}>Ref No.</Text>
+                      <Text style={metaValue}>{refNo}</Text>
+                    </View>
+                    <View style={styles.metaRow}>
+                      <Text style={styles.metaLabel}>Date</Text>
+                      <Text style={metaValue}>{dateText}</Text>
+                    </View>
+                    <View style={styles.metaRow}>
+                      <Text style={styles.metaLabel}>Validity</Text>
+                      <Text style={metaValue}>{validityText}</Text>
+                    </View>
+                  </View>
+                );
+              })()}
+            </View>
           </View>
-          <View style={styles.headerRight}>
-            {(() => {
-              const dateText = format(dateSent, 'd MMMM yyyy');
-              const validityText = `${quotation.validityDays} days`;
-              // Plain format: "QUOTATION" is sized to span exactly the meta
-              // block — from the start of "Ref No." to the end of the longest
-              // value — and the block sits flush right.
-              const labelW = Math.round(56 * scale * 100) / 100;
-              const valueW = Math.max(...[refNo, dateText, validityText].map((t) => helveticaWidth(t, 9 * scale))) + 1;
-              const blockW = labelW + valueW;
-              const metaValue = plain ? [styles.metaValue, { width: valueW }] : styles.metaValue;
-              return (
-                <View style={plain ? { width: blockW } : undefined}>
-                  <Text style={plain ? [styles.qTitle, { fontSize: blockW / QUOTATION_BOLD_EM }] : styles.qTitle}>QUOTATION</Text>
-                  <View style={styles.metaRow}>
-                    <Text style={styles.metaLabel}>Ref No.</Text>
-                    <Text style={metaValue}>{refNo}</Text>
-                  </View>
-                  <View style={styles.metaRow}>
-                    <Text style={styles.metaLabel}>Date</Text>
-                    <Text style={metaValue}>{dateText}</Text>
-                  </View>
-                  <View style={styles.metaRow}>
-                    <Text style={styles.metaLabel}>Validity</Text>
-                    <Text style={metaValue}>{validityText}</Text>
-                  </View>
+
+          {/* ─── RECIPIENT BLOCK ─── */}
+          <View style={styles.recipient}>
+            <Text style={styles.recipientName}>{recipient?.name ?? '—'}</Text>
+            {recipContact?.name && <Text style={styles.recipientLine}>{recipContact.name}</Text>}
+            {recipContact?.position && <Text style={styles.recipientLine}>{recipContact.position}</Text>}
+            {recipContact?.email && <Text style={[styles.recipientLine, styles.emailText]}>{recipContact.email}</Text>}
+            {recipContact?.phone && <Text style={styles.recipientLine}>{recipContact.phone}</Text>}
+            {recipient?.address && <Text style={styles.recipientLine}>{recipient.address}</Text>}
+          </View>
+
+          {/* ─── PROJECT LINE ─── */}
+          <View style={styles.projectBlock}>
+            <View style={styles.projectRow}>
+              <Text style={styles.projectLabel}>Project</Text>
+              <Text style={styles.projectName}>{project.name}</Text>
+            </View>
+          </View>
+
+          {/* ─── GREETING ─── */}
+          <Text style={styles.greeting}>
+            Dear {honorific(recipContact?.gender)}{recipFirst ? ` ${recipFirst}` : ''},
+          </Text>
+          <Text style={styles.intro}>
+            We greatly appreciate your inquiry and are delighted to present our formal quotation for your review.
+          </Text>
+          </>
+        ) : (
+          <>
+            {/* ─── ACTI LETTERHEAD ─── */}
+            <View style={styles.hdrRow}>
+              <View>
+                {/* eslint-disable-next-line jsx-a11y/alt-text */}
+                <Image src={logoUrl} style={styles.hdrLogo} />
+                <Text style={styles.hdrName}>{issuer.name.toUpperCase()}</Text>
+              </View>
+              <View style={styles.hdrOffice}>
+                <Text style={styles.hdrOfficeLine}>Office Address:</Text>
+                {issuer.addressLines.map((line, i) => (
+                  <Text key={i} style={styles.hdrOfficeLine}>{line}</Text>
+                ))}
+                {issuer.email && <Text style={styles.hdrOfficeLine}>Email: {issuer.email}</Text>}
+                {issuer.tin && <Text style={styles.hdrOfficeLine}>{issuer.tin}</Text>}
+              </View>
+            </View>
+            <View style={styles.hdrRule} />
+
+            {/* Attention (client) left — reference / date / ACTI contact right */}
+            <View style={styles.addrRow}>
+              <View style={styles.addrCol}>
+                <Text style={styles.addrLabel}>Attention</Text>
+                {recipContact?.name && <Text style={styles.addrBold}>{recipContact.name}</Text>}
+                {recipContact?.position && <Text style={styles.addrLine}>{recipContact.position}</Text>}
+                <Text style={[styles.addrBold, { marginTop: 6 * scale }]}>{recipient?.name ?? '—'}</Text>
+                {recipient?.address && <Text style={styles.addrLine}>{recipient.address}</Text>}
+                {recipContact?.email && <Text style={styles.addrLine}>Email: {recipContact.email}</Text>}
+                {recipContact?.phone && <Text style={styles.addrLine}>Mobile: {recipContact.phone}</Text>}
+              </View>
+              <View style={styles.addrColRight}>
+                <Text style={styles.addrRef}>{refNo}</Text>
+                <View style={styles.kvRow}>
+                  <Text style={[styles.kvLabel, { width: 44 * scale }]}>Date</Text>
+                  <Text style={styles.kvColon}>:</Text>
+                  <Text style={styles.kvValue}>{format(dateSent, 'd MMMM yyyy')}</Text>
                 </View>
-              );
-            })()}
-          </View>
-        </View>
+                <View style={styles.kvRow}>
+                  <Text style={[styles.kvLabel, { width: 44 * scale }]}>Validity</Text>
+                  <Text style={styles.kvColon}>:</Text>
+                  <Text style={styles.kvValue}>{quotation.validityDays} days</Text>
+                </View>
+                {prepName && <Text style={[styles.addrLine, { marginTop: 8 * scale }]}>{prepName}</Text>}
+                {staff?.email && <Text style={styles.addrLine}>Email: {staff.email}</Text>}
+                {staff?.phone && <Text style={styles.addrLine}>Mobile: {staff.phone}</Text>}
+              </View>
+            </View>
+            <View style={styles.dblRule} />
 
-        {/* ─── RECIPIENT BLOCK ─── */}
-        <View style={styles.recipient}>
-          <Text style={styles.recipientName}>{recipient?.name ?? '—'}</Text>
-          {recipContact?.name && <Text style={styles.recipientLine}>{recipContact.name}</Text>}
-          {recipContact?.position && <Text style={styles.recipientLine}>{recipContact.position}</Text>}
-          {recipContact?.email && <Text style={[styles.recipientLine, styles.emailText]}>{recipContact.email}</Text>}
-          {recipContact?.phone && <Text style={styles.recipientLine}>{recipContact.phone}</Text>}
-          {recipient?.address && <Text style={styles.recipientLine}>{recipient.address}</Text>}
-        </View>
-
-        {/* ─── PROJECT LINE ─── */}
-        <View style={styles.projectBlock}>
-          <View style={styles.projectRow}>
-            <Text style={styles.projectLabel}>Project</Text>
-            <Text style={styles.projectName}>{project.name}</Text>
-          </View>
-        </View>
-
-        {/* ─── GREETING ─── */}
-        <Text style={styles.greeting}>
-          Dear {honorific(recipContact?.gender)}{recipFirst ? ` ${recipFirst}` : ''},
-        </Text>
-        <Text style={styles.intro}>
-          We greatly appreciate your inquiry and are delighted to present our formal quotation for your review.
-        </Text>
+            {/* Project (no End User line in the ACTI letter format) */}
+            <View style={styles.kvRow}>
+              <Text style={[styles.kvLabel, { fontWeight: 700 }]}>Project</Text>
+              <Text style={styles.kvColon}>:</Text>
+              <Text style={[styles.kvValue, { fontWeight: 700 }]}>{project.name}</Text>
+            </View>
+          </>
+        )}
 
         {/* ─── SECTION A — GENERAL REQUIREMENTS ─── */}
         {hasA && (
@@ -990,105 +1175,145 @@ function QuotationDoc({ quotation, project, recipient, salesContacts, layout, sc
           </>
         )}
 
-        {/* ─── SUMMARY TABLE ─── */}
-        <View style={styles.summaryBlock} wrap={false}>
-          <Text style={styles.summaryBar}>Summary</Text>
-          <View style={styles.sumWrap}>
-          <View style={styles.sumTh}>
-            <Text style={styles.sumItem}>Item</Text>
-            <Text style={styles.sumQty}>QTY</Text>
-            <Text style={styles.sumUom}>UOM</Text>
-            <Text style={styles.sumPrice}>Price, PhP</Text>
-          </View>
-          {hasA && (
-            <View style={styles.sumRow}>
-              <Text style={styles.sumItem}>General Requirements</Text>
-              <Text style={styles.sumQty}>{NUM(1)}</Text>
-              <Text style={styles.sumUom}>LOT</Text>
-              <Text style={styles.sumPrice}>{PHP(totals.generalReqtsSubtotal)}</Text>
+        {plain ? (
+          <>
+          {/* ─── SUMMARY TABLE ─── */}
+          <View style={styles.summaryBlock} wrap={false}>
+            <Text style={styles.summaryBar}>Summary</Text>
+            <View style={styles.sumWrap}>
+            <View style={styles.sumTh}>
+              <Text style={styles.sumItem}>Item</Text>
+              <Text style={styles.sumQty}>QTY</Text>
+              <Text style={styles.sumUom}>UOM</Text>
+              <Text style={styles.sumPrice}>Price, PhP</Text>
             </View>
-          )}
-          {hasB && (
-            <View style={styles.sumRow}>
-              <Text style={styles.sumItem}>Supply of Components</Text>
-              <Text style={styles.sumQty}>{NUM(1)}</Text>
-              <Text style={styles.sumUom}>LOT</Text>
-              <Text style={styles.sumPrice}>{PHP(totals.componentsSubtotal)}</Text>
+            {hasA && (
+              <View style={styles.sumRow}>
+                <Text style={styles.sumItem}>General Requirements</Text>
+                <Text style={styles.sumQty}>{NUM(1)}</Text>
+                <Text style={styles.sumUom}>LOT</Text>
+                <Text style={styles.sumPrice}>{PHP(totals.generalReqtsSubtotal)}</Text>
+              </View>
+            )}
+            {hasB && (
+              <View style={styles.sumRow}>
+                <Text style={styles.sumItem}>Supply of Components</Text>
+                <Text style={styles.sumQty}>{NUM(1)}</Text>
+                <Text style={styles.sumUom}>LOT</Text>
+                <Text style={styles.sumPrice}>{PHP(totals.componentsSubtotal)}</Text>
+              </View>
+            )}
+            {hasC && (
+              <View style={styles.sumRow}>
+                <Text style={styles.sumItem}>Engineering Services</Text>
+                <Text style={styles.sumQty}>{NUM(1)}</Text>
+                <Text style={styles.sumUom}>LOT</Text>
+                <Text style={styles.sumPrice}>{PHP(totals.servicesSubtotal)}</Text>
+              </View>
+            )}
             </View>
-          )}
-          {hasC && (
-            <View style={styles.sumRow}>
-              <Text style={styles.sumItem}>Engineering Services</Text>
-              <Text style={styles.sumQty}>{NUM(1)}</Text>
-              <Text style={styles.sumUom}>LOT</Text>
-              <Text style={styles.sumPrice}>{PHP(totals.servicesSubtotal)}</Text>
+            <View style={[styles.sumFooterRow, styles.sumTotalRow]}>
+              <View style={styles.sumTotalInner}>
+                {/* Non-VAT: this is only the subtotal — the bold total is TOTAL AMOUNT PAYABLE below. */}
+                <Text style={[styles.sumFooterLabel, { fontWeight: nonVat ? 400 : 700 }]}>{nonVat ? 'SUBTOTAL, PhP' : 'TOTAL PRICE, PhP (VAT-EX)'}</Text>
+                <Text style={[styles.sumFooterValue, { fontWeight: nonVat ? 400 : 700 }]}>{PHP(totals.subtotal)}</Text>
+              </View>
             </View>
-          )}
-          </View>
-          <View style={[styles.sumFooterRow, styles.sumTotalRow]}>
-            <View style={styles.sumTotalInner}>
-              {/* Non-VAT: this is only the subtotal — the bold total is TOTAL AMOUNT PAYABLE below. */}
-              <Text style={[styles.sumFooterLabel, { fontWeight: nonVat ? 400 : 700 }]}>{nonVat ? 'SUBTOTAL, PhP' : 'TOTAL PRICE, PhP (VAT-EX)'}</Text>
-              <Text style={[styles.sumFooterValue, { fontWeight: nonVat ? 400 : 700 }]}>{PHP(totals.subtotal)}</Text>
-            </View>
-          </View>
-          {quotation.discountPct > 0 && (
-            <>
+            {quotation.discountPct > 0 && (
+              <>
+                <View style={styles.sumFooterRow}>
+                  {/* Round % for clients — exact discount is the peso amount */}
+                  <Text style={styles.sumFooterLabel}>DISCOUNT ({formatDiscountPct(quotation.discountPct)}%)</Text>
+                  <Text style={styles.sumFooterValue}>{PHP(totals.discount)}</Text>
+                </View>
+                {!nonVat && (
+                  <View style={styles.sumFooterRow}>
+                    <Text style={styles.sumFooterLabel}>DISCOUNTED PRICE (VAT-EX)</Text>
+                    <Text style={styles.sumFooterValue}>{PHP(totals.subtotal - totals.discount)}</Text>
+                  </View>
+                )}
+              </>
+            )}
+            {(totals.deliveryFee ?? 0) > 0 && (
               <View style={styles.sumFooterRow}>
-                {/* Round % for clients — exact discount is the peso amount */}
-                <Text style={styles.sumFooterLabel}>DISCOUNT ({formatDiscountPct(quotation.discountPct)}%)</Text>
-                <Text style={styles.sumFooterValue}>{PHP(totals.discount)}</Text>
+                <Text style={styles.sumFooterLabel}>DELIVERY FEE</Text>
+                <Text style={styles.sumFooterValue}>{PHP(totals.deliveryFee ?? 0)}</Text>
               </View>
-              {!nonVat && (
-                <View style={styles.sumFooterRow}>
-                  <Text style={styles.sumFooterLabel}>DISCOUNTED PRICE (VAT-EX)</Text>
-                  <Text style={styles.sumFooterValue}>{PHP(totals.subtotal - totals.discount)}</Text>
-                </View>
-              )}
-            </>
-          )}
-          {(totals.deliveryFee ?? 0) > 0 && (
-            <View style={styles.sumFooterRow}>
-              <Text style={styles.sumFooterLabel}>DELIVERY FEE</Text>
-              <Text style={styles.sumFooterValue}>{PHP(totals.deliveryFee ?? 0)}</Text>
-            </View>
-          )}
-          {(totals.smallOrderSurcharge ?? 0) > 0 && (
-            <View style={styles.sumFooterRow}>
-              <Text style={styles.sumFooterLabel}>SMALL-ORDER SURCHARGE</Text>
-              <Text style={styles.sumFooterValue}>{PHP(totals.smallOrderSurcharge ?? 0)}</Text>
-            </View>
-          )}
-          {nonVat ? (
-            <>
+            )}
+            {(totals.smallOrderSurcharge ?? 0) > 0 && (
               <View style={styles.sumFooterRow}>
-                <Text style={styles.sumFooterLabel}>VAT</Text>
-                <Text style={styles.sumFooterValue}>N/A (Non-VAT)</Text>
+                <Text style={styles.sumFooterLabel}>SMALL-ORDER SURCHARGE</Text>
+                <Text style={styles.sumFooterValue}>{PHP(totals.smallOrderSurcharge ?? 0)}</Text>
               </View>
-              <View style={[styles.sumFooterRow, styles.sumTotalRow]}>
-                <View style={styles.sumTotalInner}>
-                  <Text style={[styles.sumFooterLabel, { fontWeight: 700 }]}>TOTAL AMOUNT PAYABLE, PhP</Text>
-                  <Text style={[styles.sumFooterValue, { fontWeight: 700 }]}>{PHP(totals.grandTotal)}</Text>
+            )}
+            {nonVat ? (
+              <>
+                <View style={styles.sumFooterRow}>
+                  <Text style={styles.sumFooterLabel}>VAT</Text>
+                  <Text style={styles.sumFooterValue}>N/A (Non-VAT)</Text>
                 </View>
+                <View style={[styles.sumFooterRow, styles.sumTotalRow]}>
+                  <View style={styles.sumTotalInner}>
+                    <Text style={[styles.sumFooterLabel, { fontWeight: 700 }]}>TOTAL AMOUNT PAYABLE, PhP</Text>
+                    <Text style={[styles.sumFooterValue, { fontWeight: 700 }]}>{PHP(totals.grandTotal)}</Text>
+                  </View>
+                </View>
+              </>
+            ) : (
+              <>
+                {quotation.vatPct > 0 && (
+                  <View style={styles.sumFooterRow}>
+                    <Text style={styles.sumFooterLabel}>{quotation.vatPct}% VAT</Text>
+                    <Text style={styles.sumFooterValue}>{PHP(totals.vat)}</Text>
+                  </View>
+                )}
+                {(quotation.vatPct > 0 || (totals.deliveryTotal ?? 0) > 0) && (
+                  <View style={styles.sumFooterRow}>
+                    <Text style={[styles.sumFooterLabel, { fontWeight: 700 }]}>TOTAL PRICE, PhP{quotation.vatPct > 0 ? ' (VAT-IN)' : ''}</Text>
+                    <Text style={[styles.sumFooterValue, { fontWeight: 700 }]}>{PHP(totals.grandTotal)}</Text>
+                  </View>
+                )}
+              </>
+            )}
+          </View>
+          </>
+        ) : (
+          /* ─── ACTI SUMMARY: one grid, section totals then VAT-EX / VAT / TOTAL (PHP) ─── */
+          <View style={styles.summaryBlock} wrap={false}>
+            <Text style={styles.summaryBar}>Summary</Text>
+            <View style={styles.sumWrap}>
+              <View style={styles.sumTh}>
+                <Text style={styles.totCellLabel}>Description</Text>
+                <Text style={styles.totCellAmount}>Amount (PHP)</Text>
+                <Text style={styles.totCellTag}>{' '}</Text>
               </View>
-            </>
-          ) : (
-            <>
-              {quotation.vatPct > 0 && (
-                <View style={styles.sumFooterRow}>
-                  <Text style={styles.sumFooterLabel}>{quotation.vatPct}% VAT</Text>
-                  <Text style={styles.sumFooterValue}>{PHP(totals.vat)}</Text>
+              {[
+                hasA ? ['General Requirements', totals.generalReqtsSubtotal] as const : null,
+                hasB ? ['Supply of Components', totals.componentsSubtotal] as const : null,
+                hasC ? ['Engineering Services', totals.servicesSubtotal] as const : null,
+              ].filter(Boolean).map((r) => (
+                <View style={styles.sumRow} key={r![0]}>
+                  <Text style={styles.totCellLabel}>{r![0]}</Text>
+                  <Text style={styles.totCellAmount}>{NUM(r![1])}</Text>
+                  <Text style={styles.totCellTag}>{' '}</Text>
                 </View>
-              )}
-              {(quotation.vatPct > 0 || (totals.deliveryTotal ?? 0) > 0) && (
-                <View style={styles.sumFooterRow}>
-                  <Text style={[styles.sumFooterLabel, { fontWeight: 700 }]}>TOTAL PRICE, PhP{quotation.vatPct > 0 ? ' (VAT-IN)' : ''}</Text>
-                  <Text style={[styles.sumFooterValue, { fontWeight: 700 }]}>{PHP(totals.grandTotal)}</Text>
+              ))}
+              {actiTotalRows.map((r) => (r.final ? (
+                <View style={styles.totFinalRow} key={r.label}>
+                  <Text style={styles.totFinalLabel}>{r.label}</Text>
+                  <Text style={styles.totFinalAmount}>{r.amount}</Text>
+                  <Text style={styles.totFinalTag}>{r.tag || ' '}</Text>
                 </View>
-              )}
-            </>
-          )}
-        </View>
+              ) : (
+                <View style={styles.sumRow} key={r.label}>
+                  <Text style={[styles.totCellLabel, { textAlign: 'right', paddingRight: 8 * scale }]}>{r.label}</Text>
+                  <Text style={styles.totCellAmount}>{r.amount}</Text>
+                  <Text style={styles.totCellTag}>{r.tag || ' '}</Text>
+                </View>
+              )))}
+            </View>
+          </View>
+        )}
 
         {/* ─── OPTIONAL ITEMS (priced for reference, not in contract total) ─── */}
         {hasOptional && (
@@ -1129,70 +1354,125 @@ function QuotationDoc({ quotation, project, recipient, salesContacts, layout, sc
           </View>
         )}
 
-        {/* ─── TERMS AND CONDITIONS ─── */}
-        <View style={styles.terms} break={!!quotation.pageBreakBeforeTerms}>
-          <View wrap={false}>
-            <Text style={styles.termsTitle}>Terms and Conditions</Text>
-            {nonVat && (
-              <Text style={[styles.termText, { fontWeight: 700, marginTop: 4, marginBottom: 2 }]}>
-                {to.taxStatus || defaultTaxStatusTerm(issuer.name)}
-              </Text>
-            )}
-            <Text style={styles.termSubtitle}>Scope of Work</Text>
-            {termBullets(to.scopeOfWork || DEFAULT_SCOPE_OF_WORK)}
-          </View>
+        {plain ? (
+          <>
+          {/* ─── TERMS AND CONDITIONS ─── */}
+          <View style={styles.terms} break={!!quotation.pageBreakBeforeTerms}>
+            <View wrap={false}>
+              <Text style={styles.termsTitle}>Terms and Conditions</Text>
+              {nonVat && (
+                <Text style={[styles.termText, { fontWeight: 700, marginTop: 4, marginBottom: 2 }]}>
+                  {to.taxStatus || defaultTaxStatusTerm(issuer.name)}
+                </Text>
+              )}
+              <Text style={styles.termSubtitle}>Scope of Work</Text>
+              {termBullets(to.scopeOfWork || DEFAULT_SCOPE_OF_WORK)}
+            </View>
 
-          {to.exclusions && (
-            <>
-              <Text style={styles.termSubtitle}>Exclusions</Text>
-              {termBullets(to.exclusions)}
-            </>
-          )}
-
-          <Text style={styles.termSubtitle}>Basis of Proposal</Text>
-          {termBullets(to.basisOfProposal || defaultBasisOfProposal(issuer.name))}
-
-          <Text style={styles.termSubtitle}>Validity of Offer</Text>
-          {termBullets(`This quotation is valid for ${numToWords(quotation.validityDays)} (${quotation.validityDays}) calendar days from issuance.`)}
-
-          <Text style={styles.termSubtitle}>Delivery</Text>
-          {termBullets(to.deliveryLines || defaultDeliveryText(quotation.deliveryTerms))}
-
-          <Text style={styles.termSubtitle}>Payment Terms</Text>
-          {termBullets(`${(quotation.paymentTerms || '').replace(/\.+\s*$/, '')}.`)}
-
-          <Text style={styles.termSubtitle}>Warranty</Text>
-          {termBullets(
-            `${numToWords(quotation.warrantyMonths).charAt(0).toUpperCase() + numToWords(quotation.warrantyMonths).slice(1)} (${quotation.warrantyMonths}) months from project completion and acceptance, covering defects in materials and workmanship under normal operating conditions.`,
-            to.warrantyExclusion || DEFAULT_WARRANTY_EXCLUSION,
-          )}
-        </View>
-
-        {/* ─── CLOSING ─── */}
-        <Text style={styles.closing}>
-          We hope this proposal meets your requirements. Please feel free to contact us for any clarification.
-        </Text>
-
-        {/* ─── SIGNATURES ─── */}
-        <View style={styles.signatures} wrap={false}>
-          <View style={styles.sigBlock}>
-            <Text style={styles.sigHeader}>Prepared by:</Text>
-            {prepName ? (
+            {to.exclusions && (
               <>
-                <Text style={styles.sigName}>{prepName}</Text>
-                {prepTitle && <Text style={styles.sigSub}>{prepTitle}</Text>}
-                {staff?.phone && <Text style={styles.sigSub}>Mobile No.: {staff.phone}</Text>}
-                {staff?.email && <Text style={styles.sigEmail}>{staff.email}</Text>}
+                <Text style={styles.termSubtitle}>Exclusions</Text>
+                {termBullets(to.exclusions)}
               </>
-            ) : (
-              <Text style={styles.sigSub}>{issuer.name}</Text>
+            )}
+
+            <Text style={styles.termSubtitle}>Basis of Proposal</Text>
+            {termBullets(to.basisOfProposal || defaultBasisOfProposal(issuer.name))}
+
+            <Text style={styles.termSubtitle}>Validity of Offer</Text>
+            {termBullets(`This quotation is valid for ${numToWords(quotation.validityDays)} (${quotation.validityDays}) calendar days from issuance.`)}
+
+            <Text style={styles.termSubtitle}>Delivery</Text>
+            {termBullets(to.deliveryLines || defaultDeliveryText(quotation.deliveryTerms))}
+
+            <Text style={styles.termSubtitle}>Payment Terms</Text>
+            {termBullets(`${(quotation.paymentTerms || '').replace(/\.+\s*$/, '')}.`)}
+
+            <Text style={styles.termSubtitle}>Warranty</Text>
+            {termBullets(
+              `${numToWords(quotation.warrantyMonths).charAt(0).toUpperCase() + numToWords(quotation.warrantyMonths).slice(1)} (${quotation.warrantyMonths}) months from project completion and acceptance, covering defects in materials and workmanship under normal operating conditions.`,
+              to.warrantyExclusion || DEFAULT_WARRANTY_EXCLUSION,
             )}
           </View>
-          <View style={styles.sigBlock}>
-            <Text style={styles.sigHeader}>Accepted by:</Text>
-            <Text style={styles.sigSub}>For and on behalf of {recipient?.name ?? '—'}</Text>
+
+          {/* ─── CLOSING ─── */}
+          <Text style={styles.closing}>
+            We hope this proposal meets your requirements. Please feel free to contact us for any clarification.
+          </Text>
+          </>
+        ) : (
+          <>
+            {/* ─── ACTI TERMS: "Label : value" lines ─── */}
+            <View style={styles.terms} break={!!quotation.pageBreakBeforeTerms}>
+              {nonVat && (
+                <Text style={[styles.termText, { fontWeight: 700, marginBottom: 4 * scale }]}>
+                  {to.taxStatus || defaultTaxStatusTerm(issuer.name)}
+                </Text>
+              )}
+              {([
+                ['Payment Terms', [quotation.paymentTerms]],
+                ['Validity', [`${quotation.validityDays} days`]],
+                ['Delivery', (to.deliveryLines || defaultDeliveryText(quotation.deliveryTerms)).split('\n')],
+                ['Warranty', [
+                  `${quotation.warrantyMonths} months from project completion and acceptance, covering defects in materials and workmanship under normal operating conditions.`,
+                  to.warrantyExclusion || DEFAULT_WARRANTY_EXCLUSION,
+                ]],
+                ['Scope of Work', [to.scopeOfWork || DEFAULT_SCOPE_OF_WORK]],
+                ...(to.exclusions ? [['Exclusions', to.exclusions.split('\n')]] : []),
+                ['Basis of Proposal', [to.basisOfProposal || defaultBasisOfProposal(issuer.name)]],
+              ] as [string, string[]][]).map(([label, lines]) => (
+                lines.map((l) => l.replace(/^\s*-\s*/, '').trim()).filter(Boolean).map((line, i) => (
+                  <View style={[styles.kvRow, i === 0 ? { marginTop: 3 * scale } : {}]} key={`${label}-${i}`} wrap={false}>
+                    <Text style={styles.kvLabel}>{i === 0 ? label : ''}</Text>
+                    <Text style={styles.kvColon}>:</Text>
+                    <Text style={styles.kvValue}>{line}</Text>
+                  </View>
+                ))
+              ))}
+            </View>
+            <Text style={styles.closing}>
+              We hope that you find everything in order and look forward to receiving your valued order soon.
+            </Text>
+          </>
+        )}
+
+        {plain ? (
+          <>
+          {/* ─── SIGNATURES ─── */}
+          <View style={styles.signatures} wrap={false}>
+            <View style={styles.sigBlock}>
+              <Text style={styles.sigHeader}>Prepared by:</Text>
+              {prepName ? (
+                <>
+                  <Text style={styles.sigName}>{prepName}</Text>
+                  {prepTitle && <Text style={styles.sigSub}>{prepTitle}</Text>}
+                  {staff?.phone && <Text style={styles.sigSub}>Mobile No.: {staff.phone}</Text>}
+                  {staff?.email && <Text style={styles.sigEmail}>{staff.email}</Text>}
+                </>
+              ) : (
+                <Text style={styles.sigSub}>{issuer.name}</Text>
+              )}
+            </View>
+            <View style={styles.sigBlock}>
+              <Text style={styles.sigHeader}>Accepted by:</Text>
+              <Text style={styles.sigSub}>For and on behalf of {recipient?.name ?? '—'}</Text>
+            </View>
           </View>
-        </View>
+          </>
+        ) : (
+          <View style={styles.signatures} wrap={false}>
+            <View style={styles.sigBlock}>
+              <Text style={styles.sigHeader}>Prepared by:</Text>
+              <View style={styles.sigLine} />
+              <Text style={styles.sigName}>{prepName || ' '}</Text>
+              {prepTitle && <Text style={styles.sigSub}>{prepTitle}</Text>}
+            </View>
+            <View style={styles.sigBlock}>
+              <Text style={styles.sigHeader}>Checked and Approved by:</Text>
+              <View style={styles.sigLine} />
+            </View>
+          </View>
+        )}
       </Page>
     </Document>
   );
@@ -1250,12 +1530,14 @@ export async function exportQuotationPdf(
   for (let i = 0; i < totalPages; i++) {
     const page = pages[i];
     const { width } = page.getSize();
-    // IOCT plain format prints just "Page N" (matches the reference proposal).
-    const text = quotation.kind === 'IOCT' ? `Page ${i + 1}` : `Page ${i + 1} of ${totalPages}`;
+    // IOCT plain format prints just "Page N" on the right (matches the
+    // reference proposal); the ACTI letter format centres "Page N of M".
+    const isIoct = quotation.kind === 'IOCT';
+    const text = isIoct ? `Page ${i + 1}` : `Page ${i + 1} of ${totalPages}`;
     const size = 8.5;
     const textWidth = font.widthOfTextAtSize(text, size);
     page.drawText(text, {
-      x: width - 36 - textWidth,
+      x: isIoct ? width - 36 - textWidth : (width - textWidth) / 2,
       // Baseline lifted to sit level with the react-pdf footer text (bottom: 27).
       y: 30,
       size,
