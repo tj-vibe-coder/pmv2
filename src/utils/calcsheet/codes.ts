@@ -1,5 +1,10 @@
 import { format } from 'date-fns';
 
+// PCS = Proposal Costing Sheet (TJ, 2026-12-14). Every proposal/project code is
+// PCS{YYMM}{SEQ}-{CLI}-{REV}, e.g. PCS2612150-EBC-00 = December 2026, running
+// no. 150, client EBC, revision 00. Exports print the same code.
+// LOCKED by TJ: don't change the prefix, its meaning, this format or what
+// exports print (no QTN) without TJ's approval. See CLAUDE.md §7.
 export function quotationCode(seq: number, clientCode: string, revision = '00', date = new Date()): string {
   const yymm = format(date, 'yyMM');
   const seqStr = String(seq).padStart(3, '0');
@@ -52,9 +57,9 @@ export function quotationRefNo(projectCode: string, recipientCode: string | unde
 }
 
 // What a client sees on an exported quotation (PDF/Excel reference and the
-// file name). PCS = "project calcsheet" is the internal project code; the
-// document itself is a quotation, so the leading PCS is shown as QTN.
-// Codes without a PCS prefix (legacy ACTI…, DRAFT) are left as they are.
+// file name): the same PCS… reference as inside the app. From 2026-10-30 to
+// 2026-12-14 exports printed the leading PCS as QTN; TJ asked for PCS back.
+// PDFs exported in that window still re-import (legacyPdfImport maps QTN → PCS).
 export function quotationExportRefNo(projectCode: string, recipientCode: string | undefined, revision: string): string {
-  return quotationRefNo(projectCode, recipientCode, revision).replace(/^PCS(?=\d)/, 'QTN');
+  return quotationRefNo(projectCode, recipientCode, revision);
 }

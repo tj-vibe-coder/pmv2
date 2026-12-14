@@ -3,8 +3,10 @@ import { computeTotals, effectiveVatPct } from './calc';
 import type { Quotation } from '../../types/Quotation';
 
 describe('quotationExportRefNo', () => {
-  it('shows a PCS project code as QTN', () => {
-    expect(quotationExportRefNo('PCS2610164-MVC-00', 'MVC', '01')).toBe('QTN2610164-MVC-01');
+  // Locked by TJ (CLAUDE.md §7): exports print the PCS code. Don't change this
+  // expectation without TJ's approval.
+  it('prints the PCS reference, not QTN', () => {
+    expect(quotationExportRefNo('PCS2610164-MVC-00', 'MVC', '01')).toBe('PCS2610164-MVC-01');
   });
   it('leaves non-PCS and placeholder codes alone', () => {
     expect(quotationExportRefNo('ACTI2512-02', 'ACT', '00')).toBe('ACTI2512-02-ACT-00');

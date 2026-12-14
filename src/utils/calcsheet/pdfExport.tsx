@@ -13,6 +13,9 @@ import { quotationExportRefNo } from './codes';
 import { quotationPdfScale, COMPACT_FIT_SCALES, type QuotationPdfLayout } from './quotationPdfLayout';
 import { subheaderBefore } from './subheaders';
 import { componentExportDetails } from './componentExportDetails';
+import {
+  BUDGETARY_PARAGRAPH, DEFAULT_COVER_LETTER_BODY, coverLetterParagraphs, coverLetterValidUntil, defaultCoverLetterSubject,
+} from './coverLetter';
 
 // Keep words whole — react-pdf hyphenates by default ("trans-port"), which
 // reads badly in item descriptions. Registered on first export rather than at
@@ -468,6 +471,133 @@ function ComponentDesc({ l, styles, hidePartNumbers }: { l: ComponentLine; style
   );
 }
 
+
+// ─── Cover letter (optional page 1, IOCT only) ──────────────────────────────
+// A letter in front of the quotation: letterhead, the quote's reference block
+// (client on the left, our contact + quote no. / date / valid until on the
+// right), subject, salutation, the letter text, and signatures. Fixed sizes —
+// it never shrinks with the compact layout. See Quotation.coverLetter.
+const coverStyles = StyleSheet.create({
+  page: { paddingTop: 36, paddingBottom: 50, paddingHorizontal: 36, fontSize: 9.5, fontFamily: 'Helvetica', color: TEXT, lineHeight: 1.35 },
+  logo: { width: 46, height: 28.3, objectFit: 'contain', marginBottom: 3 },
+  brandName: { fontSize: 9, fontWeight: 700 },
+  brandLine: { fontSize: 9 },
+  title: { fontSize: 12, fontWeight: 700, marginTop: 16, paddingBottom: 3, borderBottom: '0.75px solid #808080', marginBottom: 10 },
+  refRow: { flexDirection: 'row', justifyContent: 'space-between' },
+  left: { width: '50%' },
+  right: { width: '46%' },
+  bold: { fontWeight: 700 },
+  gap: { marginTop: 8 },
+  kv: { flexDirection: 'row', marginBottom: 1 },
+  k: { width: 62, color: TEXT_LIGHT },
+  v: { flex: 1 },
+  email: { color: EMAIL_BLUE },
+  subject: { fontWeight: 700, marginTop: 18 },
+  salutation: { marginTop: 12, marginBottom: 8 },
+  para: { marginBottom: 8 },
+  closing: { marginTop: 4 },
+  sigRow: { flexDirection: 'row', marginTop: 44, gap: 32 },
+  sigBlock: { width: '42%' },
+  sigLine: { borderTop: '0.75px solid #222', width: '85%', marginBottom: 3 },
+  footerLeft: { position: 'absolute', bottom: 27, left: 36, width: 210, fontSize: 8.5, color: TEXT, textAlign: 'left' },
+});
+
+function CoverLetterPage({ quotation, project, recipient, salesContacts, refNo, dateSent, logoUrl }: {
+  quotation: Quotation; project: Project; recipient: Client | null; salesContacts: SalesContact[];
+  refNo: string; dateSent: Date; logoUrl: string;
+}) {
+  const issuer = ISSUER_INFO[quotation.kind];
+  const cl = quotation.coverLetter ?? {};
+  const contact = resolveContact(recipient, quotation.contactId);
+  const prepName = quotation.preparedBy || '';
+  const staff = lookupStaff(prepName, salesContacts, quotation.kind);
+  const prepTitle = quotation.preparedByTitle?.trim() || staff?.title || '';
+  const authName = (quotation.authorizedBy || '').trim();
+  const showAuth = !!cl.showAuthorizedBy && !!authName && authName.toLowerCase() !== prepName.trim().toLowerCase();
+  const authTitle = lookupStaff(authName, salesContacts, quotation.kind)?.title || '';
+  const subject = cl.subject?.trim() || defaultCoverLetterSubject(project.name, !!cl.budgetary);
+  const body = cl.body?.trim() ? cl.body : DEFAULT_COVER_LETTER_BODY;
+  const paragraphs = coverLetterParagraphs(body);
+  const validUntil = coverLetterValidUntil(dateSent, quotation.validityDays);
+  const recipFirst = firstName(contact?.name);
+  const kv = (k: string, v: string | undefined, email = false) => v ? (
+    <View style={coverStyles.kv}>
+      <Text style={coverStyles.k}>{k}</Text>
+      <Text style={email ? [coverStyles.v, coverStyles.email] : coverStyles.v}>{v}</Text>
+    </View>
+  ) : null;
+  return (
+    <Page size="A4" style={coverStyles.page}>
+      <Text style={coverStyles.footerLeft} fixed>{issuer.name}</Text>
+      {/* eslint-disable-next-line jsx-a11y/alt-text */}
+      <Image src={logoUrl} style={coverStyles.logo} />
+      <Text style={coverStyles.brandName}>{issuer.name}</Text>
+      {issuer.addressLines.map((line, i) => <Text key={i} style={coverStyles.brandLine}>{line}</Text>)}
+      {issuer.tin && <Text style={coverStyles.brandLine}>{issuer.tin}</Text>}
+
+      <Text style={coverStyles.title}>Quotation: {refNo}</Text>
+      <View style={coverStyles.refRow}>
+        <View style={coverStyles.left}>
+          <Text style={coverStyles.bold}>{(recipient?.name ?? '—').toUpperCase()}</Text>
+          {recipient?.address && <Text>{recipient.address}</Text>}
+          {contact?.name && (
+            <View style={coverStyles.gap}>
+              <Text>Attn. {contact.name}</Text>
+              {contact.position && <Text>{contact.position}</Text>}
+              {contact.phone && <Text>Phone {contact.phone}</Text>}
+              {contact.email && <Text>E-mail <Text style={coverStyles.email}>{contact.email}</Text></Text>}
+            </View>
+          )}
+        </View>
+        <View style={coverStyles.right}>
+          {kv('Name', prepName)}
+          {kv('Position', prepTitle)}
+          {kv('Mobile', staff?.phone)}
+          {kv('E-mail', staff?.email, true)}
+          {kv('Quote No.', refNo)}
+          {kv('Date', format(dateSent, 'd MMMM yyyy'))}
+          {kv('Valid until', format(validUntil, 'd MMMM yyyy'))}
+        </View>
+      </View>
+
+      <Text style={coverStyles.subject}>{subject}</Text>
+      <Text style={coverStyles.salutation}>
+        Dear {honorific(contact?.gender)}{recipFirst ? ` ${recipFirst}` : ''},
+      </Text>
+      {paragraphs.map((lines, i) => (
+        <View key={i} style={coverStyles.para}>
+          {lines.map((line, j) => <Text key={j}>{line}</Text>)}
+        </View>
+      ))}
+      {cl.budgetary && <Text style={coverStyles.para}>{BUDGETARY_PARAGRAPH}</Text>}
+
+      <View wrap={false}>
+        <Text style={coverStyles.closing}>Yours sincerely,</Text>
+        <Text>For {issuer.name}</Text>
+        <View style={coverStyles.sigRow}>
+          <View style={coverStyles.sigBlock}>
+            <View style={coverStyles.sigLine} />
+            <Text style={coverStyles.bold}>{prepName || issuer.name}</Text>
+            {prepTitle && <Text>{prepTitle}</Text>}
+          </View>
+          {showAuth && (
+            <View style={coverStyles.sigBlock}>
+              <View style={coverStyles.sigLine} />
+              <Text style={coverStyles.bold}>{authName}</Text>
+              {authTitle && <Text>{authTitle}</Text>}
+            </View>
+          )}
+        </View>
+      </View>
+    </Page>
+  );
+}
+
+/** Whether this quotation prints a cover letter (IOCT only, switched on). */
+export function hasCoverLetter(quotation: Quotation): boolean {
+  return quotation.kind === 'IOCT' && !!quotation.coverLetter?.enabled;
+}
+
 interface Props {
   quotation: Quotation;
   project: Project;
@@ -611,11 +741,17 @@ function QuotationDoc({ quotation, project, recipient, salesContacts, layout, sc
 
   return (
     <Document>
+      {hasCoverLetter(quotation) && (
+        <CoverLetterPage
+          quotation={quotation} project={project} recipient={recipient} salesContacts={salesContacts}
+          refNo={refNo} dateSent={dateSent} logoUrl={logoUrl}
+        />
+      )}
       <Page size="A4" style={styles.page}>
         <View style={styles.footerRule} fixed />
         <Text style={styles.footerLeft} fixed>{issuer.name}</Text>
         {/* Ref no. is already in the header; the plain (IOCT) footer leaves it out. */}
-        {!plain && <Text style={styles.footerCenter} fixed>QTN Ref: {refNo}</Text>}
+        {!plain && <Text style={styles.footerCenter} fixed>Ref No.: {refNo}</Text>}
 
 
 
@@ -1234,9 +1370,12 @@ export async function exportQuotationPdf(
   if (options.layout === 'compact') {
     // "Compact PDF (1 page)" must actually be one page: keep shrinking until
     // the render fits (a fixed scale can't know how long the terms text is).
+    // The cover letter is its own page in front, so "one page" means one
+    // page of quotation after it.
+    const targetPages = hasCoverLetter(quotation) ? 2 : 1;
     for (const scale of COMPACT_FIT_SCALES) {
       const pageCount = (await PDFDocument.load(await blob.arrayBuffer())).getPageCount();
-      if (pageCount <= 1) break;
+      if (pageCount <= targetPages) break;
       blob = await renderAt(scale);
     }
   }

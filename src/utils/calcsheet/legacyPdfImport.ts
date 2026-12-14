@@ -149,8 +149,8 @@ export async function parseLegacyPdf(file: File): Promise<ParsedLegacyPdf> {
   if (kind === 'unknown') warnings.push('Could not detect issuer (IOCT vs ACTI) from letterhead');
 
   // ── Header fields ─────────────────────────────────────────────────────────
-  // Exports now print the project code as QTN… (see quotationExportRefNo); map it
-  // back to the internal PCS… code so re-importing an exported PDF still matches.
+  // PDFs exported 2026-10-30 to 2026-12-14 printed the code as QTN… (see
+  // quotationExportRefNo); map it back to PCS… so re-importing them still matches.
   const refCode = (findAfterAnchor(items, /^Ref\s*No\.?:?$/i) ||
     (items.find((t) => /^(PCS|QTN)\d{4}\d{3}-[A-Z&]{2,4}-\d{2}$/.test(t)) ?? '')).replace(/^QTN(?=\d)/, 'PCS');
   const m = refCode.match(/^(PCS\d{4}\d{3}-[A-Z&]{2,4})-(\d{2})$/);

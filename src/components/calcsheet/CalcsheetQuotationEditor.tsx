@@ -29,6 +29,7 @@ import {
   componentSellingUnit, lineGeneralTotal, manpowerCost, manpowerTotalCost, manpowerDailyRate,
   formatDiscountPct, discountPctFromAmount, discountPctFromTargetNet,
 } from '../../utils/calcsheet/calc';
+import { BUDGETARY_PARAGRAPH, DEFAULT_COVER_LETTER_BODY, defaultCoverLetterSubject } from '../../utils/calcsheet/coverLetter';
 import { ISSUER_NAMES, DEFAULT_SCOPE_OF_WORK, defaultBasisOfProposal, defaultDeliveryText, defaultTaxStatusTerm, DEFAULT_WARRANTY_EXCLUSION, deliveryLeadSentence, deliveryLeadTimeMissing } from '../../utils/calcsheet/defaultTerms';
 import { quotationRefNo } from '../../utils/calcsheet/codes';
 import { sanitizeNumericText, parseLenientFloat, parseLenientInt } from '../../utils/calcsheet/numberInput';
@@ -640,6 +641,17 @@ export default function QuotationEditor() {
       const existing = d.termsOverrides ?? {};
       const updated = { ...existing, [key]: value || undefined };
       return { ...d, termsOverrides: updated };
+    });
+  };
+
+  // Cover letter fields (Quotation.coverLetter). A blank subject/body is
+  // stored as undefined so the PDF prints the default wording.
+  const setCoverLetter = <K extends keyof NonNullable<Quotation['coverLetter']>>(key: K, value: NonNullable<Quotation['coverLetter']>[K]) => {
+    if (inputsLocked) return;
+    setDraft((d) => {
+      if (!d) return d;
+      const blank = typeof value === 'string' && !value.trim();
+      return { ...d, coverLetter: { ...(d.coverLetter ?? {}), [key]: blank ? undefined : value } };
     });
   };
 
@@ -1851,6 +1863,70 @@ export default function QuotationEditor() {
           })()}
         </Box>
       </Paper>
+
+      {/* Cover letter (IOCT only) — optional page 1 of the PDF */}
+      {!isLegacy && quotation.kind === 'IOCT' && (() => {
+        const cl = quotation.coverLetter ?? {};
+        const authName = (quotation.authorizedBy || '').trim();
+        const authDiffers = !!authName && authName.toLowerCase() !== (quotation.preparedBy || '').trim().toLowerCase();
+        return (
+          <Accordion disableGutters elevation={1} sx={{ '&:before': { display: 'none' }, borderRadius: 1 }}>
+            <AccordionSummary expandIcon={<ExpandMoreIcon />}>
+              <Typography variant="subtitle2" sx={{ fontWeight: 600 }}>
+                Cover letter
+                {cl.enabled && <Chip label="on" size="small" color="primary" sx={{ ml: 1, height: 18, fontSize: 11 }} />}
+              </Typography>
+            </AccordionSummary>
+            <AccordionDetails>
+              <Stack spacing={2}>
+                <Typography variant="caption" color="text.secondary">
+                  Prints a letter as page 1 of the PDF, addressed to the recipient's contact, with your contact details, the quote no., date and valid-until date filled in. The quotation starts on page 2.
+                </Typography>
+                <Stack direction="row" flexWrap="wrap" useFlexGap columnGap={3} rowGap={0.5}>
+                  <FormControlLabel
+                    control={<Switch size="small" checked={!!cl.enabled} onChange={(e) => setCoverLetter('enabled', e.target.checked)} disabled={inputsLocked} />}
+                    label={<Typography variant="caption">Add a cover letter</Typography>}
+                  />
+                  <FormControlLabel
+                    control={<Switch size="small" checked={!!cl.budgetary} onChange={(e) => setCoverLetter('budgetary', e.target.checked)} disabled={inputsLocked || !cl.enabled} />}
+                    label={<Typography variant="caption">Budgetary offer</Typography>}
+                  />
+                  <FormControlLabel
+                    control={<Switch size="small" checked={!!cl.showAuthorizedBy && authDiffers} onChange={(e) => setCoverLetter('showAuthorizedBy', e.target.checked)} disabled={inputsLocked || !cl.enabled || !authDiffers} />}
+                    label={<Typography variant="caption">{authDiffers ? `Also signed by ${authName} (Authorized by)` : 'Second signature: set a different "Authorized by" first'}</Typography>}
+                  />
+                </Stack>
+                {cl.enabled && (
+                  <>
+                    <TextField
+                      label="Subject"
+                      size="small"
+                      fullWidth
+                      disabled={inputsLocked}
+                      value={cl.subject ?? ''}
+                      placeholder={defaultCoverLetterSubject(project.name, !!cl.budgetary)}
+                      onChange={(e) => setCoverLetter('subject', e.target.value)}
+                      helperText={`Leave blank to use: ${defaultCoverLetterSubject(project.name, !!cl.budgetary)}`}
+                    />
+                    <TextField
+                      label="Letter text"
+                      multiline
+                      minRows={6}
+                      fullWidth
+                      disabled={inputsLocked}
+                      value={cl.body ?? DEFAULT_COVER_LETTER_BODY}
+                      onChange={(e) => setCoverLetter('body', e.target.value)}
+                      helperText={cl.budgetary
+                        ? `Printed after "Dear …,". A blank line starts a new paragraph. Budgetary offer adds: "${BUDGETARY_PARAGRAPH}"`
+                        : 'Printed after "Dear …,". A blank line starts a new paragraph. Clear it to go back to the default.'}
+                    />
+                  </>
+                )}
+              </Stack>
+            </AccordionDetails>
+          </Accordion>
+        );
+      })()}
 
       {/* Terms & Conditions overrides */}
       {!isLegacy && (

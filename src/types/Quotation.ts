@@ -276,6 +276,20 @@ export interface LaborRolePreset {
   allowance: number;
 }
 
+/** Optional cover letter printed as page 1 of an IOCT quotation PDF. Absent
+ * or `enabled: false` (every quotation before this existed) prints no letter.
+ * Blank `subject` / `body` print the default wording from
+ * `utils/calcsheet/coverLetter.ts`, worked out at export time. */
+export interface QuotationCoverLetter {
+  enabled?: boolean;
+  /** Subject reads "Budgetary offer: …" and the indicative-pricing paragraph prints. */
+  budgetary?: boolean;
+  subject?: string;
+  body?: string;
+  /** Second signature beside "Prepared by": the quotation's `authorizedBy`. */
+  showAuthorizedBy?: boolean;
+}
+
 export interface Quotation {
   id: ID;
   projectId: ID;
@@ -371,6 +385,8 @@ export interface Quotation {
   /** Suppresses component part numbers from the customer-facing PDF only. */
   hidePartNumbersInPdf?: boolean;
   pageBreakBeforeTerms?: boolean;
+  /** IOCT only — see QuotationCoverLetter. */
+  coverLetter?: QuotationCoverLetter;
   formulaVersion?: FormulaVersion;
   generalReqContingencyMode?: 'standard' | 'baked';
   importedFrom?: QuotationImportMeta;

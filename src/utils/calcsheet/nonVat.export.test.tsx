@@ -102,11 +102,11 @@ it('prints the non-VAT totals block on the Excel export', async () => {
   expect(all.toLowerCase()).not.toContain('vat-ex');
 });
 
-it('exports a PCS project as a QTN reference, in the PDF text and the file name', async () => {
+it('exports a PCS project with its PCS reference (not QTN), in the PDF text and the file name', async () => {
   const q = baseQuotation({ nonVat: true });
   const { filename } = await exportQuotationPdf(q, project, null, null, [], { save: false });
-  expect(filename).toBe('QTN2610164-XXX-01.pdf');
+  expect(filename).toBe('PCS2610164-XXX-01.pdf');
   const text = render(<>{mockCaptured.element}</>).container.textContent ?? '';
-  expect(text).toContain('QTN2610164-XXX-01');
-  expect(text).not.toContain('PCS2610164');
+  expect(text).toContain('PCS2610164-XXX-01');
+  expect(text).not.toContain('QTN2610164');
 });
