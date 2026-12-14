@@ -773,8 +773,11 @@ function QuotationDoc({ quotation, project, recipient, salesContacts, layout, sc
     nonVat ? (to0.taxStatus || defaultTaxStatusTerm(ISSUER_INFO[quotation.kind].name)) : undefined,
   ].reduce((sum, t) => sum + (t?.length || 0), 0);
   const scale = scaleOverride ?? quotationPdfScale({ totalRows, termsCharCount, layout });
-  // IOCT proposals use the plain monochrome format; ACTI keeps its navy letterhead style.
-  const plain = quotation.kind === 'IOCT';
+  // Both IOCT and ACTI print the plain monochrome format — same structure,
+  // only the letterhead (logo, name, address) and signatory details differ
+  // (TJ, 2026-12-15; ACTI used the navy style before). buildStyles' non-plain
+  // branch is no longer used by quotations.
+  const plain = true;
   const styles = buildStyles(scale, plain);
   const amountColor = plain ? TEXT : PRIMARY;
   // Row that carries a grouped LOT's code-less price: first row in the plain
@@ -906,7 +909,7 @@ function QuotationDoc({ quotation, project, recipient, salesContacts, layout, sc
       <Page size="A4" style={styles.page}>
         <View style={styles.footerRule} fixed />
         <Text style={styles.footerLeft} fixed>{issuer.name}</Text>
-        {/* Ref no. is already in the header; the plain (IOCT) footer leaves it out. */}
+        {/* Ref no. is already in the header; the plain footer leaves it out. */}
         {!plain && <Text style={styles.footerCenter} fixed>Ref No.: {refNo}</Text>}
 
 
@@ -1554,8 +1557,9 @@ export async function exportQuotationPdf(
   for (let i = 0; i < totalPages; i++) {
     const page = pages[i];
     const { width } = page.getSize();
-    // IOCT plain format prints just "Page N" (matches the reference proposal).
-    const text = quotation.kind === 'IOCT' ? `Page ${i + 1}` : `Page ${i + 1} of ${totalPages}`;
+    // The plain format (IOCT and ACTI) prints just "Page N" (matches the
+    // reference proposal).
+    const text = `Page ${i + 1}`;
     const size = 8.5;
     const textWidth = font.widthOfTextAtSize(text, size);
     page.drawText(text, {

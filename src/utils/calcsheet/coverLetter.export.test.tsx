@@ -175,3 +175,21 @@ describe('uploaded annexes', () => {
     expect(await pageCount(blob)).toBe(1);
   });
 });
+
+it('prints ACTI quotations in the same format as IOCT, apart from the letterhead', async () => {
+  const strip = (t: string) => t
+    .replace(/IO Control Technologie OPC|Advance Controle Technologie Inc\./g, '{issuer}')
+    .replace(/B63, L7 Dynamism Jubilation Enclave,Santo Niño, City of Biñan, Laguna,Region IV-A \(Calabarzon\), 4024TIN: 697-029-976-00000/, '{address}')
+    .replace(/Blk\. 13 Lot 5, Mindanao Ave\.,Gavino Maderan, General Mariano Alvarez,Cavite 4117, Philippines/, '{address}');
+  const lines = { components: [
+    { id: 'c1', code: 'B1', description: 'PLC CPU', qty: 1, uom: 'pc', unitCost: 1000, forex: 1, contingencyPct: 0, discountPct: 0, subheader: 'Main panel' },
+    { id: 'c2', code: 'B2', description: 'I/O module', qty: 4, uom: 'pc', unitCost: 200, forex: 1, contingencyPct: 0, discountPct: 0, group: 'Rack' },
+    { id: 'c3', code: 'B3', description: 'Rail', qty: 1, uom: 'pc', unitCost: 50, forex: 1, contingencyPct: 0, discountPct: 0, group: 'Rack' },
+    // 3-item group: the old ACTI style priced the LOT on the middle row, IOCT on the first.
+    { id: 'c4', code: 'B4', description: 'End clamp', qty: 2, uom: 'pc', unitCost: 10, forex: 1, contingencyPct: 0, discountPct: 0, group: 'Rack' },
+  ] } as Partial<Quotation>;
+  const ioct = strip(await pdfText(quotation({ ...lines, kind: 'IOCT' })));
+  const acti = strip(await pdfText(quotation({ ...lines, kind: 'ACTI' })));
+  expect(acti).toBe(ioct);
+  expect(acti).not.toContain('Ref No.: '); // ACTI's old footer reference is gone
+});
