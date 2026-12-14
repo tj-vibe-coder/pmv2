@@ -36,3 +36,77 @@ export function coverLetterParagraphs(body: string): string[][] {
     .map((p) => p.split('\n').map((l) => l.trimEnd()).filter((l) => l.trim() !== ''))
     .filter((p) => p.length > 0);
 }
+
+// ─── Annexes ────────────────────────────────────────────────────────────────
+// Uploaded annexes are listed after the letter's last "(ii) Annex B: …" line
+// and continue its numbering: (iii) Annex C, (iv) Annex D, …
+
+/** Largest annex file accepted (the upload travels base64 through the API,
+ * whose requests are capped at 32 MB). */
+export const ANNEX_MAX_BYTES = 20 * 1024 * 1024;
+export const ANNEX_ACCEPT = '.pdf,.png,.jpg,.jpeg,application/pdf,image/png,image/jpeg';
+
+const ROMAN: Array<[number, string]> = [[10, 'x'], [9, 'ix'], [5, 'v'], [4, 'iv'], [1, 'i']];
+export function toRoman(n: number): string {
+  let out = '';
+  let rest = n;
+  for (const [v, r] of ROMAN) while (rest >= v) { out += r; rest -= v; }
+  return out;
+}
+function fromRoman(s: string): number {
+  const map: Record<string, number> = { i: 1, v: 5, x: 10, l: 50, c: 100 };
+  const chars = s.toLowerCase().split('');
+  return chars.reduce((sum, ch, i) => {
+    const v = map[ch] ?? 0;
+    const next = map[chars[i + 1]] ?? 0;
+    return sum + (v < next ? -v : v);
+  }, 0);
+}
+
+const ANNEX_LIST_LINE = /^\s*\(([ivxlc]+)\)\s+(?:Annex\s+([A-Z])\b)?/i;
+
+/** Labels for the uploaded annexes ("Annex C", "Annex D" …) and their list
+ * lines, numbered on from the last "(n) Annex X" line in the letter text. */
+export function annexListLines(body: string, titles: string[]): { label: string; line: string }[] {
+  const lines = body.replace(/\r\n/g, '\n').split('\n');
+  let roman = 0;
+  let letter = 0; // 0 = A
+  for (const l of lines) {
+    const m = l.match(ANNEX_LIST_LINE);
+    if (!m) continue;
+    roman = fromRoman(m[1]);
+    if (m[2]) letter = m[2].toUpperCase().charCodeAt(0) - 64; // next letter after this one
+  }
+  return titles.map((title, i) => {
+    const label = `Annex ${String.fromCharCode(65 + letter + i)}`;
+    return { label, line: `(${toRoman(roman + i + 1)}) ${label}: ${title.trim() || 'Attachment'}` };
+  });
+}
+
+/** The letter text with the uploaded annexes added to its annex list — after
+ * the last "(n) …" line, or as a new paragraph when the text has no list. */
+export function coverLetterBodyWithAnnexes(body: string, titles: string[]): string {
+  if (!titles.length) return body;
+  const added = annexListLines(body, titles).map((a) => a.line);
+  const lines = body.replace(/\r\n/g, '\n').split('\n');
+  let last = -1;
+  lines.forEach((l, i) => { if (ANNEX_LIST_LINE.test(l)) last = i; });
+  if (last < 0) {
+    return `${body.trimEnd()}\n\nThe following documents are attached and form an integral part of this quotation:\n${added.join('\n')}`;
+  }
+  return [...lines.slice(0, last + 1), ...added, ...lines.slice(last + 1)].join('\n');
+}
+
+/** "System_architecture-v2.pdf" → "System architecture v2". */
+export function defaultAnnexTitle(fileName: string): string {
+  const base = fileName.replace(/\.[^.]+$/, '').replace(/[_-]+/g, ' ').replace(/\s+/g, ' ').trim();
+  return base ? base.charAt(0).toUpperCase() + base.slice(1) : 'Attachment';
+}
+
+/** What an annex file holds, from its first bytes (not its name). */
+export function annexFileKind(bytes: Uint8Array): 'pdf' | 'png' | 'jpg' | null {
+  if (bytes[0] === 0x25 && bytes[1] === 0x50 && bytes[2] === 0x44 && bytes[3] === 0x46) return 'pdf'; // %PDF
+  if (bytes[0] === 0x89 && bytes[1] === 0x50 && bytes[2] === 0x4e && bytes[3] === 0x47) return 'png';
+  if (bytes[0] === 0xff && bytes[1] === 0xd8) return 'jpg';
+  return null;
+}

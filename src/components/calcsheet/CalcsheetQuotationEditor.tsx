@@ -29,13 +29,19 @@ import {
   componentSellingUnit, lineGeneralTotal, manpowerCost, manpowerTotalCost, manpowerDailyRate,
   formatDiscountPct, discountPctFromAmount, discountPctFromTargetNet,
 } from '../../utils/calcsheet/calc';
-import { BUDGETARY_PARAGRAPH, DEFAULT_COVER_LETTER_BODY, defaultCoverLetterSubject } from '../../utils/calcsheet/coverLetter';
+import {
+  ANNEX_ACCEPT, ANNEX_MAX_BYTES, BUDGETARY_PARAGRAPH, DEFAULT_COVER_LETTER_BODY, annexListLines, defaultAnnexTitle, defaultCoverLetterSubject,
+} from '../../utils/calcsheet/coverLetter';
+import UploadFileIcon from '@mui/icons-material/UploadFile';
+import ArrowUpwardIcon from '@mui/icons-material/ArrowUpward';
+import ArrowDownwardIcon from '@mui/icons-material/ArrowDownward';
+import OpenInNewIcon from '@mui/icons-material/OpenInNew';
 import { ISSUER_NAMES, DEFAULT_SCOPE_OF_WORK, defaultBasisOfProposal, defaultDeliveryText, defaultTaxStatusTerm, DEFAULT_WARRANTY_EXCLUSION, deliveryLeadSentence, deliveryLeadTimeMissing } from '../../utils/calcsheet/defaultTerms';
 import { quotationRefNo } from '../../utils/calcsheet/codes';
 import { sanitizeNumericText, parseLenientFloat, parseLenientInt } from '../../utils/calcsheet/numberInput';
 import { FloatingTotalsWidget } from './FloatingTotalsWidget';
 import type {
-  ComponentLine, GeneralReqLine, HistoricalPriceSource, ManpowerEntry, Quotation, QuotationVersion, SalesContact, ServiceLine,
+  ComponentLine, GeneralReqLine, HistoricalPriceSource, ManpowerEntry, Quotation, QuotationVersion, SalesContact, ServiceLine, QuotationAnnex,
 } from '../../types/Quotation';
 import { EditableTable } from './EditableTable';
 import type { Column, ContextMenuItem } from './EditableTable';
@@ -53,7 +59,7 @@ import InternalTextWarning from './InternalTextWarning';
 import { useOneDriveAuth } from '../../contexts/OneDriveAuthContext';
 import { useAuth } from '../../contexts/AuthContext';
 import { isCorporateOneDriveConfigured } from '../../config/onedriveConfig';
-import { resolveCorporateDriveId, uploadFileToFolderById } from '../../services/onedriveFolderService';
+import { fetchDriveItemBlob, getOrCreateChildFolderById, resolveCorporateDriveId, sanitizeForOneDrive, uploadFileToFolderById } from '../../services/onedriveFolderService';
 import ProductPickerDialog from '../pricelists/ProductPickerDialog';
 import InstallationWorkDialog from './InstallationWorkDialog';
 import { INSTALLATION_HEADER, withInstallationRows, withSectionRows } from '../../utils/calcsheet/installationMaterials';
@@ -548,6 +554,9 @@ export default function QuotationEditor() {
   const { isAuthenticated: oneDriveSignedIn, getAccessToken: getOneDriveToken } = useOneDriveAuth();
   const { user: currentUser } = useAuth();
   const [toast, setToast] = useState<{ msg: string; sev: 'success' | 'warning' | 'info' } | null>(null);
+  // Cover-letter annex upload (handlers further down, after the loading guard).
+  const annexInputRef = useRef<HTMLInputElement | null>(null);
+  const [annexUploading, setAnnexUploading] = useState(false);
   const effectiveSalesContacts = useMemo<SalesContact[]>(() => {
     const userName = (currentUser?.full_name?.trim() || currentUser?.username || currentUser?.email || '').trim();
     const userPosition = (currentUser?.designation || '').trim();
@@ -653,6 +662,55 @@ export default function QuotationEditor() {
       const blank = typeof value === 'string' && !value.trim();
       return { ...d, coverLetter: { ...(d.coverLetter ?? {}), [key]: blank ? undefined : value } };
     });
+  };
+
+  // Cover-letter annexes: files go to the project's OneDrive "Annexes" folder
+  // straight away; the quotation keeps only the references (saved with Save).
+  const setAnnexes = (update: (list: QuotationAnnex[]) => QuotationAnnex[]) => {
+    if (inputsLocked) return;
+    setDraft((d) => {
+      if (!d) return d;
+      const next = update([...(d.coverLetter?.annexes ?? [])]);
+      return { ...d, coverLetter: { ...(d.coverLetter ?? {}), annexes: next.length ? next : undefined } };
+    });
+  };
+  const uploadAnnexes = async (files: FileList | null) => {
+    if (!files || !files.length || inputsLocked) return;
+    const folderId = (project?.status === 'won' && project?.executionFolderId) ? project.executionFolderId : project?.proposalFolderId;
+    if (!folderId) {
+      setToast({ msg: "Link this project's OneDrive folder first (on the project page), then upload the annex.", sev: 'warning' });
+      return;
+    }
+    const tooBig = Array.from(files).find((f) => f.size > ANNEX_MAX_BYTES);
+    if (tooBig) {
+      setToast({ msg: `"${tooBig.name}" is over ${Math.round(ANNEX_MAX_BYTES / 1024 / 1024)} MB. Compress it or split it, then try again.`, sev: 'warning' });
+      return;
+    }
+    setAnnexUploading(true);
+    try {
+      const annexFolder = await getOrCreateChildFolderById('', '', folderId, 'Annexes');
+      const added: QuotationAnnex[] = [];
+      for (const file of Array.from(files)) {
+        const dot = file.name.lastIndexOf('.');
+        const base = sanitizeForOneDrive(dot > 0 ? file.name.slice(0, dot) : file.name) || 'Annex';
+        const ext = dot > 0 ? file.name.slice(dot).toLowerCase() : '';
+        // A timestamp keeps two uploads with the same name (another revision,
+        // another quotation) from overwriting each other in the folder.
+        const stamp = new Date().toISOString().slice(0, 19).replace(/[-:]/g, '').replace('T', '-');
+        const ref = await uploadFileToFolderById('', '', annexFolder.id, `${base} ${stamp}${ext}`, file);
+        added.push({
+          id: `annex-${Date.now()}-${added.length}`, title: defaultAnnexTitle(file.name), fileName: file.name,
+          driveItemId: ref.id, webUrl: ref.webUrl || undefined, size: file.size,
+        });
+      }
+      setAnnexes((list) => [...list, ...added]);
+      setToast({ msg: `Uploaded ${added.length === 1 ? `"${added[0].fileName}"` : `${added.length} files`} to OneDrive. Save to keep ${added.length === 1 ? 'it' : 'them'} on this quotation.`, sev: 'success' });
+    } catch (err) {
+      setToast({ msg: `Annex upload failed: ${err instanceof Error ? err.message : String(err)}`, sev: 'warning' });
+    } finally {
+      setAnnexUploading(false);
+      if (annexInputRef.current) annexInputRef.current.value = '';
+    }
   };
 
   const setProductContingency = (value: number) => {
@@ -1416,7 +1474,8 @@ export default function QuotationEditor() {
   const exportPdf = async (layout: QuotationPdfLayout = 'standard') => {
     try {
       const { blob, filename } = await exportQuotationPdf(
-        quotation, project, recipient ?? null, customer ?? null, effectiveSalesContacts, { layout },
+        quotation, project, recipient ?? null, customer ?? null, effectiveSalesContacts,
+        { layout, loadAnnex: (a) => fetchDriveItemBlob('', '', a.driveItemId) },
       );
 
       // Use whichever folder is current. After promotion to 'won', the move
@@ -1864,8 +1923,8 @@ export default function QuotationEditor() {
         </Box>
       </Paper>
 
-      {/* Cover letter (IOCT only) — optional page 1 of the PDF */}
-      {!isLegacy && quotation.kind === 'IOCT' && (() => {
+      {/* Cover letter (IOCT and ACTI) — optional page 1 of the PDF */}
+      {!isLegacy && (() => {
         const cl = quotation.coverLetter ?? {};
         const authName = (quotation.authorizedBy || '').trim();
         const authDiffers = !!authName && authName.toLowerCase() !== (quotation.preparedBy || '').trim().toLowerCase();
@@ -1920,6 +1979,63 @@ export default function QuotationEditor() {
                         ? `Printed after "Dear …,". A blank line starts a new paragraph. Budgetary offer adds: "${BUDGETARY_PARAGRAPH}"`
                         : 'Printed after "Dear …,". A blank line starts a new paragraph. Clear it to go back to the default.'}
                     />
+                    {(() => {
+                      const annexes = cl.annexes ?? [];
+                      const labels = annexListLines(cl.body ?? DEFAULT_COVER_LETTER_BODY, annexes.map((a) => a.title));
+                      const move = (i: number, by: number) => setAnnexes((list) => {
+                        const j = i + by;
+                        if (j < 0 || j >= list.length) return list;
+                        [list[i], list[j]] = [list[j], list[i]];
+                        return list;
+                      });
+                      return (
+                        <Box>
+                          <Typography variant="body2" sx={{ fontWeight: 600 }}>Annexes</Typography>
+                          <Typography variant="caption" color="text.secondary" component="div" sx={{ mb: 1 }}>
+                            Extra documents such as a system architecture or Gantt chart (PDF, PNG or JPG, up to {Math.round(ANNEX_MAX_BYTES / 1024 / 1024)} MB each).
+                            They are listed in the letter after Annex B and added to the end of the PDF, in this order. Files are stored in the project's OneDrive folder under "Annexes".
+                          </Typography>
+                          <Stack spacing={1}>
+                            {annexes.map((a, i) => (
+                              <Stack key={a.id} direction="row" alignItems="center" flexWrap="wrap" useFlexGap columnGap={1} rowGap={0.5}
+                                sx={{ p: 1, border: '1px solid', borderColor: 'divider', borderRadius: 1 }}>
+                                <Chip label={labels[i]?.label ?? 'Annex'} size="small" sx={{ fontWeight: 600 }} />
+                                <TextField
+                                  size="small"
+                                  label="Title in the letter"
+                                  value={a.title}
+                                  disabled={inputsLocked}
+                                  onChange={(e) => { const v = e.target.value; setAnnexes((list) => list.map((x) => (x.id === a.id ? { ...x, title: v } : x))); }}
+                                  sx={{ flex: 1, minWidth: { xs: '100%', sm: 240 } }}
+                                />
+                                <Typography variant="caption" color="text.secondary" noWrap sx={{ maxWidth: { xs: '100%', sm: 220 } }} title={a.fileName}>
+                                  {a.fileName}{a.size ? ` · ${a.size < 1024 * 1024 ? `${Math.max(1, Math.round(a.size / 1024))} KB` : `${(a.size / 1024 / 1024).toFixed(1)} MB`}` : ''}
+                                </Typography>
+                                <Box sx={{ ml: 'auto', display: 'flex' }}>
+                                  {a.webUrl && (
+                                    <Tooltip title="Open in OneDrive"><IconButton size="small" component="a" href={a.webUrl} target="_blank" rel="noopener noreferrer" aria-label={`Open ${a.fileName} in OneDrive`}><OpenInNewIcon fontSize="small" /></IconButton></Tooltip>
+                                  )}
+                                  <Tooltip title="Move up"><span><IconButton size="small" aria-label="Move annex up" disabled={inputsLocked || i === 0} onClick={() => move(i, -1)}><ArrowUpwardIcon fontSize="small" /></IconButton></span></Tooltip>
+                                  <Tooltip title="Move down"><span><IconButton size="small" aria-label="Move annex down" disabled={inputsLocked || i === annexes.length - 1} onClick={() => move(i, 1)}><ArrowDownwardIcon fontSize="small" /></IconButton></span></Tooltip>
+                                  <Tooltip title="Remove from this quotation (the file stays in OneDrive)"><span><IconButton size="small" aria-label={`Remove ${a.fileName}`} disabled={inputsLocked} onClick={() => setAnnexes((list) => list.filter((x) => x.id !== a.id))}><DeleteIcon fontSize="small" /></IconButton></span></Tooltip>
+                                </Box>
+                              </Stack>
+                            ))}
+                          </Stack>
+                          <input ref={annexInputRef} type="file" accept={ANNEX_ACCEPT} multiple hidden onChange={(e) => { void uploadAnnexes(e.target.files); }} />
+                          <Button
+                            size="small"
+                            variant="outlined"
+                            sx={{ mt: 1 }}
+                            startIcon={annexUploading ? <CircularProgress size={14} /> : <UploadFileIcon />}
+                            disabled={inputsLocked || annexUploading}
+                            onClick={() => annexInputRef.current?.click()}
+                          >
+                            {annexUploading ? 'Uploading…' : 'Upload annex'}
+                          </Button>
+                        </Box>
+                      );
+                    })()}
                   </>
                 )}
               </Stack>

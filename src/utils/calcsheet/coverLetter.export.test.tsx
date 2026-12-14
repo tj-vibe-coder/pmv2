@@ -66,8 +66,9 @@ it('prints the cover letter in front of the quotation', async () => {
   expect(text).toContain('Attn. Juan Santos');
   expect(text).toContain('Valid until13 January 2027');
   expect(text).toContain('Proposal for Demo line PLC upgrade');
-  expect(text).toContain('Dear Sir Juan,');
-  expect(text).toContain('(i) Annex A: Price Schedule');
+  expect(text).toContain('Dear Mr. Santos,');
+  expect(text).toContain('“Empowering industries with intelligent control solutions.”');
+  expect(text).toContain('(i)Annex A: Price Schedule');
   expect(text).toContain('Mobile0917 111 1111');
   expect(text).not.toContain(BUDGETARY_PARAGRAPH);
   expect(text).not.toContain('Pedro Cruz');
@@ -80,6 +81,7 @@ it('adds the budgetary subject and paragraph, and the Authorized by signature', 
   expect(text).toContain('Budgetary offer: Demo line PLC upgrade');
   expect(text).toContain(BUDGETARY_PARAGRAPH);
   expect(text).toContain('Pedro CruzGeneral Manager');
+  expect(text).toContain('Maria ReyesSales Engineer');
 });
 
 it('uses the typed subject and letter text', async () => {
@@ -89,9 +91,20 @@ it('uses the typed subject and letter text', async () => {
   expect(text).not.toContain('Annex A');
 });
 
-it('prints no letter when it is off, or on an ACTI quotation', async () => {
+it('prints no letter when it is off', async () => {
   expect(await pdfText(quotation({}))).not.toContain('Yours sincerely,');
-  expect(await pdfText(quotation({ kind: 'ACTI', coverLetter: { enabled: true } }))).not.toContain('Yours sincerely,');
+});
+
+it('prints an ACTI letter on the ACTI letterhead, without the IOCT tagline', async () => {
+  const text = await pdfText(quotation({ kind: 'ACTI', coverLetter: { enabled: true } }));
+  const letter = text.slice(0, text.indexOf('Yours sincerely,'));
+  expect(letter).toContain('Advance Controle Technologie Inc.');
+  expect(letter).toContain('Dear Mr. Santos,');
+  expect(letter).toContain('(ii)Annex B: Scope of Work, Terms and Conditions');
+  expect(text).toContain('For Advance Controle Technologie Inc.');
+  expect(text).not.toContain('Empowering industries');
+  expect(text).not.toContain('IO Control Technologie');
+  expect(text.indexOf('Programming and testing')).toBeGreaterThan(text.indexOf('Yours sincerely,'));
 });
 
 it('works out the defaults', () => {
@@ -99,4 +112,66 @@ it('works out the defaults', () => {
   expect(defaultCoverLetterSubject('', true)).toBe('Budgetary offer');
   expect(coverLetterValidUntil(new Date('2026-12-14T00:00:00'), 30).toDateString()).toBe(new Date('2027-01-13T00:00:00').toDateString());
   expect(coverLetterParagraphs('a\nb\n\n\nc  \n')).toEqual([['a', 'b'], ['c']]);
+});
+
+describe('uploaded annexes', () => {
+  const { PDFDocument } = jest.requireActual('pdf-lib');
+  // 1x1 PNG.
+  const PNG = Uint8Array.from(atob('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg=='), (c) => c.charCodeAt(0));
+  const asBlob = (bytes: Uint8Array) => ({ arrayBuffer: async () => bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength) }) as unknown as Blob;
+  const twoPagePdf = async () => {
+    const d = await PDFDocument.create();
+    d.addPage(); d.addPage();
+    return new Uint8Array(await d.save());
+  };
+  // jsdom's Blob has no arrayBuffer(); read it with FileReader.
+  const pageCount = async (blob: Blob) => {
+    const buf = await new Promise<ArrayBuffer>((resolve) => {
+      const r = new FileReader();
+      r.onload = () => resolve(r.result as ArrayBuffer);
+      r.readAsArrayBuffer(blob);
+    });
+    return (await PDFDocument.load(buf)).getPageCount();
+  };
+  const annexes = [
+    { id: 'a1', title: 'System architecture', fileName: 'architecture.pdf', driveItemId: 'd1' },
+    { id: 'a2', title: 'Gantt chart', fileName: 'gantt.png', driveItemId: 'd2' },
+  ];
+
+  it('lists them after Annex B and adds their pages after the quotation, in order', async () => {
+    const pdfBytes = await twoPagePdf();
+    const files: Record<string, Uint8Array> = { d1: pdfBytes, d2: PNG };
+    const loaded: string[] = [];
+    const q = quotation({ coverLetter: { enabled: true, annexes } });
+    const { blob } = await exportQuotationPdf(q, project, recipient, null, salesContacts, {
+      save: false, loadAnnex: async (a) => { loaded.push(a.driveItemId); return asBlob(files[a.driveItemId]); },
+    });
+    const text = render(<>{mockCaptured.element}</>).container.textContent ?? '';
+    expect(text).toContain('(ii)Annex B: Scope of Work, Terms and Conditions(iii)Annex C: System architecture(iv)Annex D: Gantt chart');
+    expect(loaded).toEqual(['d1', 'd2']);
+    // 1 rendered page (the test double) + 2 PDF pages + 1 page for the picture.
+    expect(await pageCount(blob)).toBe(4);
+  });
+
+  it('stops the export when an annex cannot be fetched', async () => {
+    const q = quotation({ coverLetter: { enabled: true, annexes } });
+    await expect(exportQuotationPdf(q, project, recipient, null, salesContacts, {
+      save: false, loadAnnex: async () => { throw new Error('404'); },
+    })).rejects.toThrow('Annex C (architecture.pdf) could not be downloaded from OneDrive: 404');
+  });
+
+  it('rejects a file that is not a PDF or picture', async () => {
+    const q = quotation({ coverLetter: { enabled: true, annexes: [annexes[0]] } });
+    await expect(exportQuotationPdf(q, project, recipient, null, salesContacts, {
+      save: false, loadAnnex: async () => asBlob(new TextEncoder().encode('hello')),
+    })).rejects.toThrow('Annex C (architecture.pdf) is not a PDF, PNG or JPG file');
+  });
+
+  it('leaves annexes out when the cover letter is off', async () => {
+    const loadAnnex = jest.fn();
+    const q = quotation({ coverLetter: { enabled: false, annexes } });
+    const { blob } = await exportQuotationPdf(q, project, recipient, null, salesContacts, { save: false, loadAnnex });
+    expect(loadAnnex).not.toHaveBeenCalled();
+    expect(await pageCount(blob)).toBe(1);
+  });
 });

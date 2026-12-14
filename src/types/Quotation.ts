@@ -288,6 +288,23 @@ export interface QuotationCoverLetter {
   body?: string;
   /** Second signature beside "Prepared by": the quotation's `authorizedBy`. */
   showAuthorizedBy?: boolean;
+  /** Extra documents (system architecture, Gantt chart …) uploaded to the
+   * project's OneDrive "Annexes" folder. Listed in the letter after the
+   * existing annex lines and appended to the exported PDF, in this order. */
+  annexes?: QuotationAnnex[];
+}
+
+/** An uploaded cover-letter annex. The file lives in OneDrive; only this
+ * reference is stored on the quotation. */
+export interface QuotationAnnex {
+  id: string;
+  /** Printed in the letter: "(iii) Annex C: {title}". */
+  title: string;
+  /** Original file name, for display. */
+  fileName: string;
+  driveItemId: string;
+  webUrl?: string;
+  size?: number;
 }
 
 export interface Quotation {
@@ -385,7 +402,7 @@ export interface Quotation {
   /** Suppresses component part numbers from the customer-facing PDF only. */
   hidePartNumbersInPdf?: boolean;
   pageBreakBeforeTerms?: boolean;
-  /** IOCT only — see QuotationCoverLetter. */
+  /** Optional cover letter (IOCT and ACTI) — see QuotationCoverLetter. */
   coverLetter?: QuotationCoverLetter;
   formulaVersion?: FormulaVersion;
   generalReqContingencyMode?: 'standard' | 'baked';

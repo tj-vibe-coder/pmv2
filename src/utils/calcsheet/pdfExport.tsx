@@ -1,8 +1,9 @@
 import { Document, Page, Text, View, Image, StyleSheet, Font, pdf } from '@react-pdf/renderer';
 import { saveAs } from 'file-saver';
 import { format } from 'date-fns';
-import { PDFDocument, StandardFonts, rgb } from 'pdf-lib';
-import type { Client, ComponentLine, Project, QuotationKind, Quotation, SalesContact } from '../../types/Quotation';
+import { PDFDocument, StandardFonts, rgb, type PDFFont } from 'pdf-lib';
+import fontkit from '@pdf-lib/fontkit';
+import type { Client, ComponentLine, Project, QuotationAnnex, QuotationKind, Quotation, SalesContact } from '../../types/Quotation';
 import { resolveContact } from '../../types/Client';
 import {
   computeTotals, lineGeneralTotal, componentLineTotal, componentSellingUnit, serviceLineAmount, PHP, NUM,
@@ -14,7 +15,8 @@ import { quotationPdfScale, COMPACT_FIT_SCALES, type QuotationPdfLayout } from '
 import { subheaderBefore } from './subheaders';
 import { componentExportDetails } from './componentExportDetails';
 import {
-  BUDGETARY_PARAGRAPH, DEFAULT_COVER_LETTER_BODY, coverLetterParagraphs, coverLetterValidUntil, defaultCoverLetterSubject,
+  BUDGETARY_PARAGRAPH, DEFAULT_COVER_LETTER_BODY, annexFileKind, annexListLines, coverLetterBodyWithAnnexes,
+  coverLetterParagraphs, coverLetterValidUntil, defaultCoverLetterSubject,
 } from './coverLetter';
 
 // Keep words whole — react-pdf hyphenates by default ("trans-port"), which
@@ -27,9 +29,47 @@ function disableHyphenation() {
   hyphenationDisabled = true;
 }
 
+// ─── Font ────────────────────────────────────────────────────────────────────
+// Quotations print in Source Sans 3 (Adobe, SIL Open Font License — licence in
+// public/fonts/source-sans-3/LICENSE.md). The TTFs are served from /fonts and
+// react-pdf embeds only the letters used. 600 resolves to Bold.
+export const PDF_FONT = 'Source Sans 3';
+const FONT_DIR = '/fonts/source-sans-3/';
+function fontUrl(file: string): string {
+  return typeof window !== 'undefined' ? `${window.location.origin}${FONT_DIR}${file}` : `${FONT_DIR}${file}`;
+}
+let fontsRegistered = false;
+function registerPdfFonts() {
+  if (fontsRegistered) return;
+  Font?.register?.({
+    family: PDF_FONT,
+    fonts: [
+      { src: fontUrl('SourceSans3-Regular.ttf'), fontWeight: 400 },
+      { src: fontUrl('SourceSans3-Bold.ttf'), fontWeight: 700 },
+      { src: fontUrl('SourceSans3-It.ttf'), fontWeight: 400, fontStyle: 'italic' },
+      { src: fontUrl('SourceSans3-BoldIt.ttf'), fontWeight: 700, fontStyle: 'italic' },
+    ],
+  });
+  fontsRegistered = true;
+}
+
+// "Page N" is stamped after rendering (pdf-lib); use the same font there.
+// Falls back to Helvetica if the font file can't be fetched (e.g. in tests).
+async function embedStampFont(pdfDoc: PDFDocument): Promise<PDFFont> {
+  try {
+    const res = await fetch(fontUrl('SourceSans3-Regular.ttf'));
+    if (!res.ok) throw new Error(`HTTP ${res.status}`);
+    pdfDoc.registerFontkit(fontkit);
+    return await pdfDoc.embedFont(await res.arrayBuffer(), { subset: true });
+  } catch {
+    return pdfDoc.embedFont(StandardFonts.Helvetica);
+  }
+}
+
 // Section titles carry minPresenceAhead={70} and table header rows {40}, so a
 // title + column header never sit alone at the bottom of a page — they move to
-// the next page with at least the first item row.
+// the next page with at least the first item row. Terms sub-headings carry
+// {28}, so "Delivery" etc. never end a page without their first lines.
 
 // ─── Branding ────────────────────────────────────────────────────────────────
 const PRIMARY = '#2c5aa0';
@@ -133,27 +173,29 @@ function groupedLotDisplayIndex(rowCount: number): number {
   return Math.max(0, Math.floor((rowCount - 1) / 2));
 }
 
-// Helvetica (regular) advance widths, 1/1000 em — enough to measure the ref
-// no. / date / validity strings so the plain-format title can be sized to span
-// exactly from the start of "Ref No." to the end of the longest value.
-const HELV_UPPER = [667, 667, 722, 722, 667, 611, 778, 722, 278, 500, 667, 556, 833, 722, 778, 667, 778, 722, 667, 611, 722, 667, 944, 667, 667, 611];
-const HELV_LOWER = [556, 556, 500, 556, 556, 278, 556, 556, 222, 222, 500, 222, 833, 556, 556, 556, 556, 333, 500, 278, 556, 500, 722, 500, 500, 500];
-function helveticaWidth(text: string, size: number): number {
+// Source Sans 3 Regular advance widths, 1/1000 em (read from the TTF) — enough
+// to measure the ref no. / date / validity strings so the plain-format title
+// can be sized to span exactly from the start of "Ref No." to the end of the
+// longest value.
+const FONT_UPPER = [544, 588, 571, 615, 527, 494, 617, 652, 263, 480, 579, 486, 727, 647, 664, 566, 664, 569, 534, 536, 645, 515, 786, 513, 476, 539];
+const FONT_LOWER = [504, 553, 456, 555, 496, 292, 504, 544, 246, 247, 495, 255, 829, 547, 542, 555, 555, 347, 419, 338, 544, 467, 719, 446, 467, 425];
+function pdfTextWidth(text: string, size: number): number {
   let units = 0;
   for (const ch of text) {
     const c = ch.charCodeAt(0);
-    if (c >= 65 && c <= 90) units += HELV_UPPER[c - 65];
-    else if (c >= 97 && c <= 122) units += HELV_LOWER[c - 97];
-    else if (c >= 48 && c <= 57) units += 556;
-    else if (ch === '-') units += 333;
-    else if (ch === ' ' || ch === '.' || ch === ',') units += 278;
-    else if (ch === '/') units += 278;
-    else units += 556;
+    if (c >= 65 && c <= 90) units += FONT_UPPER[c - 65];
+    else if (c >= 97 && c <= 122) units += FONT_LOWER[c - 97];
+    else if (c >= 48 && c <= 57) units += 497;
+    else if (ch === '-') units += 311;
+    else if (ch === ' ') units += 200;
+    else if (ch === '.' || ch === ',' || ch === ':') units += 249;
+    else if (ch === '/') units += 350;
+    else units += 500;
   }
   return (units / 1000) * size;
 }
-// "QUOTATION" in Helvetica-Bold is exactly 6.000 em wide.
-const QUOTATION_BOLD_EM = 6.0;
+// "QUOTATION" in Source Sans 3 Bold is 5.368 em wide.
+const QUOTATION_BOLD_EM = 5.368;
 
 function quotationDate(value: string | undefined): Date {
   const dateOnly = (value || format(new Date(), 'yyyy-MM-dd')).slice(0, 10);
@@ -174,7 +216,7 @@ function buildStyles(scale: number, plain = false) {
   const base = {
     page: {
       paddingTop: s(36), paddingBottom: s(50), paddingHorizontal: s(36),
-      fontSize: s(9), fontFamily: 'Helvetica', color: TEXT, lineHeight: 1.3,
+      fontSize: s(9), fontFamily: PDF_FONT, color: TEXT, lineHeight: 1.3,
     },
 
     // Header
@@ -223,8 +265,8 @@ function buildStyles(scale: number, plain = false) {
     trHeader: {
       flexDirection: 'row',
       backgroundColor: SECTION_BG,
-      borderTop: `0.5px solid ${BORDER}`,
-      borderBottom: `0.5px solid ${BORDER}`,
+      borderTop: `0.5pt solid ${BORDER}`,
+      borderBottom: `0.5pt solid ${BORDER}`,
       padding: `${s(3)} ${s(8)}`,
     },
     cHeaderLabel: { fontSize: s(8.5), fontWeight: 700, textTransform: 'uppercase', letterSpacing: 0.3, color: PRIMARY },
@@ -233,7 +275,7 @@ function buildStyles(scale: number, plain = false) {
     trChildHeader: {
       flexDirection: 'row',
       backgroundColor: SECTION_BG,
-      borderBottom: `0.5px solid ${BORDER}`,
+      borderBottom: `0.5pt solid ${BORDER}`,
       padding: `${s(2.5)} ${s(8)}`,
       paddingLeft: s(20),
     },
@@ -243,7 +285,7 @@ function buildStyles(scale: number, plain = false) {
     tableWrap: {},
     th: {
       flexDirection: 'row', backgroundColor: SECTION_BG,
-      borderBottom: `0.5px solid ${BORDER}`,
+      borderBottom: `0.5pt solid ${BORDER}`,
       fontWeight: 700, fontSize: s(8.5),
     },
     tr: {
@@ -261,7 +303,7 @@ function buildStyles(scale: number, plain = false) {
       justifyContent: 'flex-end',
       padding: `${s(3)} ${s(6)}`, fontSize: s(8.5),
       backgroundColor: SECTION_BG,
-      borderTop: `0.5px solid ${BORDER}`,
+      borderTop: `0.5pt solid ${BORDER}`,
     },
 
     cItem: { width: '10%', paddingLeft: s(4), paddingVertical: s(2) },
@@ -278,7 +320,7 @@ function buildStyles(scale: number, plain = false) {
     sumWrap: {},
     sumTh: {
       flexDirection: 'row', backgroundColor: SECTION_BG, color: TEXT,
-      borderBottom: `0.5px solid ${BORDER}`,
+      borderBottom: `0.5pt solid ${BORDER}`,
       fontWeight: 700, fontSize: s(9),
     },
     sumRow: {
@@ -293,7 +335,7 @@ function buildStyles(scale: number, plain = false) {
       flexDirection: 'row', justifyContent: 'flex-end', padding: `${s(3)} ${s(6)}`, fontSize: s(9.5),
     },
     sumTotalRow: {
-      borderTop: `0.5px solid ${BORDER}`,
+      borderTop: `0.5pt solid ${BORDER}`,
     },
     sumFooterLabel: { fontWeight: 700, marginRight: s(16) },
     sumFooterValue: { fontWeight: 700, width: '20%', textAlign: 'right' },
@@ -318,7 +360,7 @@ function buildStyles(scale: number, plain = false) {
     // Footer
     footerRule: {
       position: 'absolute', bottom: 40, left: 36, right: 36,
-      borderTop: `0.75px solid ${BORDER}`,
+      borderTop: `0.5pt solid ${BORDER}`,
     },
     footerLeft: {
       position: 'absolute', bottom: 27, left: 36, width: 210,
@@ -352,8 +394,11 @@ function buildStyles(scale: number, plain = false) {
   const BOX = '#808080';
   // Column divider on each cell. Rows overlap by ROW_OVERLAP so the per-row
   // segments run into each other — butt-ended segments that merely touch show
-  // hairline seams in PDF viewers.
-  const colRule = `0.75px solid ${BOX}`;
+  // hairline seams in PDF viewers. Widths must be in pt: react-pdf rounds a
+  // px border to a whole number (the old "0.75px" printed at 1 pt, and
+  // anything under 0.5px vanishes). 0.5 pt = half the old line (TJ, 2026-12-14).
+  const LINE_W = 0.5;
+  const colRule = `${LINE_W}pt solid ${BOX}`;
   const ROW_OVERLAP = 0.6;
   const HEAD_BG = '#d9d9d9';
   const sectionTitle = {
@@ -472,41 +517,73 @@ function ComponentDesc({ l, styles, hidePartNumbers }: { l: ComponentLine; style
 }
 
 
-// ─── Cover letter (optional page 1, IOCT only) ──────────────────────────────
+// ─── Cover letter (optional page 1, IOCT and ACTI) ─────────────────────────
 // A letter in front of the quotation: letterhead, the quote's reference block
 // (client on the left, our contact + quote no. / date / valid until on the
 // right), subject, salutation, the letter text, and signatures. Fixed sizes —
 // it never shrinks with the compact layout. See Quotation.coverLetter.
+// Cover letter rules: same fine 0.5 pt line as the quotation tables (pt, not
+// px — react-pdf rounds px borders to whole numbers).
+const COVER_RULE = '0.5pt solid #808080';
 const coverStyles = StyleSheet.create({
-  page: { paddingTop: 36, paddingBottom: 50, paddingHorizontal: 36, fontSize: 9.5, fontFamily: 'Helvetica', color: TEXT, lineHeight: 1.35 },
-  logo: { width: 46, height: 28.3, objectFit: 'contain', marginBottom: 3 },
-  brandName: { fontSize: 9, fontWeight: 700 },
-  brandLine: { fontSize: 9 },
-  title: { fontSize: 12, fontWeight: 700, marginTop: 16, paddingBottom: 3, borderBottom: '0.75px solid #808080', marginBottom: 10 },
-  refRow: { flexDirection: 'row', justifyContent: 'space-between' },
-  left: { width: '50%' },
-  right: { width: '46%' },
+  page: { paddingTop: 30, paddingBottom: 92, paddingHorizontal: 42, fontSize: 9.5, fontFamily: PDF_FONT, color: TEXT, lineHeight: 1.35 },
+  // Full logo (mark + "IO Control Technologie OPC"), 1024×699.
+  logo: { width: 96, height: 65.5, objectFit: 'contain' },
+  // ACTI's mark (729×450) has no company name, so the name prints under it.
+  logoActi: { width: 76, height: 47, objectFit: 'contain' },
+  logoName: { fontSize: 10.5, fontWeight: 700, marginTop: 5 },
+  title: { fontSize: 11.5, fontWeight: 700, marginTop: 22, paddingBottom: 3, borderBottom: COVER_RULE, marginBottom: 2 },
+  refRow: { flexDirection: 'row', justifyContent: 'space-between', paddingBottom: 6, borderBottom: COVER_RULE },
+  left: { width: '52%', paddingTop: 2 },
+  right: { width: '44%', paddingTop: 2 },
   bold: { fontWeight: 700 },
-  gap: { marginTop: 8 },
-  kv: { flexDirection: 'row', marginBottom: 1 },
-  k: { width: 62, color: TEXT_LIGHT },
+  gap: { marginTop: 10 },
+  kv: { flexDirection: 'row' },
+  k: { width: 66 },
   v: { flex: 1 },
   email: { color: EMAIL_BLUE },
-  subject: { fontWeight: 700, marginTop: 18 },
-  salutation: { marginTop: 12, marginBottom: 8 },
-  para: { marginBottom: 8 },
-  closing: { marginTop: 4 },
-  sigRow: { flexDirection: 'row', marginTop: 44, gap: 32 },
-  sigBlock: { width: '42%' },
-  sigLine: { borderTop: '0.75px solid #222', width: '85%', marginBottom: 3 },
-  footerLeft: { position: 'absolute', bottom: 27, left: 36, width: 210, fontSize: 8.5, color: TEXT, textAlign: 'left' },
+  tagline: { fontWeight: 700, textAlign: 'center', marginTop: 16, marginBottom: 14 },
+  subject: { fontWeight: 700, marginBottom: 12 },
+  salutation: { marginBottom: 10 },
+  para: { marginBottom: 9 },
+  firstLine: { textIndent: 36 },
+  annexRow: { flexDirection: 'row', paddingLeft: 30 },
+  annexMark: { width: 44 },
+  annexText: { flex: 1 },
+  closing: { marginTop: 6 },
+  sigRow: { flexDirection: 'row', marginTop: 42 },
+  sigBlock: { width: '50%' },
+  footer: { position: 'absolute', bottom: 28, left: 42, width: 440, fontSize: 7.5, color: TEXT, lineHeight: 1.3 },
+  footerName: { fontWeight: 700 },
 });
 
-function CoverLetterPage({ quotation, project, recipient, salesContacts, refNo, dateSent, logoUrl }: {
+// "Mr. Santos" / "Ms. Reyes" from the contact's gender and last name; the
+// full name when gender isn't set.
+function coverSalutationName(name: string | undefined, gender: string | undefined): string {
+  const parts = (name || '').trim().split(/\s+/).filter(Boolean);
+  if (!parts.length) return 'Sir/Madam';
+  const last = parts[parts.length - 1];
+  if (gender === 'M') return `Mr. ${last}`;
+  if (gender === 'F') return `Ms. ${last}`;
+  return parts.join(' ');
+}
+
+// Letter lines like "(i) Annex A: Price Schedule" print as an indented list.
+const ANNEX_LINE = /^\(([ivxlc]+|[a-z]|\d+)\)\s+(.*)$/i;
+
+/** IOCT's tagline (CLAUDE.md §1), centered under the reference block.
+ * IOCT letters only — it isn't ACTI's. */
+const COVER_TAGLINE = '“Empowering industries with intelligent control solutions.”';
+
+function CoverLetterPage({ quotation, project, recipient, salesContacts, refNo, dateSent }: {
   quotation: Quotation; project: Project; recipient: Client | null; salesContacts: SalesContact[];
-  refNo: string; dateSent: Date; logoUrl: string;
+  refNo: string; dateSent: Date;
 }) {
   const issuer = ISSUER_INFO[quotation.kind];
+  // IOCT: full logo with the company name. ACTI: its mark + the name as text.
+  const isIoct = quotation.kind === 'IOCT';
+  const logoPath = isIoct ? '/logo-ioct.png' : issuer.logo;
+  const logoUrl = typeof window !== 'undefined' ? `${window.location.origin}${logoPath}` : logoPath;
   const cl = quotation.coverLetter ?? {};
   const contact = resolveContact(recipient, quotation.contactId);
   const prepName = quotation.preparedBy || '';
@@ -516,30 +593,47 @@ function CoverLetterPage({ quotation, project, recipient, salesContacts, refNo, 
   const showAuth = !!cl.showAuthorizedBy && !!authName && authName.toLowerCase() !== prepName.trim().toLowerCase();
   const authTitle = lookupStaff(authName, salesContacts, quotation.kind)?.title || '';
   const subject = cl.subject?.trim() || defaultCoverLetterSubject(project.name, !!cl.budgetary);
-  const body = cl.body?.trim() ? cl.body : DEFAULT_COVER_LETTER_BODY;
+  const body = coverLetterBodyWithAnnexes(
+    cl.body?.trim() ? cl.body : DEFAULT_COVER_LETTER_BODY,
+    (cl.annexes ?? []).map((a) => a.title),
+  );
   const paragraphs = coverLetterParagraphs(body);
   const validUntil = coverLetterValidUntil(dateSent, quotation.validityDays);
-  const recipFirst = firstName(contact?.name);
   const kv = (k: string, v: string | undefined, email = false) => v ? (
     <View style={coverStyles.kv}>
       <Text style={coverStyles.k}>{k}</Text>
       <Text style={email ? [coverStyles.v, coverStyles.email] : coverStyles.v}>{v}</Text>
     </View>
   ) : null;
+  const line = (text: string, key: number, first: boolean) => {
+    const annex = text.match(ANNEX_LINE);
+    if (annex) {
+      return (
+        <View key={key} style={coverStyles.annexRow}>
+          <Text style={coverStyles.annexMark}>({annex[1]})</Text>
+          <Text style={coverStyles.annexText}>{annex[2]}</Text>
+        </View>
+      );
+    }
+    return <Text key={key} style={first ? coverStyles.firstLine : undefined}>{text}</Text>;
+  };
   return (
     <Page size="A4" style={coverStyles.page}>
-      <Text style={coverStyles.footerLeft} fixed>{issuer.name}</Text>
+      {/* Company details sit in the footer, as on a corporate letter. */}
+      <View style={coverStyles.footer} fixed>
+        <Text style={coverStyles.footerName}>{issuer.name}</Text>
+        <Text>{issuer.addressLines.join(' ')}</Text>
+        {issuer.tin && <Text>{issuer.tin}</Text>}
+      </View>
       {/* eslint-disable-next-line jsx-a11y/alt-text */}
-      <Image src={logoUrl} style={coverStyles.logo} />
-      <Text style={coverStyles.brandName}>{issuer.name}</Text>
-      {issuer.addressLines.map((line, i) => <Text key={i} style={coverStyles.brandLine}>{line}</Text>)}
-      {issuer.tin && <Text style={coverStyles.brandLine}>{issuer.tin}</Text>}
+      <Image src={logoUrl} style={isIoct ? coverStyles.logo : coverStyles.logoActi} />
+      {!isIoct && <Text style={coverStyles.logoName}>{issuer.name}</Text>}
 
       <Text style={coverStyles.title}>Quotation: {refNo}</Text>
       <View style={coverStyles.refRow}>
         <View style={coverStyles.left}>
           <Text style={coverStyles.bold}>{(recipient?.name ?? '—').toUpperCase()}</Text>
-          {recipient?.address && <Text>{recipient.address}</Text>}
+          {recipient?.address && <Text style={coverStyles.gap}>{recipient.address}</Text>}
           {contact?.name && (
             <View style={coverStyles.gap}>
               <Text>Attn. {contact.name}</Text>
@@ -560,13 +654,13 @@ function CoverLetterPage({ quotation, project, recipient, salesContacts, refNo, 
         </View>
       </View>
 
+      {isIoct ? <Text style={coverStyles.tagline}>{COVER_TAGLINE}</Text> : <View style={{ height: 18 }} />}
+
       <Text style={coverStyles.subject}>{subject}</Text>
-      <Text style={coverStyles.salutation}>
-        Dear {honorific(contact?.gender)}{recipFirst ? ` ${recipFirst}` : ''},
-      </Text>
+      <Text style={coverStyles.salutation}>Dear {coverSalutationName(contact?.name, contact?.gender)},</Text>
       {paragraphs.map((lines, i) => (
         <View key={i} style={coverStyles.para}>
-          {lines.map((line, j) => <Text key={j}>{line}</Text>)}
+          {lines.map((text, j) => line(text, j, i === 0 && j === 0))}
         </View>
       ))}
       {cl.budgetary && <Text style={coverStyles.para}>{BUDGETARY_PARAGRAPH}</Text>}
@@ -574,16 +668,15 @@ function CoverLetterPage({ quotation, project, recipient, salesContacts, refNo, 
       <View wrap={false}>
         <Text style={coverStyles.closing}>Yours sincerely,</Text>
         <Text>For {issuer.name}</Text>
+        {/* Room to sign above each name; no printed signature line. */}
         <View style={coverStyles.sigRow}>
           <View style={coverStyles.sigBlock}>
-            <View style={coverStyles.sigLine} />
-            <Text style={coverStyles.bold}>{prepName || issuer.name}</Text>
+            <Text>{prepName || issuer.name}</Text>
             {prepTitle && <Text>{prepTitle}</Text>}
           </View>
           {showAuth && (
             <View style={coverStyles.sigBlock}>
-              <View style={coverStyles.sigLine} />
-              <Text style={coverStyles.bold}>{authName}</Text>
+              <Text>{authName}</Text>
               {authTitle && <Text>{authTitle}</Text>}
             </View>
           )}
@@ -593,9 +686,63 @@ function CoverLetterPage({ quotation, project, recipient, salesContacts, refNo, 
   );
 }
 
-/** Whether this quotation prints a cover letter (IOCT only, switched on). */
+// A4 in points.
+const A4_W = 595.28;
+const A4_H = 841.89;
+
+async function appendAnnexes(
+  pdfDoc: PDFDocument, quotation: Quotation, captionFont: PDFFont,
+  loadAnnex: ((annex: QuotationAnnex) => Promise<Blob>) | undefined,
+): Promise<void> {
+  const annexes = quotation.coverLetter?.annexes ?? [];
+  if (!annexes.length) return;
+  const body = quotation.coverLetter?.body?.trim() ? quotation.coverLetter.body : DEFAULT_COVER_LETTER_BODY;
+  const labels = annexListLines(body, annexes.map((a) => a.title));
+  for (let i = 0; i < annexes.length; i++) {
+    const annex = annexes[i];
+    const name = `${labels[i].label} (${annex.fileName})`;
+    if (!loadAnnex) throw new Error(`${name} could not be loaded`);
+    let bytes: Uint8Array;
+    try {
+      bytes = new Uint8Array(await (await loadAnnex(annex)).arrayBuffer());
+    } catch (err) {
+      throw new Error(`${name} could not be downloaded from OneDrive: ${err instanceof Error ? err.message : String(err)}`);
+    }
+    const kind = annexFileKind(bytes);
+    if (kind === 'pdf') {
+      let src: PDFDocument;
+      try {
+        src = await PDFDocument.load(bytes, { ignoreEncryption: true });
+      } catch {
+        throw new Error(`${name} is not a readable PDF (it may be damaged or password-protected)`);
+      }
+      const pages = await pdfDoc.copyPages(src, src.getPageIndices());
+      pages.forEach((p) => pdfDoc.addPage(p));
+    } else if (kind === 'png' || kind === 'jpg') {
+      const img = kind === 'png' ? await pdfDoc.embedPng(bytes) : await pdfDoc.embedJpg(bytes);
+      // Landscape page for a wide picture (Gantt charts, architecture drawings).
+      const landscape = img.width > img.height;
+      const [pw, ph] = landscape ? [A4_H, A4_W] : [A4_W, A4_H];
+      const page = pdfDoc.addPage([pw, ph]);
+      const margin = 36;
+      const captionSize = 11;
+      const caption = `${labels[i].label}: ${annex.title.trim() || annex.fileName}`;
+      page.drawText(caption, { x: margin, y: ph - margin - captionSize, size: captionSize, font: captionFont, color: rgb(0.133, 0.133, 0.133) });
+      const boxW = pw - margin * 2;
+      const boxH = ph - margin * 2 - captionSize - 12;
+      const scale = Math.min(boxW / img.width, boxH / img.height, 1.5);
+      const w = img.width * scale;
+      const h = img.height * scale;
+      page.drawImage(img, { x: (pw - w) / 2, y: margin + (boxH - h) / 2, width: w, height: h });
+    } else {
+      throw new Error(`${name} is not a PDF, PNG or JPG file`);
+    }
+  }
+}
+
+/** Whether this quotation prints a cover letter (switched on; IOCT or ACTI). */
 export function hasCoverLetter(quotation: Quotation): boolean {
-  return quotation.kind === 'IOCT' && !!quotation.coverLetter?.enabled;
+  return !!quotation.coverLetter?.enabled;
 }
 
 interface Props {
@@ -641,12 +788,21 @@ function QuotationDoc({ quotation, project, recipient, salesContacts, layout, sc
   // line, or a line's sub-heading. In the plain (IOCT) format they are full
   // rows of cells, so the column lines run straight through them, and they
   // keep at least the next item with them at a page break (no heading left
-  // alone at the bottom of a page). Other formats keep their single bar.
+  // alone at the bottom of a page). Other formats (ACTI) keep their single
+  // bar, with the same keep-with-next rule.
   function headingRow(label: string, kind: 'header' | 'child' | 'sub', key?: string) {
     if (!plain) {
-      if (kind === 'sub') return <Text style={styles.inlineSubheader} key={key}>{label}</Text>;
+      if (kind === 'sub') {
+        // Wrapped in a View: react-pdf applies minPresenceAhead to the box,
+        // not to a bare Text, so a lone Text heading could still end a page.
+        return (
+          <View key={key} wrap={false} minPresenceAhead={40}>
+            <Text style={styles.inlineSubheader}>{label}</Text>
+          </View>
+        );
+      }
       return (
-        <View style={kind === 'child' ? styles.trChildHeader : styles.trHeader} key={key}>
+        <View style={kind === 'child' ? styles.trChildHeader : styles.trHeader} key={key} wrap={false} minPresenceAhead={40}>
           <Text style={kind === 'child' ? styles.cChildHeaderLabel : styles.cHeaderLabel}>{label}</Text>
         </View>
       );
@@ -744,7 +900,7 @@ function QuotationDoc({ quotation, project, recipient, salesContacts, layout, sc
       {hasCoverLetter(quotation) && (
         <CoverLetterPage
           quotation={quotation} project={project} recipient={recipient} salesContacts={salesContacts}
-          refNo={refNo} dateSent={dateSent} logoUrl={logoUrl}
+          refNo={refNo} dateSent={dateSent}
         />
       )}
       <Page size="A4" style={styles.page}>
@@ -774,7 +930,7 @@ function QuotationDoc({ quotation, project, recipient, salesContacts, layout, sc
               // block — from the start of "Ref No." to the end of the longest
               // value — and the block sits flush right.
               const labelW = Math.round(56 * scale * 100) / 100;
-              const valueW = Math.max(...[refNo, dateText, validityText].map((t) => helveticaWidth(t, 9 * scale))) + 1;
+              const valueW = Math.max(...[refNo, dateText, validityText].map((t) => pdfTextWidth(t, 9 * scale))) + 1;
               const blockW = labelW + valueW;
               const metaValue = plain ? [styles.metaValue, { width: valueW }] : styles.metaValue;
               return (
@@ -927,7 +1083,9 @@ function QuotationDoc({ quotation, project, recipient, salesContacts, layout, sc
                     // still priced as one combined amount on the middle row, so
                     // no per-unit price is disclosed for the members.
                     const itemized = quotation.componentGroupDisplay?.[l.group] === 'itemized';
-                    return <View key={l.id}>
+                    // wrap={false} when there's a heading: it and this first
+                    // row move to the next page together.
+                    return <View key={l.id} wrap={subheader ? false : undefined}>
                       {subheader && headingRow(subheader, 'sub')}
                       <View style={isLast ? styles.tr : [styles.tr, styles.trGroupCont]} wrap={false}>
                         <Text style={styles.cItem}>{isFirst ? codesB.get(l.id) : ''}</Text>
@@ -939,7 +1097,7 @@ function QuotationDoc({ quotation, project, recipient, salesContacts, layout, sc
                       </View>
                     </View>;
                   }
-                  return <View key={l.id}>
+                  return <View key={l.id} wrap={subheader ? false : undefined}>
                     {subheader && headingRow(subheader, 'sub')}
                     <View style={styles.tr} wrap={false}>
                       <Text style={styles.cItem}>{codesB.get(l.id)}</Text>
@@ -1080,7 +1238,7 @@ function QuotationDoc({ quotation, project, recipient, salesContacts, layout, sc
                       }
                       const showLotTotal = l.id === midId;
                       return (
-                        <View key={l.id}>
+                        <View key={l.id} wrap={subheaderBefore(quotation.services, i) ? false : undefined}>
                           {subheaderBefore(quotation.services, i) && headingRow(subheaderBefore(quotation.services, i)!, 'sub')}
                           <View style={styles.tr} wrap={false}>
                             <Text style={styles.cItem}>{codesC.get(l.id)}</Text>
@@ -1100,7 +1258,7 @@ function QuotationDoc({ quotation, project, recipient, salesContacts, layout, sc
                       return headingRow(l.description, l.isChildHeader ? 'child' : 'header', l.id);
                     }
                     return (
-                      <View key={l.id}>
+                      <View key={l.id} wrap={subheaderBefore(quotation.services, index) ? false : undefined}>
                         {subheaderBefore(quotation.services, index) && headingRow(subheaderBefore(quotation.services, index)!, 'sub')}
                       <View style={styles.tr} wrap={false}>
                         <Text style={styles.cItem}>{codesC.get(l.id)}</Text>
@@ -1243,7 +1401,7 @@ function QuotationDoc({ quotation, project, recipient, salesContacts, layout, sc
               <Text style={styles.cTotal}>Total, PhP</Text>
             </View>
             {optionalComponents.map((l, index) => (
-              <View key={l.id}>
+              <View key={l.id} wrap={subheaderBefore(optionalComponents, index) ? false : undefined}>
                 {subheaderBefore(optionalComponents, index) && headingRow(subheaderBefore(optionalComponents, index)!, 'sub')}
               <View style={styles.tr} wrap={false}>
                 <Text style={styles.cItem}>{codesOpt.get(l.id)}</Text>
@@ -1274,30 +1432,30 @@ function QuotationDoc({ quotation, project, recipient, salesContacts, layout, sc
                 {to.taxStatus || defaultTaxStatusTerm(issuer.name)}
               </Text>
             )}
-            <Text style={styles.termSubtitle}>Scope of Work</Text>
+            <Text style={styles.termSubtitle} minPresenceAhead={28}>Scope of Work</Text>
             {termBullets(to.scopeOfWork || DEFAULT_SCOPE_OF_WORK)}
           </View>
 
           {to.exclusions && (
             <>
-              <Text style={styles.termSubtitle}>Exclusions</Text>
+              <Text style={styles.termSubtitle} minPresenceAhead={28}>Exclusions</Text>
               {termBullets(to.exclusions)}
             </>
           )}
 
-          <Text style={styles.termSubtitle}>Basis of Proposal</Text>
+          <Text style={styles.termSubtitle} minPresenceAhead={28}>Basis of Proposal</Text>
           {termBullets(to.basisOfProposal || defaultBasisOfProposal(issuer.name))}
 
-          <Text style={styles.termSubtitle}>Validity of Offer</Text>
+          <Text style={styles.termSubtitle} minPresenceAhead={28}>Validity of Offer</Text>
           {termBullets(`This quotation is valid for ${numToWords(quotation.validityDays)} (${quotation.validityDays}) calendar days from issuance.`)}
 
-          <Text style={styles.termSubtitle}>Delivery</Text>
+          <Text style={styles.termSubtitle} minPresenceAhead={28}>Delivery</Text>
           {termBullets(to.deliveryLines || defaultDeliveryText(quotation.deliveryTerms))}
 
-          <Text style={styles.termSubtitle}>Payment Terms</Text>
+          <Text style={styles.termSubtitle} minPresenceAhead={28}>Payment Terms</Text>
           {termBullets(`${(quotation.paymentTerms || '').replace(/\.+\s*$/, '')}.`)}
 
-          <Text style={styles.termSubtitle}>Warranty</Text>
+          <Text style={styles.termSubtitle} minPresenceAhead={28}>Warranty</Text>
           {termBullets(
             `${numToWords(quotation.warrantyMonths).charAt(0).toUpperCase() + numToWords(quotation.warrantyMonths).slice(1)} (${quotation.warrantyMonths}) months from project completion and acceptance, covering defects in materials and workmanship under normal operating conditions.`,
             to.warrantyExclusion || DEFAULT_WARRANTY_EXCLUSION,
@@ -1351,9 +1509,16 @@ export async function exportQuotationPdf(
   recipient: Client | null,
   customer: Client | null,
   salesContacts: SalesContact[],
-  options: { save?: boolean; layout?: QuotationPdfLayout } = {},
+  options: {
+    save?: boolean;
+    layout?: QuotationPdfLayout;
+    /** Fetches an uploaded cover-letter annex (from OneDrive). Required when
+     * the quotation prints a cover letter with annexes. */
+    loadAnnex?: (annex: QuotationAnnex) => Promise<Blob>;
+  } = {},
 ): Promise<{ blob: Blob; filename: string }> {
   disableHyphenation();
+  registerPdfFonts();
   const renderAt = (scaleOverride?: number) => pdf(
     <QuotationDoc
       quotation={quotation}
@@ -1384,7 +1549,7 @@ export async function exportQuotationPdf(
   const pdfDoc = await PDFDocument.load(arrayBuffer);
   const pages = pdfDoc.getPages();
   const totalPages = pages.length;
-  const font = await pdfDoc.embedFont(StandardFonts.Helvetica);
+  const font = await embedStampFont(pdfDoc);
 
   for (let i = 0; i < totalPages; i++) {
     const page = pages[i];
@@ -1401,6 +1566,13 @@ export async function exportQuotationPdf(
       font,
       color: rgb(0.133, 0.133, 0.133),
     });
+  }
+
+  // Cover-letter annexes go after the quotation, unnumbered (they keep their
+  // own page layout). Any annex that can't be attached stops the export: a
+  // letter listing an annex that isn't in the PDF must never go out.
+  if (hasCoverLetter(quotation)) {
+    await appendAnnexes(pdfDoc, quotation, font, options.loadAnnex);
   }
 
   const modifiedBytes = await pdfDoc.save();
