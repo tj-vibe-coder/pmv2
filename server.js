@@ -6768,7 +6768,15 @@ app.put('/api/pricelists/:id', async (req, res) => {
     const ref = db.collection('pricelist_items').doc(req.params.id);
     const prevSnap = await ref.get();
     const prev = prevSnap.exists ? prevSnap.data() : {};
-    const updates = pricelistItemFromBody(b);
+    // The edit form doesn't send the source fields, and pricelistItemFromBody would fill
+    // them with defaults ("Manual entries", this month): keep what the caller left out.
+    const merged = { ...b };
+    for (const k of ['pricelistName', 'pricelistDate', 'abbRefNo', 'categoryLabel']) {
+      if (!(k in b) && prev[k] != null) merged[k] = prev[k];
+    }
+    // A new series without a new label: let the label follow the series.
+    if (!('categoryLabel' in b) && 'category' in b && b.category !== prev.category) delete merged.categoryLabel;
+    const updates = pricelistItemFromBody(merged);
     updates.updatedAt = now; updates.updatedBy = who;
     await ref.update(updates);
     const changes = {};

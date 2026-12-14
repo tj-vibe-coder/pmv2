@@ -9,8 +9,50 @@ import ArrowDownwardIcon from '@mui/icons-material/ArrowDownward';
 import EditIcon from '@mui/icons-material/Edit';
 import DeleteIcon from '@mui/icons-material/Delete';
 import HistoryIcon from '@mui/icons-material/History';
+import ContentCopyIcon from '@mui/icons-material/ContentCopy';
 import type { PricelistItem } from '../../types/Pricelist';
 import { fmtDate, fmtDateTime } from './pricelistDate';
+import { priceAge, type DuplicateInfo } from './categoryGroups';
+
+const AGE_SX = {
+  fresh: { bgcolor: '#e6f7f1', color: '#00684a', borderColor: '#b5e5d3' },
+  aging: { bgcolor: '#fff4e5', color: '#8a5300', borderColor: '#ffd8a8' },
+  old: { bgcolor: '#fdecea', color: '#b71c1c', borderColor: '#f5c2c0' },
+  unknown: { bgcolor: 'grey.100', color: 'text.secondary', borderColor: 'grey.300' },
+} as const;
+
+/** Price list month with a colour for how old it is: green up to 6 months, amber to 12, red after. */
+function AgeChip({ item }: { item: PricelistItem }) {
+  const age = priceAge(item.pricelistDate);
+  const ago = age.months == null ? '' : age.months === 0 ? 'this month' : `${age.months} month${age.months === 1 ? '' : 's'} old`;
+  const title = [item.pricelistName, item.supplier, ago].filter(Boolean).join(' · ');
+  return (
+    <Tooltip title={title}>
+      <Chip label={age.label} size="small" variant="outlined" sx={{ ...AGE_SX[age.tone], height: 20, fontSize: '0.7rem', fontWeight: 600 }} />
+    </Tooltip>
+  );
+}
+
+/** Marks part numbers that are listed more than once, and which entry quotations pick up. */
+function DuplicateNote({ info }: { info: DuplicateInfo }) {
+  const range = info.lowest === info.highest ? PHP(info.lowest) : `${PHP(info.lowest)} to ${PHP(info.highest)}`;
+  const title = `Listed ${info.count} times (${range}). Quotation configurators use the newest dated entry.`;
+  return (
+    <Tooltip title={title}>
+      <Typography
+        variant="caption"
+        component="div"
+        sx={{ fontWeight: 600, whiteSpace: 'nowrap', color: info.isNewest ? 'success.dark' : 'warning.dark', lineHeight: 1.3 }}
+      >
+        {info.isNewest ? `In use · 1 of ${info.count}` : `Older · 1 of ${info.count}`}
+      </Typography>
+    </Tooltip>
+  );
+}
+
+function copyText(text: string) {
+  navigator.clipboard?.writeText(text).catch(() => { /* clipboard blocked: nothing to do */ });
+}
 
 const PHP = (n: number) => `₱${n.toLocaleString('en-PH', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`;
 
@@ -31,19 +73,29 @@ interface Props {
   /** true when the parent has active filters — changes the empty-state message */
   hasActiveFilters?: boolean;
   onClearFilters?: () => void;
+  /** show the price list month with an age badge (and allow sorting by it) */
+  showSource?: boolean;
+  /** item id → duplicate part number info, from buildDuplicateIndex over the whole catalog */
+  duplicates?: Map<string, DuplicateInfo>;
+  /** show a copy button next to each catalog number */
+  copyable?: boolean;
+  defaultRowsPerPage?: number;
+  /** fewer, denser columns: supplier under brand, poles and amps as one rating, unit beside the price, update info in the History tooltip */
+  condensed?: boolean;
 }
 
-type SortKey = 'catalogNo' | 'description' | 'category' | 'brand' | 'supplier' | 'poles' | 'ampRating' | 'sellingPrice';
+type SortKey = 'catalogNo' | 'description' | 'category' | 'brand' | 'supplier' | 'poles' | 'ampRating' | 'sellingPrice' | 'pricelistDate';
 type SortDir = 'asc' | 'desc';
 
 export default function PricelistTable({
   items, loading, selectable = false, selectedIds, onToggleItem, onTogglePage,
   manageable = false, onEdit, onDelete, onHistory, hasActiveFilters = false, onClearFilters,
+  showSource = false, duplicates, copyable = false, defaultRowsPerPage = 25, condensed = false,
 }: Props) {
   // Portrait phones (< 600 px): items show as cards instead of a wide table.
   const isPhone = useMediaQuery('(max-width:599.95px)');
   const [page, setPage] = useState(0);
-  const [rowsPerPage, setRowsPerPage] = useState(25);
+  const [rowsPerPage, setRowsPerPage] = useState(defaultRowsPerPage);
   const [sortKey, setSortKey] = useState<SortKey>('catalogNo');
   const [sortDir, setSortDir] = useState<SortDir>('asc');
 
@@ -135,6 +187,7 @@ export default function PricelistTable({
               <MenuItem value="brand">Brand</MenuItem>
               {showSupplier && <MenuItem value="supplier">Supplier</MenuItem>}
               <MenuItem value="sellingPrice">Price</MenuItem>
+              {showSource && <MenuItem value="pricelistDate">Price list date</MenuItem>}
             </TextField>
             <IconButton onClick={() => { setSortDir((d) => (d === 'asc' ? 'desc' : 'asc')); setPage(0); }} aria-label={sortDir === 'asc' ? 'Ascending' : 'Descending'}>
               {sortDir === 'asc' ? <ArrowUpwardIcon fontSize="small" /> : <ArrowDownwardIcon fontSize="small" />}
@@ -151,11 +204,15 @@ export default function PricelistTable({
                 <Box sx={{ flex: 1, minWidth: 0 }}>
                   <Box sx={{ display: 'flex', justifyContent: 'space-between', alignItems: 'baseline', gap: 1 }}>
                     <Typography variant="caption" sx={{ fontWeight: 700, fontFamily: 'monospace', overflowWrap: 'anywhere' }}>{item.catalogNo}</Typography>
-                    <Typography variant="body2" sx={{ fontFamily: 'monospace', fontWeight: 700, whiteSpace: 'nowrap' }}>{PHP(item.sellingPrice)}</Typography>
+                    <Box sx={{ textAlign: 'right' }}>
+                      <Typography variant="body2" sx={{ fontFamily: 'monospace', fontWeight: 700, whiteSpace: 'nowrap' }}>{PHP(item.sellingPrice)}</Typography>
+                      {duplicates?.get(item.id) && <DuplicateNote info={duplicates.get(item.id) as DuplicateInfo} />}
+                    </Box>
                   </Box>
                   <Typography variant="body2" sx={{ overflowWrap: 'anywhere' }}>{item.description}</Typography>
                   <Box sx={{ display: 'flex', alignItems: 'center', gap: 0.75, flexWrap: 'wrap', mt: 0.5 }}>
                     <Chip label={item.category} size="small" variant="outlined" />
+                    {showSource && <AgeChip item={item} />}
                     {item.brand && <Typography variant="caption" color="text.secondary">{item.brand}</Typography>}
                     {showSupplier && item.supplier && <Typography variant="caption" color="text.secondary">· {item.supplier}</Typography>}
                   </Box>
@@ -198,15 +255,17 @@ export default function PricelistTable({
               )}
               <TableCell sx={{ fontWeight: 600 }}>{sortLabel('catalogNo', 'Catalog No.')}</TableCell>
               <TableCell sx={{ fontWeight: 600 }}>{sortLabel('description', 'Description')}</TableCell>
-              <TableCell sx={{ fontWeight: 600 }}>{sortLabel('category', 'Category')}</TableCell>
-              <TableCell sx={{ fontWeight: 600 }}>{sortLabel('brand', 'Brand')}</TableCell>
-              {showSupplier && <TableCell sx={{ fontWeight: 600 }}>{sortLabel('supplier', 'Supplier')}</TableCell>}
-              {showPoles && <TableCell sx={{ fontWeight: 600 }} align="center">{sortLabel('poles', 'Poles')}</TableCell>}
-              {showAmps && <TableCell sx={{ fontWeight: 600 }} align="center">{sortLabel('ampRating', 'Amps')}</TableCell>}
-              <TableCell sx={{ fontWeight: 600 }} align="center">UOM</TableCell>
+              {!condensed && <TableCell sx={{ fontWeight: 600 }}>{sortLabel('category', 'Category')}</TableCell>}
+              <TableCell sx={{ fontWeight: 600 }}>{sortLabel('brand', condensed && showSupplier ? 'Brand / supplier' : 'Brand')}</TableCell>
+              {!condensed && showSupplier && <TableCell sx={{ fontWeight: 600 }}>{sortLabel('supplier', 'Supplier')}</TableCell>}
+              {condensed && (showPoles || showAmps) && <TableCell sx={{ fontWeight: 600 }}>{sortLabel(showAmps ? 'ampRating' : 'poles', 'Rating')}</TableCell>}
+              {!condensed && showPoles && <TableCell sx={{ fontWeight: 600 }} align="center">{sortLabel('poles', 'Poles')}</TableCell>}
+              {!condensed && showAmps && <TableCell sx={{ fontWeight: 600 }} align="center">{sortLabel('ampRating', 'Amps')}</TableCell>}
+              {!condensed && <TableCell sx={{ fontWeight: 600 }} align="center">UOM</TableCell>}
               <TableCell sx={{ fontWeight: 600 }} align="right">{sortLabel('sellingPrice', 'Price')}</TableCell>
+              {showSource && <TableCell sx={{ fontWeight: 600, whiteSpace: 'nowrap' }}>{sortLabel('pricelistDate', 'Price list')}</TableCell>}
               {showSep && <TableCell sx={{ fontWeight: 600 }}>SEP Equiv.</TableCell>}
-              {manageable && <TableCell sx={{ fontWeight: 600 }}>Last Updated</TableCell>}
+              {manageable && !condensed && <TableCell sx={{ fontWeight: 600 }}>Last Updated</TableCell>}
               {manageable && <TableCell sx={{ fontWeight: 600 }} align="right">Actions</TableCell>}
             </TableRow>
           </TableHead>
@@ -222,23 +281,66 @@ export default function PricelistTable({
                     />
                   </TableCell>
                 )}
-                <TableCell sx={{ fontWeight: 600, whiteSpace: 'nowrap' }}>{item.catalogNo}</TableCell>
-                <TableCell>{item.description}</TableCell>
-                <TableCell><Chip label={item.category} size="small" variant="outlined" /></TableCell>
-                <TableCell sx={{ whiteSpace: 'nowrap' }}>{item.brand || '—'}</TableCell>
-                {showSupplier && (
+                <TableCell sx={{ fontWeight: 600, whiteSpace: 'nowrap', '&:hover .copy-btn': { opacity: 1 } }}>
+                  {item.catalogNo}
+                  {copyable && item.catalogNo && (
+                    <Tooltip title="Copy catalog no.">
+                      <IconButton
+                        className="copy-btn"
+                        size="small"
+                        aria-label={`Copy ${item.catalogNo}`}
+                        onClick={() => copyText(item.catalogNo)}
+                        sx={{ ml: 0.25, p: 0.25, opacity: 0, transition: 'opacity 120ms', '&:focus-visible': { opacity: 1 } }}
+                      >
+                        <ContentCopyIcon sx={{ fontSize: 14 }} />
+                      </IconButton>
+                    </Tooltip>
+                  )}
+                </TableCell>
+                {condensed ? (
+                  <TableCell sx={{ minWidth: 220 }}>
+                    {item.description}
+                    <Chip label={item.category} size="small" variant="outlined" sx={{ display: 'flex', width: 'fit-content', mt: 0.5, height: 18, fontSize: '0.68rem' }} />
+                  </TableCell>
+                ) : (
+                  <>
+                    <TableCell>{item.description}</TableCell>
+                    <TableCell><Chip label={item.category} size="small" variant="outlined" /></TableCell>
+                  </>
+                )}
+                <TableCell sx={{ whiteSpace: 'nowrap' }}>
+                  {item.brand || '—'}
+                  {condensed && showSupplier && item.supplier && (
+                    <Typography variant="caption" color="text.secondary" component="div" sx={{ lineHeight: 1.3 }}>{item.supplier}</Typography>
+                  )}
+                </TableCell>
+                {condensed && (showPoles || showAmps) && (
+                  <TableCell sx={{ whiteSpace: 'nowrap' }}>
+                    {[item.poles ? `${item.poles}P` : '', item.ampRating != null ? `${item.ampRating}A` : ''].filter(Boolean).join(' · ') || '—'}
+                  </TableCell>
+                )}
+                {!condensed && showSupplier && (
                   <TableCell sx={{ whiteSpace: 'nowrap' }}>
                     <Tooltip title={[item.pricelistName, item.pricelistDate].filter(Boolean).join(' · ')}>
                       <span>{item.supplier || '—'}</span>
                     </Tooltip>
                   </TableCell>
                 )}
-                {showPoles && <TableCell align="center">{item.poles ? `${item.poles}P` : '—'}</TableCell>}
-                {showAmps && <TableCell align="center">{item.ampRating ?? '—'}</TableCell>}
-                <TableCell align="center">{item.uom || '—'}</TableCell>
-                <TableCell align="right" sx={{ whiteSpace: 'nowrap' }}>{PHP(item.sellingPrice)}</TableCell>
+                {!condensed && showPoles && <TableCell align="center">{item.poles ? `${item.poles}P` : '—'}</TableCell>}
+                {!condensed && showAmps && <TableCell align="center">{item.ampRating ?? '—'}</TableCell>}
+                {!condensed && <TableCell align="center">{item.uom || '—'}</TableCell>}
+                <TableCell align="right" sx={{ whiteSpace: 'nowrap' }}>
+                  <Typography variant="body2" sx={{ fontWeight: showSource ? 700 : 400, fontVariantNumeric: 'tabular-nums' }}>
+                    {PHP(item.sellingPrice)}
+                    {condensed && item.uom && (
+                      <Box component="span" sx={{ fontWeight: 400, color: 'text.secondary', fontSize: '0.75rem' }}> / {item.uom}</Box>
+                    )}
+                  </Typography>
+                  {duplicates?.get(item.id) && <DuplicateNote info={duplicates.get(item.id) as DuplicateInfo} />}
+                </TableCell>
+                {showSource && <TableCell><AgeChip item={item} /></TableCell>}
                 {showSep && <TableCell sx={{ color: 'text.secondary', fontSize: '0.85rem' }}>{item.sepEquivalent ?? '—'}</TableCell>}
-                {manageable && (
+                {manageable && !condensed && (
                   <TableCell sx={{ whiteSpace: 'nowrap', color: 'text.secondary', fontSize: '0.85rem' }}>
                     <Tooltip title={item.updatedBy ? `${item.updatedBy} · ${fmtDateTime(item.updatedAt)}` : fmtDateTime(item.updatedAt)}>
                       <span>{fmtDate(item.updatedAt)}{item.updatedBy ? ` · ${item.updatedBy}` : ''}</span>
@@ -247,7 +349,9 @@ export default function PricelistTable({
                 )}
                 {manageable && (
                   <TableCell align="right" sx={{ whiteSpace: 'nowrap' }}>
-                    <Tooltip title="History"><IconButton size="small" onClick={() => onHistory?.(item)}><HistoryIcon fontSize="small" /></IconButton></Tooltip>
+                    <Tooltip title={condensed ? `History · updated ${fmtDate(item.updatedAt)}${item.updatedBy ? ` by ${item.updatedBy}` : ''}` : 'History'}>
+                      <IconButton size="small" onClick={() => onHistory?.(item)} aria-label="History"><HistoryIcon fontSize="small" /></IconButton>
+                    </Tooltip>
                     <Tooltip title="Edit"><IconButton size="small" onClick={() => onEdit?.(item)}><EditIcon fontSize="small" /></IconButton></Tooltip>
                     <Tooltip title="Delete"><IconButton size="small" color="error" onClick={() => onDelete?.(item)}><DeleteIcon fontSize="small" /></IconButton></Tooltip>
                   </TableCell>

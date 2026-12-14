@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState, useCallback } from 'react';
+import { useEffect, useMemo, useState, useCallback, useDeferredValue } from 'react';
 import { useNavigate } from 'react-router-dom';
 import {
   Box, Typography, Paper, Button, Dialog, DialogTitle, DialogContent, DialogActions,
@@ -14,6 +14,8 @@ import PricelistTable from './PricelistTable';
 import PricelistItemForm from './PricelistItemForm';
 import PricelistHistoryDialog from './PricelistHistoryDialog';
 import { filterItems } from './filterItems';
+import PricelistCategorySidebar from './PricelistCategorySidebar';
+import { buildDuplicateIndex, groupLabel, groupOf, summarizeGroups } from './categoryGroups';
 import { usePricelistStore } from '../../store/pricelistStore';
 import { useQuotationStore } from '../../store/quotationStore';
 import type { PricelistItem } from '../../types/Pricelist';
@@ -57,6 +59,7 @@ export default function PricelistBrowser() {
   const loading = usePricelistStore((s) => s.loading);
   const error = usePricelistStore((s) => s.error);
   const filters = usePricelistStore((s) => s.filters);
+  const setFilters = usePricelistStore((s) => s.setFilters);
   const resetFilters = usePricelistStore((s) => s.resetFilters);
   const fetchItems = usePricelistStore((s) => s.fetchItems);
   const fetchFilters = usePricelistStore((s) => s.fetchFilters);
@@ -90,9 +93,42 @@ export default function PricelistBrowser() {
     initQuotations();
   }, [fetchItems, fetchFilters, initQuotations]);
 
-  const filtered = useMemo(() => filterItems(items, filters), [items, filters]);
-  const hasActiveFilters = Boolean(filters.search || filters.suppliers.length || filters.categories.length ||
+  // General category from the sidebar; the series inside it reuses the store's category filter.
+  const [group, setGroup] = useState<string | null>(null);
+  // Filtering ~500 items per keystroke is cheap, but deferring keeps typing smooth on slow phones.
+  const deferredFilters = useDeferredValue(filters);
+  const activeSeries = filters.categories.length === 1 ? filters.categories[0] : null;
+
+  // Sidebar counts follow search and the other filters, but not the series pick itself.
+  const countBase = useMemo(
+    () => filterItems(items, { ...deferredFilters, categories: [] }),
+    [items, deferredFilters],
+  );
+  const groupSummaries = useMemo(() => summarizeGroups(countBase), [countBase]);
+  // A search that finds nothing in the picked category shows every match instead of an
+  // empty page; the category comes back once the search changes again.
+  const effectiveGroup = group && groupSummaries.some((g) => g.key === group) ? group : null;
+  const filtered = useMemo(() => {
+    const base = filterItems(items, deferredFilters);
+    return effectiveGroup ? base.filter((i) => groupOf(i) === effectiveGroup) : base;
+  }, [items, deferredFilters, effectiveGroup]);
+  const duplicates = useMemo(() => buildDuplicateIndex(items), [items]);
+  const priceRange = useMemo(() => {
+    const prices = filtered.map((i) => i.sellingPrice).filter((n) => n > 0);
+    return prices.length ? { min: Math.min(...prices), max: Math.max(...prices) } : null;
+  }, [filtered]);
+
+  const hasActiveFilters = Boolean(effectiveGroup || filters.search || filters.suppliers.length || filters.categories.length ||
     filters.brands.length || filters.poles != null || filters.minPrice != null || filters.maxPrice != null);
+
+  const selectGroup = useCallback((key: string | null) => {
+    setGroup(key);
+    setFilters({ categories: [] });
+  }, [setFilters]);
+  const selectSeries = useCallback((name: string | null) => {
+    setFilters({ categories: name ? [name] : [] });
+  }, [setFilters]);
+  const clearAll = useCallback(() => { setGroup(null); resetFilters(); }, [resetFilters]);
 
   const selectedIds = useMemo(() => new Set(selected.keys()), [selected]);
   const selectedItems = useMemo(() => Array.from(selected.values()), [selected]);
@@ -208,22 +244,51 @@ export default function PricelistBrowser() {
             Could not load the pricelist catalog. {error}
           </Alert>
         ) : (
-          <Paper sx={{ flex: 1, minHeight: 0, overflow: 'hidden' }}>
-            <PricelistTable
-              items={filtered}
-              loading={loading}
-              selectable
-              selectedIds={selectedIds}
-              onToggleItem={toggleItem}
-              onTogglePage={togglePage}
-              manageable
-              onEdit={(item) => { setEditingItem(item); setFormOpen(true); }}
-              onDelete={(item) => setDeleteTarget(item)}
-              onHistory={(item) => setHistoryItem(item)}
-              hasActiveFilters={hasActiveFilters}
-              onClearFilters={resetFilters}
+          <Box sx={{ flex: 1, minHeight: 0, display: 'flex', flexDirection: { xs: 'column', md: 'row' }, gap: { xs: 0, md: 1.5 } }}>
+            <PricelistCategorySidebar
+              groups={groupSummaries}
+              total={countBase.length}
+              group={effectiveGroup}
+              series={activeSeries}
+              onSelectGroup={selectGroup}
+              onSelectSeries={selectSeries}
             />
-          </Paper>
+            <Paper sx={{ flex: 1, minHeight: 0, minWidth: 0, overflow: 'hidden', borderRadius: 2, display: 'flex', flexDirection: 'column' }}>
+              <Box sx={{ px: 1.5, py: 1, borderBottom: '1px solid #e0e0e0', display: 'flex', flexWrap: 'wrap', alignItems: 'baseline', columnGap: 1, rowGap: 0.25 }}>
+                <Typography variant="h6" sx={{ fontSize: '1.05rem', fontWeight: 600, color: NET_PACIFIC_COLORS.primary }}>
+                  {activeSeries ?? (effectiveGroup ? groupLabel(effectiveGroup) : 'All items')}
+                </Typography>
+                <Typography variant="body2" color="text.secondary">
+                  {filtered.length} item{filtered.length === 1 ? '' : 's'}
+                  {priceRange && ` · ${PHP(priceRange.min)}${priceRange.max !== priceRange.min ? ` to ${PHP(priceRange.max)}` : ''}`}
+                </Typography>
+                {hasActiveFilters && (
+                  <Button size="small" onClick={clearAll} sx={{ ml: 'auto', color: NET_PACIFIC_COLORS.primary }}>Show everything</Button>
+                )}
+              </Box>
+              <Box sx={{ flex: 1, minHeight: 0 }}>
+                <PricelistTable
+                  items={filtered}
+                  loading={loading}
+                  selectable
+                  selectedIds={selectedIds}
+                  onToggleItem={toggleItem}
+                  onTogglePage={togglePage}
+                  manageable
+                  onEdit={(item) => { setEditingItem(item); setFormOpen(true); }}
+                  onDelete={(item) => setDeleteTarget(item)}
+                  onHistory={(item) => setHistoryItem(item)}
+                  hasActiveFilters={hasActiveFilters}
+                  onClearFilters={clearAll}
+                  showSource
+                  duplicates={duplicates}
+                  copyable
+                  defaultRowsPerPage={50}
+                  condensed
+                />
+              </Box>
+            </Paper>
+          </Box>
         )}
       </Box>
 

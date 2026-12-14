@@ -1,12 +1,17 @@
+import { useState } from 'react';
 import {
   Box, TextField, InputAdornment, FormControl, InputLabel, Select, MenuItem,
-  Chip, Stack, Button, OutlinedInput, SelectChangeEvent,
+  Chip, Stack, Button, OutlinedInput, SelectChangeEvent, Collapse, useMediaQuery,
 } from '@mui/material';
+import TuneIcon from '@mui/icons-material/Tune';
 import SearchIcon from '@mui/icons-material/Search';
 import ClearIcon from '@mui/icons-material/Clear';
 import { usePricelistStore } from '../../store/pricelistStore';
 
 export default function PricelistFilters() {
+  // Phones: the extra filters fold behind a button so the list keeps the screen.
+  const isPhone = useMediaQuery('(max-width:599.95px)');
+  const [showMore, setShowMore] = useState(false);
   const filters = usePricelistStore((s) => s.filters);
   const filterOptions = usePricelistStore((s) => s.filterOptions);
   const setFilters = usePricelistStore((s) => s.setFilters);
@@ -22,6 +27,8 @@ export default function PricelistFilters() {
     setFilters({ poles: val ? Number(val) : null });
   };
 
+  const extraCount = filters.suppliers.length + filters.categories.length + filters.brands.length +
+    (filters.poles != null ? 1 : 0) + (filters.minPrice != null ? 1 : 0) + (filters.maxPrice != null ? 1 : 0);
   const hasFilters = filters.search || filters.suppliers.length || filters.categories.length ||
     filters.brands.length || filters.poles != null || filters.minPrice != null || filters.maxPrice != null;
 
@@ -47,7 +54,7 @@ export default function PricelistFilters() {
   );
 
   return (
-    <Box sx={{ mb: 2 }}>
+    <Box sx={{ mb: isPhone ? 1 : 2 }}>
       <TextField
         fullWidth
         size="small"
@@ -64,8 +71,19 @@ export default function PricelistFilters() {
             ) : null,
           },
         }}
-        sx={{ mb: 1.5 }}
+        sx={{ mb: isPhone ? 1 : 1.5 }}
       />
+      {isPhone && (
+        <Button
+          size="small"
+          startIcon={<TuneIcon />}
+          onClick={() => setShowMore((v) => !v)}
+          sx={{ mb: showMore ? 1 : 0, color: '#2c5aa0' }}
+        >
+          {showMore ? 'Hide filters' : `Filters${extraCount ? ` (${extraCount})` : ''}`}
+        </Button>
+      )}
+      <Collapse in={!isPhone || showMore}>
       <Stack direction="row" spacing={1.5} alignItems="center" flexWrap="wrap" useFlexGap>
         {filterOptions.suppliers.length > 1 && multiSelect('suppliers', 'Supplier', filterOptions.suppliers, 160)}
         {multiSelect('categories', 'Category', filterOptions.categories, 200)}
@@ -106,6 +124,7 @@ export default function PricelistFilters() {
           </Button>
         )}
       </Stack>
+      </Collapse>
     </Box>
   );
 }
