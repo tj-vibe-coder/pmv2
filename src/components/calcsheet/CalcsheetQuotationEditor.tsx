@@ -981,11 +981,38 @@ export default function QuotationEditor() {
   // override pattern as markupPct falling back to the global Labor Markup %.
   const svcQty = (row: ServiceLine) => row.qty ?? row.days ?? 0;
   const svcUnitPrice = (row: ServiceLine) => row.unitPrice ?? teamDailyRate;
+  // Markup × EWT factor for one per-day line (per-line markup, else the
+  // global Labor Markup %). EWT is IOCT-only and invisible on the PDF.
+  const svcMult = (row: ServiceLine, laborMarkupPct = quotation.laborMarkupPct) =>
+    (1 + (((row.markupPct ?? laborMarkupPct) || 0) / 100)) * (1 + ((quotation.ewtPct || 0) / 100));
+  // Selling price per unit (per day unless the UOM says otherwise) — what the
+  // PDF/Excel print as the unit price when "Show days in PDF" is on
+  // (amount ÷ qty), so it also covers a manually typed amount.
+  const svcSellingUnit = (row: ServiceLine) => {
+    const q = svcQty(row);
+    return q > 0 ? (row.amount || 0) / q : svcUnitPrice(row) * svcMult(row);
+  };
   const addService = () =>
     commit('services', [
       ...quotation.services,
-      { id: id(), code: nextCode('C', quotation.services), description: '', amount: 0, ...(perLinePricing ? { qty: 0, uom: '' } : {}) },
+      perLinePricing
+        // Starts as 1 day at the team's day price; the user only types the days.
+        ? { id: id(), code: nextCode('C', quotation.services), description: '', qty: 1, uom: 'day', amount: teamDailyRate * svcMult({} as ServiceLine) }
+        : { id: id(), code: nextCode('C', quotation.services), description: '', amount: 0 },
     ] as ServiceLine[]);
+
+  // Turning per-day pricing on: lines get a "day" unit where they have none
+  // (days left as they are, so nothing is invented), and the PDF/Excel show
+  // days × price/day unless that was already set either way.
+  const setPerDayPricing = (on: boolean) => {
+    setField('servicesPerLinePricing', on);
+    if (!on) return;
+    if (quotation.servicesItemizedExport == null) setField('servicesItemizedExport', true);
+    if (quotation.services.some((s) => !s.isHeader && !s.isChildHeader && !s.uom)) {
+      setField('services', quotation.services.map((s) =>
+        s.isHeader || s.isChildHeader || s.uom ? s : { ...s, uom: 'day' }));
+    }
+  };
 
   const updateServiceRow = (idx: number, key: keyof ServiceLine, value: any) => {
     const list = [...quotation.services];
@@ -997,8 +1024,7 @@ export default function QuotationEditor() {
     // Unit Price AND no manpower rate) there's nothing to derive, so leave a
     // manually-typed Amount alone instead of clobbering it to 0.
     if (perLinePricing && svcUnitPrice(row) > 0 && (key === 'qty' || key === 'unitPrice' || key === 'markupPct')) {
-      const mult = (1 + (((row.markupPct ?? quotation.laborMarkupPct) || 0) / 100)) * (1 + ((quotation.ewtPct || 0) / 100));
-      row.amount = svcQty(row) * svcUnitPrice(row) * mult;
+      row.amount = svcQty(row) * svcUnitPrice(row) * svcMult(row);
     }
     list[idx] = row;
     setField('services', list);
@@ -1174,17 +1200,20 @@ export default function QuotationEditor() {
             {r.group && <Chip label={r.group} size="small" color="info" variant="outlined" onDelete={() => ungroupSvc(r.id)} sx={{ height: 20, '& .MuiChip-label': { px: 0.75, fontSize: '0.65rem' } }} />}
           </Stack>
         ) },
-        { key: 'qty', card: 'summary', label: 'QTY', width: 70, type: 'number', align: 'right', min: 0 },
+        { key: 'qty', card: 'summary', label: 'Days', width: 70, type: 'number', align: 'right', min: 0 },
         { key: 'uom', label: 'UOM', width: 70 },
         // Shows the shared team daily rate (greyed) until a per-line override is
         // typed; editing recomputes the line amount, clearing falls back to the
         // shared rate. Amount = QTY × Unit Price × markup, so the pre-markup
         // budget is QTY × Unit Price — visible inline without scrolling down to
         // the Manpower table.
-        { key: 'unitPrice', card: 'summary', label: 'Unit Price', width: 100, type: 'number', align: 'right', step: 0.01, nullable: true, placeholder: String(teamDailyRate || 0) },
+        { key: 'unitPrice', card: 'summary', label: 'Cost/day', width: 100, type: 'number', align: 'right', step: 0.01, nullable: true, placeholder: String(teamDailyRate || 0) },
         // Shows the global Labor markup (greyed) until a per-line override is typed;
         // editing recomputes the line amount, clearing falls back to the global.
         { key: 'markupPct', label: 'Markup %', width: 80, type: 'number', align: 'right', step: 0.01, nullable: true, placeholder: String(quotation.laborMarkupPct || 0) },
+        // Selling price per day (cost/day × markup), like Selling/u on components.
+        { key: 'sellPrice', card: 'summary', label: 'Price/day', width: 110, align: 'right',
+          render: (r) => r.isHeader || r.isChildHeader ? null : <Box sx={{ fontFamily: 'monospace', fontSize: '0.75rem' }}>{PHP(svcSellingUnit(r))}</Box> },
         { key: 'amount', card: 'total', label: 'Amount', width: 140, type: 'number', align: 'right', step: 0.01 },
       ]
     : [
@@ -1299,6 +1328,14 @@ export default function QuotationEditor() {
       render: (r) => <Box sx={{ fontFamily: 'monospace' }}>{PHP(manpowerCost(r))}</Box> },
   ];
 
+  // Per-day pricing: the manpower table is the team for ONE day — no mandays,
+  // cost per row = pax × (daily rate + allowance). Days go on each scope item.
+  const mpColsShown: Column<ManpowerEntry>[] = perLinePricing
+    ? mpCols.filter((c) => c.key !== 'mandays').map((c) => c.key === 'cost'
+      ? { ...c, label: 'Cost/day', render: (r: ManpowerEntry) => <Box sx={{ fontFamily: 'monospace' }}>{PHP(manpowerDailyRate([r]))}</Box> }
+      : c)
+    : mpCols;
+
   type Section = 'generalReqts' | 'components' | 'services' | 'manpower';
   const codePrefixOf = (s: Section): 'A' | 'B' | 'C' | null =>
     s === 'generalReqts' ? 'A' : s === 'components' ? 'B' : s === 'services' ? 'C' : null;
@@ -1320,9 +1357,8 @@ export default function QuotationEditor() {
     // No valid cost basis yet (e.g. mid-edit, or manpower cleared) — leave
     // whatever amounts are already there instead of zeroing them out.
     if (rate <= 0) return;
-    const mult = 1 + (quotation.laborMarkupPct || 0) / 100;
     const updated = quotation.services.map((s) =>
-      s.unitPrice == null && svcQty(s) > 0 ? { ...s, amount: svcQty(s) * rate * mult } : s,
+      s.unitPrice == null && svcQty(s) > 0 ? { ...s, amount: svcQty(s) * rate * svcMult(s) } : s,
     );
     if (updated.some((s, i) => s.amount !== quotation.services[i].amount)) {
       setField('services', updated);
@@ -1998,7 +2034,7 @@ export default function QuotationEditor() {
             <NumField label="Product Markup %" value={quotation.productMarkupPct} onChange={(v) => setField('productMarkupPct', v)} disabled={componentsLocked} sx={{ width: '100%' }} />
             <NumField label="Product Contingency %" value={quotation.productContingencyPct ?? 0} onChange={setProductContingency} helperText="Default for product rows" disabled={componentsLocked} sx={{ width: '100%' }} />
             <NumField label="General Req. Markup %" value={quotation.generalReqMarkupPct} onChange={(v) => setField('generalReqMarkupPct', v)} disabled={generalReqtsLocked} sx={{ width: '100%' }} />
-            <NumField label="Labor Markup %" value={quotation.laborMarkupPct} onChange={(v) => { setField('laborMarkupPct', v); if (perLinePricing) { setField('services', quotation.services.map((s) => { if (svcQty(s) <= 0 || svcUnitPrice(s) <= 0) return s; const mult = (1 + (((s.markupPct ?? v) || 0) / 100)) * (1 + ((quotation.ewtPct || 0) / 100)); return { ...s, amount: svcQty(s) * svcUnitPrice(s) * mult }; })); } }} helperText="Applied on top of manpower cost" disabled={servicesLocked} sx={{ width: '100%' }} />
+            <NumField label="Labor Markup %" value={quotation.laborMarkupPct} onChange={(v) => { setField('laborMarkupPct', v); if (perLinePricing) { setField('services', quotation.services.map((s) => { if (svcQty(s) <= 0 || svcUnitPrice(s) <= 0) return s; return { ...s, amount: svcQty(s) * svcUnitPrice(s) * svcMult(s, v) }; })); } }} helperText="Applied on top of manpower cost" disabled={servicesLocked} sx={{ width: '100%' }} />
             <NumField label="Labor Contingency %" value={quotation.globalContingencyPct} onChange={(v) => setField('globalContingencyPct', v)} helperText="Reserve, not applied to pricing" disabled={servicesLocked} sx={{ width: '100%' }} />
             <NumField
               label="Discount %"
@@ -2258,7 +2294,7 @@ export default function QuotationEditor() {
             </Stack>
             <Typography variant="caption" color="text.secondary">
               {quotation.servicesFromManpower && quotation.servicesPerLinePricing
-                ? 'Scope of Works — each deliverable priced individually. Manpower table below is the cost basis.'
+                ? 'Each scope item = days × price per day. Set the team for one day in the Manpower table below.'
                 : quotation.servicesFromManpower
                   ? 'Scope of Works — deliverables shown as bullets in the quotation, priced as a lump sum below.'
                   : 'Scope of Works — each deliverable priced individually.'}
@@ -2272,13 +2308,13 @@ export default function QuotationEditor() {
             {quotation.servicesFromManpower && (
               <>
                 <FormControlLabel
-                  control={<Switch size="small" checked={!!quotation.servicesPerLinePricing} onChange={(e) => setField('servicesPerLinePricing', e.target.checked)} disabled={servicesLocked} />}
-                  label={<Typography variant="caption">Per-line pricing</Typography>}
+                  control={<Switch size="small" checked={!!quotation.servicesPerLinePricing} onChange={(e) => setPerDayPricing(e.target.checked)} disabled={servicesLocked} />}
+                  label={<Typography variant="caption">Price per day</Typography>}
                 />
                 {quotation.servicesPerLinePricing && (
                   <FormControlLabel
                     control={<Switch size="small" checked={!!quotation.servicesItemizedExport} onChange={(e) => setField('servicesItemizedExport', e.target.checked)} disabled={servicesLocked} />}
-                    label={<Typography variant="caption">Show QTY/UOM in PDF &amp; Excel (else 1 LOT)</Typography>}
+                    label={<Typography variant="caption">Show days in PDF &amp; Excel (else 1 LOT)</Typography>}
                   />
                 )}
                 {!quotation.servicesPerLinePricing && (
@@ -2344,7 +2380,9 @@ export default function QuotationEditor() {
         {quotation.servicesFromManpower && (
           <Box sx={{ mt: 3 }}>
             <Stack direction="row" flexWrap="wrap" useFlexGap rowGap={1} columnGap={2} justifyContent="space-between" alignItems="center" mb={1}>
-              <Typography variant="body2" sx={{ fontWeight: 600 }}>Manpower (cost basis)</Typography>
+              <Typography variant="body2" sx={{ fontWeight: 600 }}>
+                {quotation.servicesPerLinePricing ? 'Manpower — team for 1 day' : 'Manpower (cost basis)'}
+              </Typography>
               <Stack direction="row" flexWrap="wrap" useFlexGap spacing={2} alignItems="center">
                 {!quotation.servicesPerLinePricing && (
                   <Typography variant="caption" color="text.secondary">
@@ -2356,7 +2394,7 @@ export default function QuotationEditor() {
             </Stack>
             <EditableTable
               rows={quotation.manpower}
-              columns={mpCols}
+              columns={mpColsShown}
               onChange={(idx, key, v) => updateRow('manpower', idx, key, v)}
               onDelete={(idx) => deleteRow('manpower', idx)}
               onReorder={(rows) => reorderRows('manpower', rows)}
@@ -2366,13 +2404,20 @@ export default function QuotationEditor() {
                 quotation.servicesPerLinePricing ? (
                   <>
                   <TableRow sx={{ bgcolor: 'grey.50' }}>
-                    <TableCell colSpan={mpCols.length} align="right" sx={{ fontWeight: 500, color: 'text.secondary' }}>Team Daily Rate</TableCell>
-                    <TableCell align="right" sx={{ fontFamily: 'monospace', color: 'text.secondary' }}>{PHP(teamDailyRate)}</TableCell>
+                    <TableCell colSpan={mpColsShown.length} align="right" sx={{ fontWeight: 600 }}>Team cost / day</TableCell>
+                    <TableCell align="right" sx={{ fontFamily: 'monospace', fontWeight: 600 }}>{PHP(teamDailyRate)}</TableCell>
                     <TableCell />
                   </TableRow>
                   <TableRow sx={{ bgcolor: 'grey.50' }}>
-                    <TableCell colSpan={mpCols.length} align="right" sx={{ fontWeight: 600 }}>Total Manpower Cost</TableCell>
-                    <TableCell align="right" sx={{ fontFamily: 'monospace', fontWeight: 600 }}>{PHP(totals.laborCost)}</TableCell>
+                    <TableCell colSpan={mpColsShown.length} align="right" sx={{ fontWeight: 500, color: 'text.secondary' }}>
+                      Price / day (with {quotation.laborMarkupPct || 0}% markup)
+                    </TableCell>
+                    <TableCell align="right" sx={{ fontFamily: 'monospace', color: 'text.secondary' }}>{PHP(teamDailyRate * svcMult({} as ServiceLine))}</TableCell>
+                    <TableCell />
+                  </TableRow>
+                  <TableRow sx={{ bgcolor: 'grey.50' }}>
+                    <TableCell colSpan={mpColsShown.length} align="right" sx={{ fontWeight: 500, color: 'text.secondary' }}>Total manpower cost (all scope days)</TableCell>
+                    <TableCell align="right" sx={{ fontFamily: 'monospace', color: 'text.secondary' }}>{PHP(totals.laborCost)}</TableCell>
                     <TableCell />
                   </TableRow>
                   </>
