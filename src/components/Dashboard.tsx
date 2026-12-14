@@ -1,4 +1,4 @@
-import React, { useState, useMemo, useRef, useEffect } from 'react';
+import React, { useState, useMemo, useRef, useEffect, useDeferredValue } from 'react';
 import {
   Box,
   Grid,
@@ -38,6 +38,8 @@ import {
   LinearProgress,
   Collapse,
   InputAdornment,
+  ToggleButton,
+  ToggleButtonGroup,
   useMediaQuery,
   useTheme,
 } from '@mui/material';
@@ -53,6 +55,8 @@ import {
   WarningAmber as WarningAmberIcon,
   Add as AddIcon,
   Search as SearchIcon,
+  ViewKanban as BoardIcon,
+  TableRows as TableIcon,
 } from '@mui/icons-material';
 import { Bar, XAxis, YAxis, CartesianGrid, Tooltip, ResponsiveContainer, PieChart, Pie, Cell, Legend, ComposedChart, Line } from 'recharts';
 import { Project, ProjectFilters, YearSummary } from '../types/Project';
@@ -253,6 +257,196 @@ const SpendCell: React.FC<{ m: ProjectMonitor; spend?: ProjectSpend; color: stri
   );
 };
 
+const SEVERITY_COLOR = ['#d32f2f', '#ed6c02'] as const;
+
+/** One project at a glance: used on the board and as the phone list. */
+const ProjectCard = React.memo<{ project: Project; m: ProjectMonitor; showStatus?: boolean; onOpen: (p: Project) => void }>(({ project, m, showStatus = true, onOpen }) => {
+  const accent = SEVERITY_COLOR[m.severityRank] ?? (m.closed ? '#bdbdbd' : NET_PACIFIC_COLORS.success);
+  const budgetColor = m.budgetUsedPct == null
+    ? '#bdbdbd'
+    : m.budgetUsedPct > 100 ? SEVERITY_COLOR[0] : m.budgetUsedPct >= 80 ? SEVERITY_COLOR[1] : NET_PACIFIC_COLORS.success;
+  const late = !m.closed && m.daysLeft != null && m.progress < 100;
+  return (
+    <Card
+      variant="outlined"
+      sx={{
+        borderLeft: `4px solid ${accent}`,
+        borderRadius: 2,
+        opacity: m.closed ? 0.75 : 1,
+        transition: 'box-shadow 120ms, transform 120ms',
+        '&:hover': { boxShadow: '0 4px 14px rgba(30, 74, 114, 0.15)', transform: 'translateY(-1px)' },
+      }}
+    >
+      <CardActionArea onClick={() => onOpen(project)} sx={{ p: 1.5 }}>
+        <Box sx={{ display: 'flex', alignItems: 'center', gap: 0.75, minWidth: 0 }}>
+          <Typography variant="caption" color="text.secondary" noWrap sx={{ flex: 1, minWidth: 0 }}>
+            {[project.project_no || (project.item_no ?? project.id), project.account_name].filter(Boolean).join(' · ')}
+          </Typography>
+          {project.with_acti && (
+            <Chip label="ACTI" size="small" color="primary" variant="outlined" title={project.partner_name || 'Joint with ACTI'}
+              sx={{ fontSize: '0.62rem', height: 16, flexShrink: 0 }} />
+          )}
+          {showStatus && (
+            <Chip
+              label={project.project_status || '—'}
+              size="small"
+              sx={{ backgroundColor: dataService.getStatusColor(project.project_status || ''), color: 'white', fontSize: '0.62rem', height: 18, fontWeight: 600, flexShrink: 0 }}
+            />
+          )}
+        </Box>
+        <Typography
+          variant="body2"
+          title={project.project_name}
+          sx={{
+            fontWeight: 600, lineHeight: 1.3, mt: 0.5, mb: 1,
+            display: '-webkit-box', WebkitLineClamp: 2, WebkitBoxOrient: 'vertical', overflow: 'hidden',
+          }}
+        >
+          {project.project_name}
+        </Typography>
+
+        <Box sx={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 1.5 }}>
+          <MiniBar value={m.progress} color={m.progress >= 100 ? NET_PACIFIC_COLORS.success : NET_PACIFIC_COLORS.primary}
+            label={`${Math.round(m.progress)}%`} caption="site" />
+          <MiniBar value={m.billedPct} color={NET_PACIFIC_COLORS.success} label={`${Math.round(m.billedPct)}%`} caption="billed" />
+        </Box>
+        {m.budgetUsedPct != null && (
+          <Box sx={{ mt: 1 }} title={`Spent ${dataService.formatCurrency(m.spent)} of ${dataService.formatCurrency(m.budget)} budget`}>
+            <MiniBar value={m.budgetUsedPct} color={budgetColor} label={formatCompact(m.spent)}
+              caption={`${Math.round(m.budgetUsedPct)}% of ${formatCompact(m.budget)} budget`} />
+          </Box>
+        )}
+
+        <Box sx={{ display: 'flex', justifyContent: 'space-between', alignItems: 'flex-end', gap: 1, mt: 1.25 }}>
+          <Box title={`Contract ${dataService.formatCurrency(m.contract)} · Unbilled ${dataService.formatCurrency(m.unbilled)}`}>
+            <Typography variant="body2" sx={{ fontWeight: 700, color: NET_PACIFIC_COLORS.secondary, lineHeight: 1.2 }}>
+              {formatCompact(m.contract)}
+            </Typography>
+            <Typography variant="caption" color="text.secondary">
+              {m.unbilled > 0 ? `${formatCompact(m.unbilled)} unbilled` : 'fully billed'}
+            </Typography>
+          </Box>
+          <Box sx={{ textAlign: 'right' }}>
+            {m.targetMs ? (
+              <>
+                <Typography variant="caption" component="div" color="text.secondary" sx={{ whiteSpace: 'nowrap' }}>
+                  {dataService.formatDate(m.targetMs)}
+                </Typography>
+                {late && m.daysLeft != null && (
+                  <Typography
+                    variant="caption"
+                    component="div"
+                    sx={{
+                      fontWeight: 600,
+                      whiteSpace: 'nowrap',
+                      color: m.daysLeft < 0 ? 'error.main' : m.daysLeft <= DUE_SOON_DAYS ? 'warning.dark' : 'text.secondary',
+                    }}
+                  >
+                    {m.daysLeft < 0 ? `${-m.daysLeft}d overdue` : m.daysLeft === 0 ? 'Due today' : `${m.daysLeft}d left`}
+                  </Typography>
+                )}
+              </>
+            ) : (
+              <Typography variant="caption" color="text.disabled">No target date</Typography>
+            )}
+          </Box>
+        </Box>
+
+        {m.flags.length > 0 && (
+          <Box sx={{ display: 'flex', flexWrap: 'wrap', gap: 0.5, mt: 1 }}>
+            {m.flags.map((f) => <FlagChip key={f.key} flag={f} />)}
+          </Box>
+        )}
+      </CardActionArea>
+    </Card>
+  );
+});
+ProjectCard.displayName = 'ProjectCard';
+
+interface BoardColumn {
+  key: string;
+  label: string;
+  hint?: string;
+  color: string;
+  projects: Project[];
+}
+
+/** One column of the status board: header with count and money, then the cards. */
+const BoardColumnView = React.memo<{
+  column: BoardColumn;
+  monitorMap: Record<string, ProjectMonitor>;
+  showStatus: boolean;
+  onOpen: (p: Project) => void;
+}>(({ column, monitorMap, showStatus, onOpen }) => {
+  const totals = column.projects.reduce(
+    (acc, p) => {
+      const m = monitorMap[String(p.id)];
+      if (m) { acc.contract += m.contract; acc.unbilled += m.unbilled; }
+      return acc;
+    },
+    { contract: 0, unbilled: 0 },
+  );
+  return (
+    <Paper
+      variant="outlined"
+      sx={{
+        width: { xs: '85vw', sm: 310 },
+        flexShrink: 0,
+        borderRadius: 2,
+        bgcolor: '#f4f7fb',
+        borderTop: `4px solid ${column.color}`,
+        display: 'flex',
+        flexDirection: 'column',
+        maxHeight: { xs: 'none', md: 'calc(100vh - 160px)' },
+        minHeight: { md: 360 },
+      }}
+    >
+      <Box sx={{ px: 1.5, pt: 1.25, pb: 1 }}>
+        <Box sx={{ display: 'flex', alignItems: 'center', gap: 1 }}>
+          <Box sx={{ width: 10, height: 10, borderRadius: '50%', bgcolor: column.color, flexShrink: 0 }} />
+          <Typography variant="subtitle2" sx={{ fontWeight: 700, flex: 1, minWidth: 0 }} noWrap title={column.label}>
+            {column.label}
+          </Typography>
+          <Chip label={column.projects.length} size="small" sx={{ height: 20, fontWeight: 700, bgcolor: 'white', border: '1px solid #e2e8f0' }} />
+        </Box>
+        <Typography variant="caption" color="text.secondary" component="div" sx={{ mt: 0.25 }}
+          title={`Contract ${dataService.formatCurrency(totals.contract)} · Unbilled ${dataService.formatCurrency(totals.unbilled)}`}>
+          {formatCompact(totals.contract)} contract · {formatCompact(totals.unbilled)} unbilled
+        </Typography>
+        {column.hint && (
+          <Typography variant="caption" color="text.disabled" component="div">{column.hint}</Typography>
+        )}
+      </Box>
+      <Stack spacing={1} sx={{ px: 1, pb: 1, overflowY: 'auto', flex: 1, '& > *': { flexShrink: 0 } }}>
+        {column.projects.map((p) => {
+          const m = monitorMap[String(p.id)];
+          return m ? <ProjectCard key={p.id} project={p} m={m} showStatus={showStatus} onOpen={onOpen} /> : null;
+        })}
+      </Stack>
+    </Paper>
+  );
+});
+BoardColumnView.displayName = 'BoardColumnView';
+
+type ViewMode = 'board' | 'table';
+type BoardGroup = 'status' | 'health';
+
+const HEALTH_COLUMNS: Omit<BoardColumn, 'projects'>[] = [
+  { key: 'critical', label: 'Needs action', hint: 'Overdue or over budget', color: SEVERITY_COLOR[0] },
+  { key: 'watch', label: 'Watch', hint: 'Due soon, budget or price at risk', color: SEVERITY_COLOR[1] },
+  { key: 'ontrack', label: 'On track', hint: 'No alerts', color: NET_PACIFIC_COLORS.success },
+  { key: 'wrapup', label: 'Wrap-up', hint: 'Work done: bill it or close it out', color: '#7e57c2' },
+  { key: 'closed', label: 'Closed', color: '#9e9e9e' },
+];
+
+function healthKey(m: ProjectMonitor): string {
+  if (m.closed) return 'closed';
+  if (m.severityRank === 0) return 'critical';
+  if (m.severityRank === 1) return 'watch';
+  if (m.severityRank === 2) return 'wrapup';
+  return 'ontrack';
+}
+
 const DASHBOARD_PREFS_KEY = 'projects-list-prefs';
 
 type DashboardListPrefs = {
@@ -269,6 +463,8 @@ type DashboardListPrefs = {
   sortKey: string;
   sortDir: 'asc' | 'desc';
   rowsPerPage: number;
+  viewMode: ViewMode;
+  boardGroup: BoardGroup;
 };
 
 function loadDashboardPrefs(): DashboardListPrefs {
@@ -286,6 +482,8 @@ function loadDashboardPrefs(): DashboardListPrefs {
     sortKey: 'alerts',
     sortDir: 'asc',
     rowsPerPage: 25,
+    viewMode: 'board',
+    boardGroup: 'status',
   };
   try {
     const raw = localStorage.getItem(DASHBOARD_PREFS_KEY);
@@ -309,6 +507,8 @@ function loadDashboardPrefs(): DashboardListPrefs {
       sortKey: typeof parsed.sortKey === 'string' && parsed.sortKey ? parsed.sortKey : 'project_no',
       sortDir: parsed.sortDir === 'asc' || parsed.sortDir === 'desc' ? parsed.sortDir : 'desc',
       rowsPerPage: [25, 50, 100].includes(parsed.rowsPerPage) ? parsed.rowsPerPage : defaults.rowsPerPage,
+      viewMode: parsed.viewMode === 'table' ? 'table' : 'board',
+      boardGroup: parsed.boardGroup === 'health' ? 'health' : 'status',
     };
   } catch {
     return defaults;
@@ -340,6 +540,8 @@ const Dashboard: React.FC<DashboardProps> = ({ onProjectSelect, refreshTrigger: 
   const [showCharts, setShowCharts] = useState(initPrefs.showCharts);
   const [page, setPage] = useState(0);
   const [rowsPerPage, setRowsPerPage] = useState(initPrefs.rowsPerPage);
+  const [viewMode, setViewMode] = useState<ViewMode>(initPrefs.viewMode);
+  const [boardGroup, setBoardGroup] = useState<BoardGroup>(initPrefs.boardGroup);
   const theme = useTheme();
   const isPhone = useMediaQuery(theme.breakpoints.down('sm'));
   const [filterActi, setFilterActi] = useState(initPrefs.filterActi);
@@ -369,8 +571,10 @@ const Dashboard: React.FC<DashboardProps> = ({ onProjectSelect, refreshTrigger: 
       sortKey: sortConfig.key,
       sortDir: sortConfig.direction,
       rowsPerPage,
+      viewMode,
+      boardGroup,
     });
-  }, [filters.searchTerm, filters.year, filters.client, statusFilter, activeOnly, attentionOnly, showDetails, showCharts, filterActi, sortConfig, rowsPerPage]);
+  }, [filters.searchTerm, filters.year, filters.client, statusFilter, activeOnly, attentionOnly, showDetails, showCharts, filterActi, sortConfig, rowsPerPage, viewMode, boardGroup]);
 
   // Any filter change goes back to the first page.
   useEffect(() => {
@@ -385,13 +589,8 @@ const Dashboard: React.FC<DashboardProps> = ({ onProjectSelect, refreshTrigger: 
   };
 
   const [loading, setLoading] = useState(true);
-  const [projects, setProjects] = useState<Project[]>([]);
+  const [allProjects, setAllProjects] = useState<Project[]>([]);
   const [addProjectDialogOpen, setAddProjectDialogOpen] = useState(false);
-  const [yearSummaries, setYearSummaries] = useState<YearSummary[]>([]);
-  const [statusDistribution, setStatusDistribution] = useState<{name: string, value: number}[]>([]);
-  const [uniqueStatuses, setUniqueStatuses] = useState<string[]>([]);
-  const [uniqueYears, setUniqueYears] = useState<number[]>([]);
-  const [uniqueClients, setUniqueClients] = useState<string[]>([]);
   const [spentByProject, setSpentByProject] = useState<Record<string, number>>({});
   const [spendMonitor, setSpendMonitor] = useState<ProjectSpendMonitor | null>(null);
   const [spendError, setSpendError] = useState('');
@@ -401,23 +600,80 @@ const Dashboard: React.FC<DashboardProps> = ({ onProjectSelect, refreshTrigger: 
   const csProjects = useQuotationStore((s) => s.projects);
   const quotations = useQuotationStore((s) => s.quotations);
 
-  // Load projects on component mount and when filters/refresh change
+  // One request for the whole list. The server reads the full collection on every
+  // call anyway, so year/client/search are applied here instead of refetching per keystroke.
   useEffect(() => {
-    const loadProjects = async () => {
-      setLoading(true);
-      try {
-        const data = await dataService.getProjects(filters);
-        setProjects(data);
-      } catch (error) {
+    let cancelled = false;
+    setLoading(true);
+    dataService.getProjects()
+      .then((data) => { if (!cancelled) setAllProjects(data); })
+      .catch((error) => {
         console.error('Error loading projects:', error);
-        setProjects([]);
-      } finally {
-        setLoading(false);
-      }
-    };
+        if (!cancelled) setAllProjects([]);
+      })
+      .finally(() => { if (!cancelled) setLoading(false); });
+    return () => { cancelled = true; };
+  }, [effectiveRefreshTrigger]);
 
-    loadProjects();
-  }, [filters, effectiveRefreshTrigger]);
+  // Typing stays responsive: the list re-filters on the deferred value.
+  const deferredSearch = useDeferredValue(filters.searchTerm);
+  const projects = useMemo(() => {
+    const term = (deferredSearch || '').trim().toLowerCase();
+    return allProjects.filter((p) => {
+      if (filters.year && p.year !== filters.year) return false;
+      if (filters.client && p.account_name !== filters.client) return false;
+      if (!term) return true;
+      return [p.project_name, p.account_name, p.ovp_number, p.project_no, p.po_number, p.qtn_no]
+        .some((v) => v != null && String(v).toLowerCase().includes(term));
+    });
+  }, [allProjects, filters.year, filters.client, deferredSearch]);
+
+  // Dropdown options and chart data, all from the one list.
+  const { uniqueStatuses, uniqueYears, uniqueClients, statusDistribution, yearChartData } = useMemo(() => {
+    const statuses = new Set<string>();
+    const years = new Set<number>();
+    const clients = new Set<string>();
+    const statusCount: Record<string, number> = {};
+    const byYear: Record<number, YearSummary & { totalBacklogs: number }> = {};
+    const thisYear = new Date().getFullYear();
+    allProjects.forEach((p) => {
+      if (p.project_status) statuses.add(p.project_status);
+      if (p.year) years.add(p.year);
+      const client = (p.account_name || '').trim();
+      if (client) clients.add(client);
+      const st = p.project_status || 'Unknown';
+      statusCount[st] = (statusCount[st] || 0) + 1;
+      const y = p.year || thisYear;
+      const row = byYear[y] ||= { year: y, projectCount: 0, totalContractAmount: 0, totalBilledAmount: 0, totalBacklogs: 0, totalOutstandingBalance: 0 };
+      const unbilled = dataService.getUnbilled(p);
+      row.projectCount += 1;
+      row.totalContractAmount += p.updated_contract_amount || 0;
+      row.totalBilledAmount += p.contract_billed || 0;
+      row.totalBacklogs += unbilled;
+      row.totalOutstandingBalance += unbilled;
+    });
+    let cumContract = 0;
+    let cumBilled = 0;
+    const chart = Object.values(byYear).sort((a, b) => a.year - b.year).map((row) => {
+      cumContract += row.totalContractAmount;
+      cumBilled += row.totalBilledAmount;
+      return {
+        ...row,
+        cumulativeContracts: cumContract,
+        cumulativeBilled: cumBilled,
+        completionPercentage: cumContract > 0 ? (cumBilled / cumContract) * 100 : 0,
+      };
+    });
+    return {
+      uniqueStatuses: Array.from(statuses).sort(),
+      uniqueYears: Array.from(years).sort((a, b) => b - a),
+      uniqueClients: Array.from(clients).sort((a, b) => a.localeCompare(b)),
+      statusDistribution: Object.entries(statusCount)
+        .map(([name, value]) => ({ name, value }))
+        .sort((a, b) => b.value - a.value),
+      yearChartData: chart,
+    };
+  }, [allProjects]);
 
   // Spend per project (split by liquidation / PO / other), untagged expenses and the
   // liquidation→Finance sync check, from GET /api/projects-monitor/spend.
@@ -463,49 +719,6 @@ const Dashboard: React.FC<DashboardProps> = ({ onProjectSelect, refreshTrigger: 
       cancelled = true;
     };
   }, [effectiveRefreshTrigger]);
-
-  // Load static data on mount
-  useEffect(() => {
-    const loadStaticData = async () => {
-      try {
-        const [statusDist, statuses, years] = await Promise.all([
-          dataService.getStatusDistribution(),
-          dataService.getUniqueStatuses(),
-          dataService.getUniqueYears()
-        ]);
-
-        const allProjects = await dataService.getProjects();
-        const yearGroups: Record<number, typeof allProjects> = {};
-
-        allProjects.forEach(project => {
-          const year = project.year || new Date().getFullYear();
-          if (!yearGroups[year]) yearGroups[year] = [];
-          yearGroups[year].push(project);
-        });
-
-        const calculatedYearSummaries = Object.entries(yearGroups).map(([year, projects]) => ({
-          year: parseInt(year),
-          projectCount: projects.length,
-          totalContractAmount: projects.reduce((sum, p) => sum + (p.updated_contract_amount || 0), 0),
-          totalBilledAmount: projects.reduce((sum, p) => sum + (p.contract_billed || 0), 0),
-          totalBacklogs: projects.reduce((sum, p) => sum + dataService.getUnbilled(p), 0),
-          totalOutstandingBalance: projects.reduce((sum, p) => sum + dataService.getUnbilled(p), 0)
-        })).sort((a, b) => a.year - b.year);
-
-        setYearSummaries(calculatedYearSummaries);
-        setStatusDistribution(statusDist.map(item => ({ name: item.label, value: item.value })));
-        setUniqueStatuses(statuses);
-        setUniqueYears(years);
-        const clientNames = Array.from(new Set(
-          allProjects.map((p) => (p.account_name || '').trim()).filter(Boolean),
-        )).sort((a, b) => a.localeCompare(b));
-        setUniqueClients(clientNames);
-      } catch (error) {
-        console.error('Error loading static data:', error);
-      }
-    };
-    loadStaticData();
-  }, [refreshTrigger]);
 
   // Budget = persisted project_budget, else manual override, else calcsheet cost.
   const monitorMap = useMemo(() => {
@@ -628,6 +841,35 @@ const Dashboard: React.FC<DashboardProps> = ({ onProjectSelect, refreshTrigger: 
     () => filteredProjects.slice(safePage * rowsPerPage, (safePage + 1) * rowsPerPage),
     [filteredProjects, safePage, rowsPerPage],
   );
+
+  // Board columns keep the list's sort order inside each column; empty columns are dropped.
+  const boardColumns = useMemo<BoardColumn[]>(() => {
+    if (boardGroup === 'health') {
+      const byKey: Record<string, Project[]> = {};
+      filteredProjects.forEach((p) => {
+        const m = monitorMap[String(p.id)];
+        if (!m) return;
+        (byKey[healthKey(m)] ||= []).push(p);
+      });
+      return HEALTH_COLUMNS
+        .map((c) => ({ ...c, projects: byKey[c.key] || [] }))
+        .filter((c) => c.projects.length > 0);
+    }
+    const byStatus: Record<string, Project[]> = {};
+    filteredProjects.forEach((p) => {
+      (byStatus[p.project_status || ''] ||= []).push(p);
+    });
+    const order = statusChips.filter((s) => byStatus[s]);
+    Object.keys(byStatus).forEach((s) => { if (!order.includes(s)) order.push(s); });
+    // Open work first, closed and cancelled columns at the end.
+    order.sort((a, b) => Number(isClosedStatus(a)) - Number(isClosedStatus(b)));
+    return order.map((s) => ({
+      key: s || '(blank)',
+      label: s || 'No status',
+      color: dataService.getStatusColor(s),
+      projects: byStatus[s],
+    }));
+  }, [boardGroup, filteredProjects, monitorMap, statusChips]);
 
   // "7 overdue · 2 over budget · …" for the needs-attention strip.
   const attentionBreakdown = useMemo(() => {
@@ -1594,31 +1836,55 @@ const Dashboard: React.FC<DashboardProps> = ({ onProjectSelect, refreshTrigger: 
               />
             )}
           </Box>
-          {isPhone ? (
-            <FormControl size="small" sx={{ minWidth: 150 }}>
-              <InputLabel>Sort by</InputLabel>
-              <Select
-                label="Sort by"
-                value={mobileSortOptions.some((o) => o.key === sortConfig.key) ? sortConfig.key : ''}
-                onChange={(e) => {
-                  const opt = mobileSortOptions.find((o) => o.key === e.target.value);
-                  if (opt) setSortConfig({ key: opt.key, direction: opt.dir });
-                }}
-              >
-                {mobileSortOptions.map((o) => <MenuItem key={o.key} value={o.key}>{o.label}</MenuItem>)}
-              </Select>
-            </FormControl>
-          ) : (
-            <FormControlLabel
-              control={<Switch size="small" checked={showDetails} onChange={(e) => setShowDetails(e.target.checked)} />}
-              label={<Typography variant="body2">Show PO / ACTI details</Typography>}
-              sx={{ mr: 0 }}
-            />
-          )}
+          <Stack direction="row" flexWrap="wrap" useFlexGap spacing={1.5} alignItems="center">
+            {viewMode === 'board' && (
+              <FormControl size="small" sx={{ minWidth: 140 }}>
+                <InputLabel>Group by</InputLabel>
+                <Select label="Group by" value={boardGroup} onChange={(e) => setBoardGroup(e.target.value as BoardGroup)}>
+                  <MenuItem value="status">Status</MenuItem>
+                  <MenuItem value="health">Health</MenuItem>
+                </Select>
+              </FormControl>
+            )}
+            {(viewMode === 'board' || isPhone) && (
+              <FormControl size="small" sx={{ minWidth: 150 }}>
+                <InputLabel>Sort by</InputLabel>
+                <Select
+                  label="Sort by"
+                  value={mobileSortOptions.some((o) => o.key === sortConfig.key) ? sortConfig.key : ''}
+                  onChange={(e) => {
+                    const opt = mobileSortOptions.find((o) => o.key === e.target.value);
+                    if (opt) setSortConfig({ key: opt.key, direction: opt.dir });
+                  }}
+                >
+                  {mobileSortOptions.map((o) => <MenuItem key={o.key} value={o.key}>{o.label}</MenuItem>)}
+                </Select>
+              </FormControl>
+            )}
+            {viewMode === 'table' && !isPhone && (
+              <FormControlLabel
+                control={<Switch size="small" checked={showDetails} onChange={(e) => setShowDetails(e.target.checked)} />}
+                label={<Typography variant="body2">Show PO / ACTI details</Typography>}
+                sx={{ mr: 0 }}
+              />
+            )}
+            <ToggleButtonGroup
+              size="small"
+              exclusive
+              value={viewMode}
+              onChange={(_, v: ViewMode | null) => { if (v) setViewMode(v); }}
+              aria-label="Project view"
+              sx={{ '& .MuiToggleButton-root': { textTransform: 'none', px: 1.25, py: 0.5, gap: 0.5 },
+                '& .Mui-selected': { color: `${NET_PACIFIC_COLORS.primary} !important`, bgcolor: 'rgba(44, 90, 160, 0.1) !important' } }}
+            >
+              <ToggleButton value="board" aria-label="Board view"><BoardIcon fontSize="small" />Board</ToggleButton>
+              <ToggleButton value="table" aria-label="Table view"><TableIcon fontSize="small" />Table</ToggleButton>
+            </ToggleButtonGroup>
+          </Stack>
         </Box>
 
         {/* Bulk Actions */}
-        {showBulkActions && (
+        {showBulkActions && viewMode === 'table' && (
           <Box sx={{ p: 2, bgcolor: 'grey.50', borderBottom: '1px solid #e0e0e0' }}>
             <Stack direction="row" flexWrap="wrap" useFlexGap spacing={2} alignItems="center" justifyContent="space-between">
               <Typography variant="body2" color="textSecondary">
@@ -1655,54 +1921,38 @@ const Dashboard: React.FC<DashboardProps> = ({ onProjectSelect, refreshTrigger: 
           </Box>
         )}
 
-        {isPhone && filteredProjects.length > 0 ? (
+        {viewMode === 'board' ? (
+          filteredProjects.length === 0 ? (
+            <Box sx={{ py: 6, textAlign: 'center' }}>
+              <Typography variant="body2" color="text.secondary">
+                {loading ? 'Loading projects…' : 'No projects match these filters.'}
+              </Typography>
+              {!loading && (activeOnly || statusFilter.length > 0 || attentionOnly) && (
+                <Button size="small" sx={{ mt: 1 }} onClick={() => { showAll(); setAttentionOnly(false); }}>
+                  Show all statuses
+                </Button>
+              )}
+            </Box>
+          ) : (
+            /* Status board: one column per status (or health group), scrolls sideways */
+            <Box sx={{ display: 'flex', gap: 1.5, p: 1.5, overflowX: 'auto', alignItems: 'flex-start' }}>
+              {boardColumns.map((col) => (
+                <BoardColumnView
+                  key={col.key}
+                  column={col}
+                  monitorMap={monitorMap}
+                  showStatus={boardGroup !== 'status'}
+                  onOpen={onProjectSelect}
+                />
+              ))}
+            </Box>
+          )
+        ) : isPhone && filteredProjects.length > 0 ? (
           /* Phones: one tappable card per project instead of the wide table */
           <Stack spacing={1} sx={{ p: 1 }}>
             {pagedProjects.map((project) => {
               const m = monitorMap[String(project.id)];
-              if (!m) return null;
-              const leftBorder = m.severityRank === 0 ? '#d32f2f' : m.severityRank === 1 ? '#ed6c02' : '#e0e0e0';
-              return (
-                <Card key={project.id} variant="outlined" sx={{ borderLeft: `3px solid ${leftBorder}`, opacity: m.closed ? 0.75 : 1 }}>
-                  <CardActionArea onClick={() => onProjectSelect(project)} sx={{ p: 1.25 }}>
-                    <Box sx={{ display: 'flex', justifyContent: 'space-between', alignItems: 'flex-start', gap: 1 }}>
-                      <Box sx={{ minWidth: 0 }}>
-                        <Typography variant="body2" sx={{ fontWeight: 600, lineHeight: 1.3 }}>{project.project_name}</Typography>
-                        <Typography variant="caption" color="text.secondary" noWrap component="div">
-                          {[project.project_no || (project.item_no ?? project.id), project.account_name, project.with_acti ? 'ACTI' : '']
-                            .filter(Boolean).join(' · ')}
-                        </Typography>
-                      </Box>
-                      <Chip
-                        label={project.project_status || '—'}
-                        size="small"
-                        sx={{ backgroundColor: dataService.getStatusColor(project.project_status || ''), color: 'white', fontSize: '0.62rem', height: 18, fontWeight: 600, flexShrink: 0 }}
-                      />
-                    </Box>
-                    <Box sx={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 1.5, mt: 1 }}>
-                      <MiniBar value={m.progress} color={m.progress >= 100 ? NET_PACIFIC_COLORS.success : NET_PACIFIC_COLORS.primary}
-                        label={`${Math.round(m.progress)}%`} caption="progress" />
-                      <MiniBar value={m.billedPct} color={NET_PACIFIC_COLORS.success} label={`${Math.round(m.billedPct)}%`} caption="billed" />
-                    </Box>
-                    <Box sx={{ display: 'flex', justifyContent: 'space-between', gap: 1, mt: 1 }}>
-                      <Typography variant="caption" color="text.secondary">
-                        Contract <Box component="span" sx={{ color: 'text.primary', fontWeight: 600 }}>{formatCompact(m.contract)}</Box>
-                        {' · '}Unbilled <Box component="span" sx={{ color: 'text.primary', fontWeight: 600 }}>{formatCompact(m.unbilled)}</Box>
-                      </Typography>
-                      {m.targetMs && (
-                        <Typography variant="caption" sx={{ whiteSpace: 'nowrap', color: !m.closed && m.daysLeft != null && m.daysLeft < 0 && m.progress < 100 ? 'error.main' : 'text.secondary' }}>
-                          {dataService.formatDate(m.targetMs)}
-                        </Typography>
-                      )}
-                    </Box>
-                    {m.flags.length > 0 && (
-                      <Box sx={{ display: 'flex', flexWrap: 'wrap', gap: 0.5, mt: 1 }}>
-                        {m.flags.map((f) => <FlagChip key={f.key} flag={f} />)}
-                      </Box>
-                    )}
-                  </CardActionArea>
-                </Card>
-              );
+              return m ? <ProjectCard key={project.id} project={project} m={m} onOpen={onProjectSelect} /> : null;
             })}
           </Stack>
         ) : (
@@ -1939,7 +2189,7 @@ const Dashboard: React.FC<DashboardProps> = ({ onProjectSelect, refreshTrigger: 
         </TableContainer>
         )}
 
-        {filteredProjects.length > 0 && (
+        {viewMode === 'table' && filteredProjects.length > 0 && (
           <TablePagination
             component="div"
             count={filteredProjects.length}
@@ -1977,20 +2227,7 @@ const Dashboard: React.FC<DashboardProps> = ({ onProjectSelect, refreshTrigger: 
               </Typography>
               <ResponsiveContainer width="100%" height={300}>
                 <ComposedChart
-                  data={yearSummaries.map((summary, index, arr) => {
-                    let cumulativeContracts = 0;
-                    let cumulativeBilled = 0;
-                    for (let i = 0; i <= index; i++) {
-                      cumulativeContracts += arr[i].totalContractAmount;
-                      cumulativeBilled += arr[i].totalBilledAmount;
-                    }
-                    return {
-                      ...summary,
-                      cumulativeContracts,
-                      cumulativeBilled,
-                      completionPercentage: cumulativeContracts > 0 ? (cumulativeBilled / cumulativeContracts * 100) : 0
-                    };
-                  })}
+                  data={yearChartData}
                   margin={{ top: 20, right: 20, bottom: 5, left: 0 }}
                 >
                   <defs>

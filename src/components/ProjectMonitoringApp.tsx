@@ -1,4 +1,4 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useCallback } from 'react';
 import { Box } from '@mui/material';
 import { useNavigate, useParams } from 'react-router-dom';
 import Dashboard from './Dashboard';
@@ -19,9 +19,9 @@ const ProjectMonitoringApp: React.FC = () => {
     void initCalcsheet();
   }, [initCalcsheet]);
 
-  const handleProjectSelect = (project: Project) => {
+  const handleProjectSelect = useCallback((project: Project) => {
     navigate(`/projects/${project.id}`);
-  };
+  }, [navigate]);
 
   const handleBackToDashboard = () => {
     setSelectedProject(null);
