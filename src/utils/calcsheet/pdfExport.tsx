@@ -430,15 +430,16 @@ function buildStyles(scale: number, plain = false) {
     summaryBar: { ...sectionTitle, marginTop: 0 },
 
     trHeader: {
-      flexDirection: 'row', backgroundColor: '#f2f2f2', padding: `${s(3)} ${s(6)}`,
+      flexDirection: 'row', padding: `${s(3)} ${s(6)}`,
     },
     cHeaderLabel: { fontSize: s(8.5), fontWeight: 700, color: TEXT },
     trChildHeader: {
       flexDirection: 'row', padding: `${s(2.5)} ${s(6)}`, paddingLeft: s(18),
     },
     cChildHeaderLabel: { fontSize: s(8.5), fontStyle: 'italic', color: TEXT },
-    // Heading rows are cell rows (column lines continue); a BOM header is shaded.
-    trHeadingFill: { backgroundColor: '#f2f2f2' },
+    // Heading rows are cell rows (column lines continue). A header is bold
+    // text only — no shading (TJ, 2026-12-15).
+    trHeadingFill: {},
     cSubLabel: { fontSize: s(8.5), fontWeight: 700, color: TEXT },
 
     th: { flexDirection: 'row', backgroundColor: HEAD_BG, fontSize: s(9), fontWeight: 700, borderTop: colRule },
