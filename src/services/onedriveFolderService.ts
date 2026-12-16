@@ -20,6 +20,7 @@
 
 import { onedriveConfig } from '../config/onedriveConfig';
 import { API_BASE } from '../config/api';
+import { withSafeMimeType } from '../utils/safeMime';
 
 export interface DriveItemRef {
   driveId?: string;
@@ -300,6 +301,11 @@ export async function getOrCreateChildFolderById(
  * Fetch a drive item's file content and return it as a Blob.
  * Callers are responsible for converting to a data URL (and applying EXIF
  * orientation correction) before passing to jsPDF's addImage.
+ *
+ * The blob is re-typed from an allow-list (PDF / common images, else
+ * application/octet-stream) using `filename` when given, else the server's
+ * type — an uploaded HTML or SVG file must never become a same-origin
+ * text/html blob: URL (the receipt viewer shows PDFs in an iframe).
  */
 export async function fetchDriveItemBlob(
   // eslint-disable-next-line @typescript-eslint/no-unused-vars
@@ -307,12 +313,13 @@ export async function fetchDriveItemBlob(
   // eslint-disable-next-line @typescript-eslint/no-unused-vars
   driveId: string,
   itemId: string,
+  filename?: string,
 ): Promise<Blob> {
   const res = await fetch(`${API_BASE}/api/onedrive/item/${encodeURIComponent(itemId)}/content`, {
     headers: authHeaders(),
   });
   if (!res.ok) throw new Error(`Fetch item content failed (${res.status})`);
-  return res.blob();
+  return withSafeMimeType(await res.blob(), filename);
 }
 
 /**

@@ -124,7 +124,7 @@ End-to-end integration with the corporate shared OneDrive (the `projects@iocontr
 - **UI**: on `CalcsheetProjectDetail`, an OneDrive row offers Sign-in / Open / Create proposal / Promote to execution / Link existing. The "Link existing" dialog now auto-scans for PCS-prefix matches and shows clickable suggestions before falling back to URL paste.
 - **Bulk auto-link**: button on the projects list (`Auto-link OneDrive (N)`) runs prefix-match across all unlinked projects sequentially with progress UI — main path for backfilling the 38 historicals.
 - **PDF on export**: when the user clicks Export PDF, the same blob is uploaded to the project's folder via `uploadFileToFolderById` (best-effort, never blocks the local download). Snackbar reports success/failure.
-- **Auth-callback page**: `public/auth-callback.html` exists from earlier popup-flow attempts; unused with redirect flow but harmless.
+- **Auth-callback page**: `public/auth-callback.html` was deleted on 2026-12-16 (security fixes); it was unused since the redirect flow.
 
 ### Change history
 
@@ -135,6 +135,7 @@ The phase-by-phase log and the full "Recent additions" change history — OneDri
 ## 4. Security
 
 - **Passwords are scrypt-hashed** (`server/passwords.js`, since 2026-10-26); legacy reversible records upgrade silently at next login. Always use `hashPassword` / `verifyPassword`, never compare `password_hash` by hand. The startup seed (`createDefaultUsers`) is gone — there are no default accounts in the code; a fresh database needs its first superadmin created by hand (see `docs/DATA_MODEL.md`).
+- **Security baseline (2026-12-16, `security/audit-fixes`)**: session docs are keyed by SHA-256 of the token (`sessionDocId`, `AUTH_SESSION_VERSION` = 3); passwords ≥ 8 chars; usernames/emails unique case-insensitively; `server/requestSafety.js` rejects `javascript:`-style values in any `*url/uri/href/link/src` body field and strips dotted keys; liquidation totals are recomputed from rows; the OneDrive proxy only reaches the app's own top-level folders (`ONEDRIVE_ALLOWED_ROOTS` overrides — add a new root there or in `ONEDRIVE_DEFAULT_ALLOWED_ROOTS` when a feature uses one); `firestore.rules` is deny-all (Admin SDK only); client links open via `src/utils/safeUrl.ts`, CSV cells via `src/utils/csv.ts`. Details in `docs/PROJECT_HISTORY.md` 2026-12-16.
 - **Public auth routes are rate-limited** via Firestore collection `login_throttle` (`server/loginThrottle.js`): 5 failed logins per account / 15 min → 15-min lock; 30 per address; register and forgot-password 5 per address per hour. A locked-out teammate simply waits; the lock expires on its own (a password reset by a superadmin does not clear it).
 - **Default-account passwords** (TJC, admin, user, projects) were readable in old git history; RJ was asked to rotate them on 2026-10-26 — confirm done. The old plaintext values must never be reused.
 - The 2026-10 audit notes live outside the repo (public) with Nylle; shipped fixes are logged in `docs/PROJECT_HISTORY.md` 2026-10-26.
@@ -146,7 +147,7 @@ The phase-by-phase log and the full "Recent additions" change history — OneDri
 1. **IOCT/ACTI cleanup**: original 66 quotations → 41 after dedup. Remaining duplicates are user-driven cleanup based on actual issued letterhead.
 2. **PCS2602005 customer override**: parser used General Info's "ACT" but folder says ADI (Analog B1P1 facility). Override customer in UI.
 3. **Stub projects need manual quotations**: `PCS2511032-EBC-00` (EBECOR), `PCS2508036-TPI-00` (Tann Group SCADA).
-4. **Authorization inside the app** (auth itself is now deny-by-default, see §6): `viewer` is self-registerable but only one route treats it as read-only; `POST /api/suppliers` (wipe-and-replace) and bulk `DELETE /api/projects` are open to every role because the Suppliers page and Dashboard rely on them. Needs a product decision from RJ before gating.
+4. **Authorization inside the app** (auth itself is deny-by-default, see §6): as of 2026-12-16 (`security/audit-fixes`), `viewer` is read-only for shared business data (`VIEWER_READ_ONLY` in `server/apiAccess.js`) but can still file its own forms; bulk `DELETE /api/projects` and `POST /api/projects/bulk` are admin-only; a non-admin `POST /api/suppliers` may remove at most one supplier/product. Still open for RJ: whether `user` should lose more write access (clients, invoices, calcsheet award).
 5. **14 kind-not-found reconciliation entries**: pre-existing file-resolution issue in `scripts/reconcile-legacy-import.js` (script can't locate some source xlsx by basename). Unrelated to the VAT fix. Worth a dedicated debug session if data integrity verification matters.
 6. **Outdated `firebase-functions` package** in `functions/package.json` — Firebase warns on deploy; upgrade involves breaking changes.
 7. **Password rotation** in Firestore (see Security section).

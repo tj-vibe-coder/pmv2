@@ -7,6 +7,7 @@ import {
 import DownloadIcon from '@mui/icons-material/Download';
 import { getPayrollRuns, getPayslipsForRun } from '../../utils/firebasePayroll';
 import { PayrollRun, Payslip } from '../../types/Payroll';
+import { csvRow } from '../../utils/csv';
 
 const fmt = (n: number) =>
   new Intl.NumberFormat('en-PH', { style: 'currency', currency: 'PHP' }).format(n);
@@ -55,7 +56,7 @@ const GovernmentContribTable: React.FC = () => {
       s.empPhilhealth.toFixed(2), s.erPhilhealth.toFixed(2), (s.empPhilhealth + s.erPhilhealth).toFixed(2),
       s.empPagibig.toFixed(2), s.erPagibig.toFixed(2), (s.empPagibig + s.erPagibig).toFixed(2),
     ]);
-    const csv = [headers, ...rows].map((r) => r.join(',')).join('\n');
+    const csv = [headers, ...rows].map((r) => csvRow(r)).join('\n');
     const blob = new Blob([csv], { type: 'text/csv' });
     const url = URL.createObjectURL(blob);
     const a = document.createElement('a');

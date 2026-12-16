@@ -75,6 +75,7 @@ import {
 import MoneyTrailButton from './finance/MoneyTrailButton';
 import { financeFocusToken, financeFocusUrl, parseFinanceFocus } from '../utils/financeTraceFocus';
 import { liquidationRowOrigin } from '../utils/financeModuleOrigins';
+import { safeOpen } from '../utils/safeUrl';
 import {
   checkDuplicates,
   computeImageHash,
@@ -959,7 +960,7 @@ export default function LiquidationFormPage() {
     setReceiptViewer({ receipt, url: receipt.file ? URL.createObjectURL(receipt.file) : null });
     if (receipt.file || !receipt.oneDriveId) return;
     try {
-      const blob = await fetchDriveItemBlob('server', 'server', receipt.oneDriveId);
+      const blob = await fetchDriveItemBlob('server', 'server', receipt.oneDriveId, receipt.filename);
       setReceiptViewer((prev) => (prev && prev.receipt.id === receipt.id ? { ...prev, url: URL.createObjectURL(blob) } : prev));
     } catch {
       setScanSnackbar({ open: true, severity: 'error', message: 'Could not load the receipt image. Use "Open in OneDrive" instead.' });
@@ -1840,7 +1841,7 @@ export default function LiquidationFormPage() {
         try {
           let blob: Blob | null = r.file ?? null;
           if (!blob && r.oneDriveId && odToken && driveId) {
-            blob = await fetchDriveItemBlob(odToken, driveId, r.oneDriveId);
+            blob = await fetchDriveItemBlob(odToken, driveId, r.oneDriveId, r.filename);
           }
           if (!blob) throw new Error('no source for receipt image');
           entries.push({ caption, dataUrl: await normalizeImageOrientation(blob) });
@@ -2928,7 +2929,7 @@ export default function LiquidationFormPage() {
                       </Tooltip>
                     )}
                     {r.webUrl && (
-                      <IconButton size="small" onClick={() => window.open(r.webUrl, '_blank', 'noopener')} title="Open in OneDrive">
+                      <IconButton size="small" onClick={() => safeOpen(r.webUrl)} title="Open in OneDrive">
                         <OpenInNewIcon fontSize="small" />
                       </IconButton>
                     )}

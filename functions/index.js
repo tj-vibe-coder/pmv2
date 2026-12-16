@@ -15,6 +15,9 @@ exports.api = onRequest(
     memory: '1GiB',
     timeoutSeconds: 300,
     invoker: 'public',
+    // Caps the bill if the API is flooded (each instance serves many requests
+    // at once). Raise it if real traffic ever queues.
+    maxInstances: 10,
   },
   app
 );

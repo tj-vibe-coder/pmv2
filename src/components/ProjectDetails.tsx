@@ -66,6 +66,7 @@ import { ensureExecutionFolder, resolveSharingUrl } from '../services/onedriveFo
 import { getSoasByProject } from '../services/soaService';
 import { listBillingStatements } from '../services/billingStatementService';
 import type { BillingStatement } from '../types/BillingStatement';
+import { safeOpen } from '../utils/safeUrl';
 
 const PROJECT_EXPENSES_KEY = 'projectExpenses';
 const MATERIAL_REQUESTS_KEY = 'materialRequests';
@@ -985,7 +986,7 @@ const ProjectDetails: React.FC<ProjectDetailsProps> = ({ project, onBack, onProj
                 color="success"
                 startIcon={<FolderIcon />}
                 endIcon={<OpenInNewIcon />}
-                onClick={() => window.open(project.executionFolderUrl, '_blank', 'noopener')}
+                onClick={() => safeOpen(project.executionFolderUrl)}
               >
                 Execution Folder
               </Button>

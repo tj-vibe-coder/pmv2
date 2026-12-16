@@ -51,6 +51,27 @@ const AGENT_ROUTES = [
   ['POST', /^\/api\/projects\/[^/]+\/updates$/],
 ];
 
+// 'viewer' accounts are staff who file their own liquidations, cash advances,
+// receipts and reports in the Employee Portal, but must not change company
+// records. Any non-GET request matching one of these is refused for a viewer.
+const VIEWER_READ_ONLY = [
+  /^\/api\/projects(\/|$)/,
+  /^\/api\/stats(\/|$)/,
+  /^\/api\/clients(\/|$)/,
+  /^\/api\/suppliers(\/|$)/,
+  /^\/api\/supplier-products(\/|$)/,
+  /^\/api\/calcsheet(\/|$)/,
+  /^\/api\/invoices(\/|$)/,
+  /^\/api\/soa(\/|$)/,
+  /^\/api\/bls(\/|$)/,
+  /^\/api\/pricelists(\/|$)/,
+  /^\/api\/schedule-(tasks|versions)(\/|$)/,
+  /^\/api\/finance-evidence(\/|$)/,
+  /^\/api\/agent-keys(\/|$)/,
+  /^\/api\/onedrive\/(move|rename|share)$/,
+  /^\/api\/onedrive\/item\/[^/]+(\/content)?$/, // DELETE item, PUT content
+];
+
 // Express routes case-insensitively and tolerates a trailing slash, so compare
 // the same way: '/API/Projects/' must not slip past as a non-API path.
 function normalizeApiPath(rawPath) {
@@ -64,6 +85,12 @@ function isApiPath(path) {
 function routeMatches(routes, method, path) {
   const verb = method === 'HEAD' ? 'GET' : method; // Express serves HEAD with the GET handler
   return routes.some(([routeVerb, pattern]) => routeVerb === verb && pattern.test(path));
+}
+
+function isViewerWriteBlocked(user, method, path) {
+  if (!user || user.role !== 'viewer') return false;
+  if (method === 'GET' || method === 'HEAD' || method === 'OPTIONS') return false;
+  return VIEWER_READ_ONLY.some((pattern) => pattern.test(path));
 }
 
 function createApiAccessGate({ getCurrentUser, isActiveUser }) {
@@ -87,6 +114,9 @@ function createApiAccessGate({ getCurrentUser, isActiveUser }) {
     if (user.agentScope && !routeMatches(AGENT_ROUTES, req.method, path)) {
       return res.status(403).json({ success: false, error: 'Not available to an agent key' });
     }
+    if (isViewerWriteBlocked(user, req.method, path)) {
+      return res.status(403).json({ success: false, error: 'Viewer accounts cannot change this' });
+    }
     return next();
   };
 }
@@ -95,6 +125,8 @@ module.exports = {
   PUBLIC_ROUTES,
   SCANNER_ROUTES,
   AGENT_ROUTES,
+  VIEWER_READ_ONLY,
+  isViewerWriteBlocked,
   normalizeApiPath,
   isApiPath,
   routeMatches,

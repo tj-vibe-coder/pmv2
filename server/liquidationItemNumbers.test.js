@@ -96,6 +96,9 @@ for (const file of ['server.js','functions/server.js']) {
       const context={app:{put:(_path,fn)=>handler=fn,post:(_path,fn)=>handler=fn},db,
         getCurrentUser:async()=>({id:'kim',role:'user',full_name:'Kim'}),console,
         parseLiqRows:raw=>typeof raw==='string'?JSON.parse(raw):raw||[],require:name=>require('../'+name)};
+      // The handlers call the server's total check (defined elsewhere in server.js).
+      const totalAt=source.indexOf('function liquidationTotalFromRows');
+      if (totalAt!==-1) vm.runInNewContext(source.slice(totalAt,source.indexOf('function parseLiqRows',totalAt)),context);
       vm.runInNewContext(source.slice(start,end),context);
       const changed=numberedRows(liq).map(row=>row.id===fixture.targetRowId?{...row,date:'2026-06-29'}:row);
       const res={status(code){status=code;return this;},json(body){result=body;return this;}};

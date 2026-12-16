@@ -273,7 +273,7 @@ const TaxFilerLedgerPage: React.FC = () => {
     if (!row.receiptRef?.oneDriveId) return;
     setViewer({ row, url: null });
     try {
-      const blob = await fetchDriveItemBlob('server', 'server', row.receiptRef.oneDriveId);
+      const blob = await fetchDriveItemBlob('server', 'server', row.receiptRef.oneDriveId, row.receiptRef.filename);
       setViewer((prev) => (prev && prev.row.id === row.id ? { ...prev, url: URL.createObjectURL(blob) } : prev));
     } catch {
       setToast({ msg: 'Could not load the receipt image. Use "Open in OneDrive" instead.', sev: 'error' });

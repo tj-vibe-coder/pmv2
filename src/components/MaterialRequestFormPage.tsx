@@ -45,6 +45,7 @@ import { SUPPLIERS_STORAGE_KEY, type Supplier } from './SuppliersPage';
 import PdfPreviewDialog from './PdfPreviewDialog';
 import { arialNarrowBase64 } from '../fonts/arialNarrowBase64';
 import { REPORT_COMPANIES, type ReportCompanyKey } from './ProjectDetails';
+import { csvRow, csvUnguard } from '../utils/csv';
 
 const STORAGE_KEY = 'materialRequests';
 const PO_STORAGE_KEY = 'purchaseOrders';
@@ -336,16 +337,16 @@ const MaterialRequestFormPage: React.FC = () => {
             r.deliveryLocation,
             r.status,
             idx + 1,
-            `"${(item.description || '').replace(/"/g, '""')}"`,
+            item.description || '',
             item.partNo || '',
             item.brand || '',
             item.quantity,
             item.unit || '',
-            `"${(item.notes || '').replace(/"/g, '""')}"`,
+            item.notes || '',
           ])
         : [[r.requestNo, r.projectName, r.requestDate, r.requestedBy, r.deliveryLocation, r.status, '', '—', '', '', '', '', '']])
     );
-    const csv = [headers.join(','), ...rows.map((row) => row.join(','))].join('\n');
+    const csv = [headers.join(','), ...rows.map((row) => csvRow(row))].join('\n');
     const blob = new Blob([csv], { type: 'text/csv;charset=utf-8;' });
     const url = URL.createObjectURL(blob);
     const a = document.createElement('a');
@@ -476,7 +477,7 @@ const MaterialRequestFormPage: React.FC = () => {
         const newItems: MaterialRequestItem[] = [];
         for (let i = 1; i < rows.length; i++) {
           const cells = rows[i];
-          const get = (c: number) => (c >= 0 && cells[c] !== undefined ? String(cells[c]).replace(/^"|"$/g, '').trim() : '');
+          const get = (c: number) => (c >= 0 && cells[c] !== undefined ? csvUnguard(String(cells[c]).replace(/^"|"$/g, '').trim()) : '');
           const desc = descCol >= 0 ? get(descCol) : '';
           const part = partCol >= 0 ? get(partCol) : '';
           const brand = brandCol >= 0 ? get(brandCol) : '';

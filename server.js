@@ -16,7 +16,8 @@ const { createFinanceTraceRouter } = require('./server/financeTraceRouter');
 const { createBackupsRouter } = require('./server/backups/router');
 const { createSoaRouter } = require('./server/soa/soaRouter');
 const { createBlsRouter } = require('./server/bls/blsRouter');
-const { createApiAccessGate } = require('./server/apiAccess');
+const { createApiAccessGate, PUBLIC_ROUTES, routeMatches, normalizeApiPath } = require('./server/apiAccess');
+const { createUnsafeUrlGuard, stripDottedKeys } = require('./server/requestSafety');
 const agentAccess = require('./server/agentAccess');
 const { hashPassword, verifyPassword } = require('./server/passwords');
 const { createLoginThrottle, clientAddress, retryMinutes } = require('./server/loginThrottle');
@@ -49,11 +50,21 @@ app.use(cors({
   },
   credentials: true,
 }));
-app.use(express.json({ limit: '50mb' }));
-app.use(express.urlencoded({ extended: true, limit: '50mb' }));
 // Every /api route requires an approved user unless server/apiAccess.js lists it
-// as public. Keep this above all routes (server/apiAccess.test.js checks).
+// as public. Keep this above all routes (server/apiAccess.test.js checks). It
+// runs before the body parsers (it only reads headers), so an anonymous caller
+// can't make the function buffer a 50 MB body before being turned away.
 app.use(createApiAccessGate({ getCurrentUser, isActiveUser }));
+// Public routes (login, register, ...) only ever carry a few fields.
+const smallJson = express.json({ limit: '64kb' });
+const largeJson = express.json({ limit: '50mb' });
+const smallForm = express.urlencoded({ extended: true, limit: '64kb' });
+const largeForm = express.urlencoded({ extended: true, limit: '50mb' });
+const isPublicApiRequest = (req) => routeMatches(PUBLIC_ROUTES, req.method, normalizeApiPath(req.path));
+app.use((req, res, next) => (isPublicApiRequest(req) ? smallJson : largeJson)(req, res, next));
+app.use((req, res, next) => (isPublicApiRequest(req) ? smallForm : largeForm)(req, res, next));
+// Links stored in any record must be http(s) (see server/requestSafety.js).
+app.use(createUnsafeUrlGuard());
 
 // Initialize Firebase Admin (Firestore)
 const admin = require('firebase-admin');
@@ -78,6 +89,8 @@ const loginThrottle = createLoginThrottle({
     // max counts the attempt that gets refused, so these allow 5 per hour.
     register: { max: 6, windowMs: 60 * 60 * 1000, lockMs: 60 * 60 * 1000 },
     forgot: { max: 6, windowMs: 60 * 60 * 1000, lockMs: 60 * 60 * 1000 },
+    // Paid Gemini calls (receipt parse / crop detect), per signed-in user.
+    'ai-receipt': { max: 300, windowMs: 60 * 60 * 1000, lockMs: 30 * 60 * 1000 },
   },
 });
 const tooManyAttempts = (ms) => {
@@ -125,20 +138,29 @@ function primaryClientContact(client) {
   return contacts.find((c) => c.isPrimary) || contacts[0] || null;
 }
 
-// Login sessions live in `auth_sessions`, doc id = the bearer token itself: a
-// crypto-random 256-bit value the server generates (see mintAuthSession) and
-// can look up but never has to decode. This replaces an earlier scheme where
+// Login sessions live in `auth_sessions`, doc id = SHA-256 of the bearer token
+// (see sessionDocId below). The token is a crypto-random 256-bit value the
+// server generates (see mintAuthSession) and can look up but never has to decode. This replaces an earlier scheme where
 // the token was an unsigned base64(userId:username:timestamp) string that
 // anyone who learned/guessed a user's Firestore doc id could forge by hand,
 // with no expiry ever enforced. See docs/agent/PROJECT_STATE.md 2026-08-17.
 const AUTH_SESSION_TTL_MS = 30 * 24 * 60 * 60 * 1000; // 30 days, absolute
 // Sessions minted before this version are refused. Bumping it logs everyone out
-// once (done for v2 after the 2026-10 audit: full backups had carried live tokens).
-const AUTH_SESSION_VERSION = 2;
+// once (done for v2 after the 2026-10 audit: full backups had carried live tokens;
+// v3 on 2026-12-16 when session docs started to be keyed by the token's hash).
+const AUTH_SESSION_VERSION = 3;
+
+// Session docs (auth_sessions, scanner_sessions) are keyed by the SHA-256 of the
+// bearer token, never the token itself, so anyone who can read Firestore (the
+// console, an export, a backup) still can't sign in as a user. Same idea as the
+// agent keys in server/agentAccess.js.
+function sessionDocId(token) {
+  return crypto.createHash('sha256').update(String(token)).digest('hex');
+}
 
 async function mintAuthSession(userId, username) {
   const token = crypto.randomBytes(32).toString('hex');
-  await db.collection('auth_sessions').doc(token).set({
+  await db.collection('auth_sessions').doc(sessionDocId(token)).set({
     userId,
     username,
     v: AUTH_SESSION_VERSION,
@@ -154,7 +176,8 @@ async function mintAuthSession(userId, username) {
 async function revokeUserSessions(userId, keepToken) {
   for (const collection of ['auth_sessions', 'scanner_sessions']) {
     const snap = await db.collection(collection).where('userId', '==', String(userId)).get();
-    const refs = snap.docs.filter((d) => d.id !== keepToken).map((d) => d.ref);
+    const keepId = keepToken ? sessionDocId(keepToken) : null;
+    const refs = snap.docs.filter((d) => d.id !== keepId).map((d) => d.ref);
     for (let i = 0; i < refs.length; i += 500) {
       const batch = db.batch();
       refs.slice(i, i + 500).forEach((ref) => batch.delete(ref));
@@ -185,7 +208,7 @@ async function lookupCurrentUser(req) {
     // Scanner (QR-paired) sessions use 'scan_'-prefixed tokens; everything
     // else is a login session minted by mintAuthSession.
     if (token.startsWith('scan_')) {
-      const sessSnap = await db.collection('scanner_sessions').doc(token).get();
+      const sessSnap = await db.collection('scanner_sessions').doc(sessionDocId(token)).get();
       if (!sessSnap.exists) return null;
       const sess = sessSnap.data();
       if (!sess || Date.now() > sess.expiresAt) return null;
@@ -193,7 +216,7 @@ async function lookupCurrentUser(req) {
       if (!su.exists) return null;
       return { id: su.id, ...su.data(), scannerScope: true };
     }
-    const sessSnap = await db.collection('auth_sessions').doc(token).get();
+    const sessSnap = await db.collection('auth_sessions').doc(sessionDocId(token)).get();
     if (!sessSnap.exists) return null;
     const sess = sessSnap.data();
     if (!sess || Date.now() > sess.expiresAt || (sess.v || 1) < AUTH_SESSION_VERSION) return null;
@@ -226,7 +249,19 @@ async function liquidationReceiptGraph() {
     return body;
   };
   return {
-    getItem: (id) => call(`${base}/${encodeURIComponent(id)}`),
+    // Receipt ids come from the submitted form, so only ever move/rename items
+    // that live under Liquidation Receipts (relabelReceipts counts a refusal as
+    // a failed move and leaves the receipt where it is).
+    async getItem(id) {
+      const item = await call(`${base}/${encodeURIComponent(id)}`);
+      const p = item && item.parentReference && typeof item.parentReference.path === 'string' ? item.parentReference.path : '';
+      let relative = p.slice(p.indexOf('root:') + 'root:'.length);
+      try { relative = decodeURIComponent(relative); } catch (_) { /* keep as-is */ }
+      if (p.indexOf('root:') === -1 || relative.split('/').filter(Boolean)[0] !== 'Liquidation Receipts') {
+        throw new Error('receipt is not under Liquidation Receipts');
+      }
+      return item;
+    },
     updateItem: (id, patch) => call(`${base}/${encodeURIComponent(id)}`, { method: 'PATCH', body: JSON.stringify(patch) }),
     async ensureSiblingFolder(folderId, name) {
       const folder = await call(`${base}/${encodeURIComponent(folderId)}`);
@@ -413,7 +448,7 @@ app.post('/api/auth/logout', async (req, res) => {
     // out locally.
     if (!token.startsWith('scan_')) {
       try {
-        await db.collection('auth_sessions').doc(token).delete();
+        await db.collection('auth_sessions').doc(sessionDocId(token)).delete();
       } catch (e) {
         console.error('Error revoking session on logout:', e.message);
       }
@@ -422,21 +457,43 @@ app.post('/api/auth/logout', async (req, res) => {
   res.json({ success: true });
 });
 
+// Passwords set anywhere (register, admin create/edit, reset) need this length;
+// change-password uses the same rule (server/changePassword.js).
+const MIN_PASSWORD_LENGTH = 8;
+const PASSWORD_TOO_SHORT = `Password must be at least ${MIN_PASSWORD_LENGTH} characters long`;
+
+// Usernames and emails are unique regardless of case, so "tjc" can't sit next to
+// "TJC" (allow-lists such as AI Assist compare upper-cased usernames). Firestore
+// has no case-insensitive query and `users` is small, so compare in memory.
+async function findUserConflict({ username, email, excludeId = null }) {
+  const norm = (v) => String(v || '').trim().toLowerCase();
+  const wantUser = username !== undefined ? norm(username) : null;
+  const wantEmail = email !== undefined ? norm(email) : null;
+  const snap = await db.collection('users').select('username', 'email').get();
+  for (const doc of snap.docs) {
+    if (excludeId && doc.id === excludeId) continue;
+    const d = doc.data();
+    if (wantUser && norm(d.username) === wantUser) return 'username';
+    if (wantEmail && norm(d.email) === wantEmail) return 'email';
+  }
+  return null;
+}
+
 app.post('/api/auth/register', async (req, res) => {
-  const { username, email, password, role = 'user' } = req.body;
+  const body = req.body || {};
+  const username = typeof body.username === 'string' ? body.username.trim() : '';
+  const email = typeof body.email === 'string' ? body.email.trim() : '';
+  const password = typeof body.password === 'string' ? body.password : '';
+  const role = body.role === undefined ? 'user' : body.role;
   if (!username || !email || !password) return res.json({ success: false, error: 'Username, email, and password are required' });
-  if (password.length < 6) return res.json({ success: false, error: 'Password must be at least 6 characters long' });
+  if (password.length < MIN_PASSWORD_LENGTH) return res.json({ success: false, error: PASSWORD_TOO_SHORT });
   const emailRegex = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
   if (!emailRegex.test(email)) return res.json({ success: false, error: 'Please enter a valid email address' });
   if (!['user', 'viewer'].includes(role)) return res.json({ success: false, error: 'Invalid role specified' });
   try {
     const budget = await loginThrottle.hit('register', clientAddress(req));
     if (budget.locked) return res.status(429).json({ success: false, error: tooManyAttempts(budget.retryAfterMs) });
-    const [uSnap, eSnap] = await Promise.all([
-      db.collection('users').where('username', '==', username).limit(1).get(),
-      db.collection('users').where('email', '==', email).limit(1).get(),
-    ]);
-    if (!uSnap.empty || !eSnap.empty) return res.json({ success: false, error: 'Username or email already exists' });
+    if (await findUserConflict({ username, email })) return res.json({ success: false, error: 'Username or email already exists' });
     const passwordHash = await hashPassword(String(password));
     const createdAt = Math.floor(Date.now() / 1000);
     const ref = await db.collection('users').add({ username, email, password_hash: passwordHash, role, approved: 0, full_name: null, designation: null, contact_number: null, created_at: createdAt, updated_at: createdAt });
@@ -529,15 +586,12 @@ usersRouter.post('/', async (req, res) => {
   if (!nextEmail) return res.status(400).json({ success: false, error: 'Email is required' });
   const emailRegex = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
   if (!emailRegex.test(nextEmail)) return res.status(400).json({ success: false, error: 'Please enter a valid email address' });
-  if (nextPassword.length < 6) return res.status(400).json({ success: false, error: 'Password must be at least 6 characters long' });
+  if (nextPassword.length < MIN_PASSWORD_LENGTH) return res.status(400).json({ success: false, error: PASSWORD_TOO_SHORT });
   if (!['superadmin', 'admin', 'user', 'viewer', 'tax_filer'].includes(role)) return res.status(400).json({ success: false, error: 'Invalid role specified' });
   try {
-    const [uSnap, eSnap] = await Promise.all([
-      db.collection('users').where('username', '==', nextUsername).limit(1).get(),
-      db.collection('users').where('email', '==', nextEmail).limit(1).get(),
-    ]);
-    if (!uSnap.empty) return res.status(409).json({ success: false, error: 'Username already exists' });
-    if (!eSnap.empty) return res.status(409).json({ success: false, error: 'Email already exists' });
+    const conflict = await findUserConflict({ username: nextUsername, email: nextEmail });
+    if (conflict === 'username') return res.status(409).json({ success: false, error: 'Username already exists' });
+    if (conflict === 'email') return res.status(409).json({ success: false, error: 'Email already exists' });
     const passwordHash = await hashPassword(nextPassword);
     const now = Math.floor(Date.now() / 1000);
     const ref = await db.collection('users').add({
@@ -634,7 +688,7 @@ usersRouter.post('/reset-requests/:id/resolve', async (req, res) => {
     let status = 'dismissed';
     if (password !== undefined && String(password).length > 0) {
       const nextPassword = String(password);
-      if (nextPassword.length < 6) return res.status(400).json({ success: false, error: 'Password must be at least 6 characters long' });
+      if (nextPassword.length < MIN_PASSWORD_LENGTH) return res.status(400).json({ success: false, error: PASSWORD_TOO_SHORT });
       const userRef = db.collection('users').doc(String(reqData.user_id));
       const userDoc = await userRef.get();
       if (!userDoc.exists) return res.status(404).json({ success: false, error: 'User no longer exists' });
@@ -671,7 +725,7 @@ usersRouter.patch('/:id', async (req, res) => {
   }
   if (password !== undefined && String(password).length > 0) {
     const nextPassword = String(password);
-    if (nextPassword.length < 6) return res.status(400).json({ success: false, error: 'Password must be at least 6 characters long' });
+    if (nextPassword.length < MIN_PASSWORD_LENGTH) return res.status(400).json({ success: false, error: PASSWORD_TOO_SHORT });
     updates.password_hash = await hashPassword(nextPassword);
   }
   if (full_name !== undefined) updates.full_name = full_name == null ? null : String(full_name).trim();
@@ -695,13 +749,10 @@ usersRouter.patch('/:id', async (req, res) => {
       const saSnap = await db.collection('users').where('role', '==', 'superadmin').get();
       if (saSnap.size <= 1) return res.status(400).json({ success: false, error: 'Cannot remove access from the last superadmin' });
     }
-    if (updates.username) {
-      const snap = await db.collection('users').where('username', '==', updates.username).limit(1).get();
-      if (!snap.empty && snap.docs[0].id !== targetId) return res.status(409).json({ success: false, error: 'Username already exists' });
-    }
-    if (updates.email) {
-      const snap = await db.collection('users').where('email', '==', updates.email).limit(1).get();
-      if (!snap.empty && snap.docs[0].id !== targetId) return res.status(409).json({ success: false, error: 'Email already exists' });
+    if (updates.username || updates.email) {
+      const conflict = await findUserConflict({ username: updates.username, email: updates.email, excludeId: targetId });
+      if (conflict === 'username') return res.status(409).json({ success: false, error: 'Username already exists' });
+      if (conflict === 'email') return res.status(409).json({ success: false, error: 'Email already exists' });
     }
     await ref.update(updates);
     const accessChanged = updates.password_hash
@@ -867,7 +918,7 @@ app.get('/api/projects/:id', async (req, res) => {
 });
 
 app.post('/api/projects', async (req, res) => {
-  const projectData = { ...req.body };
+  const projectData = stripDottedKeys({ ...req.body });
   delete projectData.id;
   try {
     if (projectData.client_id) {
@@ -894,7 +945,20 @@ app.post('/api/projects', async (req, res) => {
   }
 });
 
+// Admin/superadmin only (bulk import and bulk delete replace or wipe the whole
+// project list; staff edit projects one at a time).
+async function requireAdminUser(req, res) {
+  const user = await requireActiveUser(req, res);
+  if (!user) return null;
+  if (user.role !== 'superadmin' && user.role !== 'admin') {
+    res.status(403).json({ success: false, error: 'Admin only' });
+    return null;
+  }
+  return user;
+}
+
 app.post('/api/projects/bulk', async (req, res) => {
+  if (!(await requireAdminUser(req, res))) return;
   const projects = req.body.projects;
   if (!Array.isArray(projects)) return res.status(400).json({ error: 'Projects must be an array' });
   try {
@@ -949,7 +1013,7 @@ app.post('/api/projects/bulk', async (req, res) => {
 
 app.put('/api/projects/:id', async (req, res) => {
   const { id } = req.params;
-  const projectData = { ...req.body };
+  const projectData = stripDottedKeys({ ...req.body });
   delete projectData.id;
   try {
     if (projectData.client_id) {
@@ -982,6 +1046,7 @@ app.put('/api/projects/:id', async (req, res) => {
 });
 
 app.delete('/api/projects', async (req, res) => {
+  if (!(await requireAdminUser(req, res))) return;
   const { ids } = req.body;
   if (!Array.isArray(ids)) return res.status(400).json({ error: 'IDs must be an array' });
   try {
@@ -1684,10 +1749,50 @@ async function syncExpenseFundingInvestment(id, collection, doc) {
   }
 }
 
+// Non-admin expense writes may only record their own spending. Synced rows
+// (po_sync / migrated) are shown to every finance user and counted in the P&L,
+// so only admins may create them; a liquidation_sync row must come from one of
+// the caller's own liquidations and carry that row's amount. Also drops fields a
+// non-admin must not set (createdAt back-dating, links into the admin-only
+// investments ledger, and sync keys on manual rows that would block a real
+// sync's dedup). Mutates the body; resolves to an error message or null.
+const STAFF_EXPENSE_SOURCE_TYPES = new Set(['manual', 'receipt_scan', 'liquidation_sync']);
+async function vetExpenseWriteForStaff(user, body) {
+  if (user.role === 'superadmin' || user.role === 'admin') return null;
+  const items = Array.isArray(body && body.expenses) ? body.expenses : [body];
+  const liquidations = new Map();
+  for (const e of items) {
+    if (!e || typeof e !== 'object') continue;
+    delete e.createdAt;
+    if (e.fundingSource && typeof e.fundingSource === 'object') delete e.fundingSource.linkedInvestmentId;
+    const type = e.sourceType || 'manual';
+    if (!STAFF_EXPENSE_SOURCE_TYPES.has(type)) return 'Only an admin can record synced expenses';
+    if (type !== 'liquidation_sync') {
+      delete e.sourcePoId; delete e.sourcePoItemId; delete e.sourceLiquidationId; delete e.sourceLiquidationRowId;
+      continue;
+    }
+    const liqId = e.sourceLiquidationId ? String(e.sourceLiquidationId) : '';
+    if (!liqId || !e.sourceLiquidationRowId) return 'A liquidation expense must name its liquidation and row';
+    if (!liquidations.has(liqId)) {
+      const snap = await db.collection('liquidations').doc(liqId).get();
+      liquidations.set(liqId, snap.exists ? snap.data() : null);
+    }
+    const liq = liquidations.get(liqId);
+    if (!liq || liq.user_id !== user.id) return 'That liquidation is not yours';
+    const row = parseLiqRows(liq.rows_json).find((r) => r && String(r.id) === String(e.sourceLiquidationRowId));
+    if (!row || Math.abs((Number(row.amount) || 0) - (Number(e.amount) || 0)) > 0.005) {
+      return 'A liquidation expense must match a row of that liquidation';
+    }
+  }
+  return null;
+}
+
 app.post('/api/project-expenses', async (req, res) => {
   const user = await getCurrentUser(req);
   if (!user) return res.status(401).json({ success: false, error: 'Unauthorized' });
   try {
+    const staffError = await vetExpenseWriteForStaff(user, req.body || {});
+    if (staffError) return res.status(403).json({ success: false, error: staffError });
     const body = req.body;
     const now = new Date().toISOString();
     // Batch insert: body.expenses is an array
@@ -2571,7 +2676,9 @@ app.post('/api/liquidations', async (req, res) => {
   let { form_no } = req.body;
   const rawRows = rows_json || [];
   let receipts = receipts_json ? (typeof receipts_json === 'string' ? JSON.parse(receipts_json) : receipts_json) : [];
-  const total = parseFloat(total_amount) || 0;
+  const totals = liquidationTotalFromRows(rawRows, total_amount);
+  if (totals.error) return res.status(400).json({ success: false, error: totals.error });
+  const total = totals.total;
   const now = Math.floor(Date.now() / 1000);
   const liqStatus = status === 'submitted' ? 'submitted' : 'draft';
   const caId = ca_id ? String(ca_id) : null;
@@ -2655,7 +2762,9 @@ app.put('/api/liquidations/:id', async (req, res) => {
     const guarded = require('./server/liquidationReceiptGuard').keepStoredReceipts(existing.receipts_json, receipts, req.body.removed_receipt_ids);
     if (guarded.restored.length) console.warn(`[liquidation] PUT ${id} omitted ${guarded.restored.length} stored receipt(s) without deleting them; kept them`);
     receipts = guarded.receipts;
-    const total = parseFloat(total_amount) || 0;
+    const totals = liquidationTotalFromRows(rows_json || [], total_amount);
+    if (totals.error) return res.status(400).json({ success: false, error: totals.error });
+    const total = totals.total;
     const now = Math.floor(Date.now() / 1000);
     const liqStatus = status === 'submitted' ? 'submitted' : 'draft';
     const caId = ca_id ? String(ca_id) : null;
@@ -3180,6 +3289,26 @@ app.delete('/api/liquidations/:id', async (req, res) => {
 // project_expenses rows synced from this liquidation — and snapshots the
 // before/after state to liquidation_revision_audit.
 
+// A liquidation's total is the sum of its rows. The browser sends total_amount
+// too, but it moves money (it is taken off the cash advance balance and any
+// excess becomes a reimbursement claim), so the server recomputes it and
+// refuses a total that is negative or doesn't match the rows.
+function liquidationTotalFromRows(rowsJson, clientTotal) {
+  let sum = 0;
+  for (const row of parseLiqRows(rowsJson)) {
+    const amount = Number(row && row.amount);
+    if (row && row.amount !== undefined && row.amount !== '' && !Number.isFinite(amount)) return { error: 'Every row amount must be a number' };
+    sum += Number.isFinite(amount) ? amount : 0;
+  }
+  const total = Math.round(sum * 100) / 100;
+  if (total < 0) return { error: 'A liquidation total cannot be negative' };
+  if (clientTotal !== undefined && clientTotal !== null && clientTotal !== '') {
+    const sent = Number(clientTotal);
+    if (!Number.isFinite(sent) || Math.abs(sent - total) > 0.01) return { error: 'The total does not match the rows' };
+  }
+  return { total };
+}
+
 function parseLiqRows(rowsJson) {
   if (Array.isArray(rowsJson)) return rowsJson;
   if (typeof rowsJson !== 'string') return [];
@@ -3443,11 +3572,13 @@ app.post('/api/liquidations/:id/propose-edit', async (req, res) => {
       receipts_json = guarded.receipts;
     }
     if (parseLiqRows(rows_json).length === 0) return res.status(400).json({ success: false, error: 'Revision needs at least one row' });
+    const revisionTotals = liquidationTotalFromRows(rows_json, total_amount);
+    if (revisionTotals.error) return res.status(400).json({ success: false, error: revisionTotals.error });
     if (liq.pending_revision && liq.pending_revision.proposed_by !== user.id && user.role !== 'superadmin') return res.status(409).json({ success: false, error: 'Another edit is pending approval' });
     const prepared = await require('./server/liquidationItemNumbers').reserveNumberedRows(db, ref, parseLiqRows(rows_json), user);
     const rows = prepared.rows.map(row => ({ ...row, physicalItemNo: prepared.numbering.numbers[row.id] }));
     if (rows.length === 0) return res.status(400).json({ success: false, error: 'Revision needs at least one row' });
-    const total = parseFloat(total_amount) || 0;
+    const total = revisionTotals.total;
     // No CA-overspend guard here, matching POST /api/liquidations and
     // applyLiquidationRevision: overspend against a CA is never blocked, the
     // excess just becomes a tracked reimbursement. A prior version of this
@@ -3634,11 +3765,42 @@ app.get('/api/suppliers', async (req, res) => {
 });
 
 app.post('/api/suppliers', async (req, res) => {
+  const user = await requireActiveUser(req, res);
+  if (!user) return;
   const list = req.body;
   if (!Array.isArray(list)) return res.status(400).json({ error: 'Body must be an array of suppliers' });
+  // Validate the whole list BEFORE deleting anything: a malformed entry used to
+  // throw halfway through, after both collections had already been wiped.
+  const validId = (v) => typeof v === 'string' && v.trim() !== '' && !v.includes('/') && v.length <= 200;
+  const seenSupplierIds = new Set();
+  const seenProductIds = new Set();
+  for (const s of list) {
+    if (!s || typeof s !== 'object' || !validId(s.id) || seenSupplierIds.has(s.id)) {
+      return res.status(400).json({ error: 'Every supplier needs a unique id' });
+    }
+    seenSupplierIds.add(s.id);
+    if (s.products !== undefined && !Array.isArray(s.products)) return res.status(400).json({ error: 'Supplier products must be an array' });
+    for (const p of s.products || []) {
+      if (!p || typeof p !== 'object' || !validId(p.id) || seenProductIds.has(p.id)) {
+        return res.status(400).json({ error: 'Every supplier product needs a unique id' });
+      }
+      seenProductIds.add(p.id);
+    }
+  }
   try {
-    // Delete all existing suppliers and products
     const [suppSnap, prodSnap] = await Promise.all([db.collection('suppliers').get(), db.collection('supplier_products').get()]);
+    // Saving the list replaces it, so a save that drops suppliers or products
+    // removes them. Only admins may remove in bulk this way; staff remove one
+    // supplier at a time (DELETE /api/suppliers/:id) and can't wipe the list.
+    const isAdmin = user.role === 'superadmin' || user.role === 'admin';
+    // Removing one supplier also removes its products; that's still "one".
+    const removedSupplierIds = new Set(suppSnap.docs.filter((d) => !seenSupplierIds.has(d.id)).map((d) => d.id));
+    const removedLooseProducts = prodSnap.docs
+      .filter((d) => !seenProductIds.has(d.id) && !removedSupplierIds.has(d.data().supplier_id)).length;
+    if (!isAdmin && removedSupplierIds.size + removedLooseProducts > 1) {
+      return res.status(403).json({ error: `This save would remove ${removedSupplierIds.size} supplier(s) and ${removedLooseProducts} product(s). Only an admin can remove more than one at a time.` });
+    }
+    // Delete all existing suppliers and products
     const BATCH_SIZE = 500;
     for (let i = 0; i < suppSnap.docs.length; i += BATCH_SIZE) {
       const batch = db.batch();
@@ -5003,7 +5165,8 @@ app.put('/api/calcsheet/projects/:id', async (req, res) => {
     // can mask the real ID during debugging. `createdBy`/`createdByName` are
     // stamped at creation and stay factual — never updatable.
     // `awarded` (the price lock) is only written by /award and /unaward.
-    const { id: _ignored, createdBy: _cb, createdByName: _cbn, awarded: _aw, ...body } = req.body || {};
+    // stripDottedKeys: `{"awarded.price": …}` would otherwise reach into the lock.
+    const { id: _ignored, createdBy: _cb, createdByName: _cbn, awarded: _aw, ...body } = stripDottedKeys(req.body || {});
     const update = { ...body, updatedAt: new Date().toISOString() };
     await db.collection('calcsheet_projects').doc(req.params.id).update(update);
     res.json({ success: true });
@@ -5260,7 +5423,7 @@ app.put('/api/calcsheet/quotations/:id', async (req, res) => {
     // `remarks` is a changelog note for this save, not a quotation field —
     // strip it here so it never lands in calcsheet_quotations; it's attached
     // to the version snapshot below instead.
-    const { id: _ignored, remarks, ...body } = req.body || {};
+    const { id: _ignored, remarks, ...body } = stripDottedKeys(req.body || {});
     const update = { ...body, updatedAt: new Date().toISOString() };
     const ref = db.collection('calcsheet_quotations').doc(req.params.id);
     // Snapshot the pre-save state into calcsheet_quotation_versions so edits
@@ -6054,7 +6217,7 @@ app.post('/api/invoices', async (req, res) => {
   const user = await requireActiveUser(req, res);
   if (!user) return;
   try {
-    const data = stripUndefinedFields({ ...req.body });
+    const data = stripUndefinedFields(stripDottedKeys({ ...req.body }));
     delete data.id;
     data.created_at = new Date().toISOString();
     data.updated_at = new Date().toISOString();
@@ -6071,7 +6234,7 @@ app.put('/api/invoices/:id', async (req, res) => {
   if (!user) return;
   const { id } = req.params;
   try {
-    const data = stripUndefinedFields({ ...req.body });
+    const data = stripUndefinedFields(stripDottedKeys({ ...req.body }));
     delete data.id;
     data.updated_at = new Date().toISOString();
     const ref = db.collection('invoices').doc(id);
@@ -6872,16 +7035,42 @@ async function ensureFolderByPath(token, driveId, folderPath) {
   return { id: current.id, webUrl: current.webUrl || '', name: current.name };
 }
 
-// The proxy below works on the whole corporate drive, but nothing in the app uses
-// the '00 System' tree through it (system backups are written server-side), and
-// older backups there hold credentials. So the proxy refuses that tree, by path
-// and — for routes that take an item id — by looking up where the item lives.
+// The proxy below acts on the corporate drive with an app-only token, for any
+// signed-in user. It only reaches the top-level folders the app itself uses;
+// everything else on the drive (and always '00 System', whose older backups hold
+// credentials) is refused, by path and — for routes that take an item id — by
+// looking up where the item lives. ONEDRIVE_ALLOWED_ROOTS (comma-separated
+// folder names) replaces the default list, e.g. when a new feature adds a root;
+// refusals are logged with the root's name so a missed one is easy to spot.
 const ONEDRIVE_BLOCKED_ROOTS = ['00 system'];
+const ONEDRIVE_DEFAULT_ALLOWED_ROOTS = [
+  '00 Proposal', '01 Execution', '00 Overhead Receipts', '00 Finance', 'Project Receipts',
+  'Liquidation Receipts', 'Cash Advance Receipts', 'Cash Advance Proofs', 'Reimbursement Proofs',
+  '02 Overhead', // older overhead receipts and the receipt inbox (ONEDRIVE_OVERHEAD_ROOT / _INBOX_ROOT)
+];
+const ONEDRIVE_ALLOWED_ROOTS = (() => {
+  const env = (typeof process !== 'undefined' && process.env) || {};
+  const list = String(env.ONEDRIVE_ALLOWED_ROOTS || ONEDRIVE_DEFAULT_ALLOWED_ROOTS.join(',')).split(',');
+  // Folders configured elsewhere are always reachable through their top folder.
+  for (const key of ['ONEDRIVE_OVERHEAD_ROOT', 'ONEDRIVE_INBOX_ROOT', 'ONEDRIVE_PROPOSAL_ROOT', 'ONEDRIVE_EXECUTION_ROOT']) {
+    if (env[key]) list.push(String(env[key]).replace(/\\/g, '/').split('/').map((s) => s.trim()).filter(Boolean)[0] || '');
+  }
+  return list.map((s) => s.trim().toLowerCase()).filter(Boolean);
+})();
 
+function isAllowedDriveRoot(name) {
+  const root = String(name || '').trim().toLowerCase();
+  return !ONEDRIVE_BLOCKED_ROOTS.includes(root) && ONEDRIVE_ALLOWED_ROOTS.includes(root);
+}
+
+// An empty path is the drive root itself (listing it is filtered separately).
 function isBlockedDrivePath(drivePath) {
   const segments = String(drivePath || '').replace(/\\/g, '/').split('/').map((s) => s.trim()).filter(Boolean);
   if (segments.some((s) => s === '.' || s === '..')) return true; // URL parsing would resolve these
-  return segments.length > 0 && ONEDRIVE_BLOCKED_ROOTS.includes(segments[0].toLowerCase());
+  if (segments.length === 0) return false;
+  if (isAllowedDriveRoot(segments[0])) return false;
+  console.warn('[onedrive] refused a path outside the allowed folders, under:', segments[0]);
+  return true;
 }
 
 // Uses parentReference.path when Graph sends it; otherwise walks up parent ids
@@ -6914,6 +7103,24 @@ async function isBlockedDriveItem(token, driveId, itemId) {
 
 const ONEDRIVE_BLOCKED_RESPONSE = { error: 'This OneDrive folder is not available through the app' };
 
+// Uploads go into the shared company drive and are later opened by other staff,
+// in OneDrive and (as a blob) inside this app. Refuse types a browser or
+// Windows would execute, and cap the size (base64 is ~4/3 of the bytes).
+const ONEDRIVE_BLOCKED_UPLOAD_EXTENSIONS = new Set([
+  'html', 'htm', 'xhtml', 'shtml', 'mht', 'mhtml', 'svg', 'svgz', 'xml', 'xsl', 'xslt', 'js', 'mjs', 'hta',
+  'exe', 'msi', 'bat', 'cmd', 'com', 'ps1', 'psm1', 'vbs', 'vbe', 'wsf', 'scr', 'pif', 'jar', 'lnk', 'reg', 'dll', 'cpl',
+]);
+const ONEDRIVE_MAX_UPLOAD_BYTES = 30 * 1024 * 1024;
+function uploadProblem(filename, contentBase64) {
+  const name = String(filename || '');
+  if (!name || /[\\/]/.test(name) || name === '.' || name === '..') return 'Invalid file name';
+  const ext = name.includes('.') ? name.toLowerCase().split('.').pop().trim() : '';
+  if (ONEDRIVE_BLOCKED_UPLOAD_EXTENSIONS.has(ext)) return `.${ext} files can't be uploaded`;
+  if (typeof contentBase64 !== 'string') return 'contentBase64 must be a string';
+  if (Math.floor(contentBase64.length * 3 / 4) > ONEDRIVE_MAX_UPLOAD_BYTES) return 'File is too large (30 MB max)';
+  return null;
+}
+
 function contentTypeForFilename(filename) {
   const ext = String(filename).toLowerCase().split('.').pop();
   if (ext === 'jpg' || ext === 'jpeg') return 'image/jpeg';
@@ -6930,6 +7137,8 @@ app.post('/api/onedrive/upload', async (req, res) => {
   if (!folderPath || !filename || !contentBase64) {
     return res.status(400).json({ error: 'folderPath, filename, and contentBase64 are required' });
   }
+  const problem = uploadProblem(filename, contentBase64);
+  if (problem) return res.status(400).json({ error: problem });
   if (isBlockedDrivePath(folderPath)) return res.status(403).json(ONEDRIVE_BLOCKED_RESPONSE);
   try {
     if (req.body.financeEvidenceType) {
@@ -6958,7 +7167,7 @@ app.post('/api/onedrive/upload', async (req, res) => {
     const data = await r.json();
     res.json({ ok: true, id: data.id, webUrl: data.webUrl, driveId });
   } catch (err) {
-    res.status(502).json({ error: 'OneDrive operation failed', detail: err.message });
+    console.error('[onedrive]', req.method, req.path, err.message); res.status(502).json({ error: 'OneDrive operation failed' });
   }
 });
 
@@ -6980,7 +7189,7 @@ app.delete('/api/onedrive/item/:id', async (req, res) => {
     }
     res.json({ ok: true });
   } catch (err) {
-    res.status(502).json({ error: 'OneDrive operation failed', detail: err.message });
+    console.error('[onedrive]', req.method, req.path, err.message); res.status(502).json({ error: 'OneDrive operation failed' });
   }
 });
 
@@ -7002,7 +7211,7 @@ app.get('/api/onedrive/item/:id/thumbnail', async (req, res) => {
     }
     res.json({ ok: false });
   } catch (err) {
-    res.status(502).json({ error: 'OneDrive operation failed', detail: err.message });
+    console.error('[onedrive]', req.method, req.path, err.message); res.status(502).json({ error: 'OneDrive operation failed' });
   }
 });
 
@@ -7026,7 +7235,7 @@ app.get('/api/onedrive/item/:id/content', async (req, res) => {
     res.set('Content-Type', r.headers.get('content-type') || 'application/octet-stream');
     res.send(Buffer.from(ab));
   } catch (err) {
-    res.status(502).json({ error: 'OneDrive operation failed', detail: err.message });
+    console.error('[onedrive]', req.method, req.path, err.message); res.status(502).json({ error: 'OneDrive operation failed' });
   }
 });
 
@@ -7039,6 +7248,8 @@ app.put('/api/onedrive/item/:id/content', async (req, res) => {
   if (!user) return res.status(401).json({ error: 'Unauthorized' });
   const { contentBase64 } = req.body || {};
   if (!contentBase64) return res.status(400).json({ error: 'contentBase64 is required' });
+  const problem = uploadProblem('replacement.jpg', contentBase64);
+  if (problem) return res.status(400).json({ error: problem });
   try {
     const token = await getGraphAppToken();
     const driveId = await resolveCorporateDriveId(token);
@@ -7055,7 +7266,7 @@ app.put('/api/onedrive/item/:id/content', async (req, res) => {
     const data = await r.json();
     res.json({ ok: true, id: data.id, webUrl: data.webUrl });
   } catch (err) {
-    res.status(502).json({ error: 'OneDrive operation failed', detail: err.message });
+    console.error('[onedrive]', req.method, req.path, err.message); res.status(502).json({ error: 'OneDrive operation failed' });
   }
 });
 
@@ -7072,7 +7283,7 @@ app.post('/api/onedrive/ensure-folder', async (req, res) => {
     const f = await ensureFolderByPath(token, driveId, folderPath);
     res.json({ ok: true, id: f.id, webUrl: f.webUrl });
   } catch (err) {
-    res.status(502).json({ error: 'OneDrive operation failed', detail: err.message });
+    console.error('[onedrive]', req.method, req.path, err.message); res.status(502).json({ error: 'OneDrive operation failed' });
   }
 });
 
@@ -7103,7 +7314,7 @@ app.post('/api/onedrive/move', async (req, res) => {
     const data = await r.json();
     res.json({ ok: true, id: data.id, webUrl: data.webUrl });
   } catch (err) {
-    res.status(502).json({ error: 'OneDrive operation failed', detail: err.message });
+    console.error('[onedrive]', req.method, req.path, err.message); res.status(502).json({ error: 'OneDrive operation failed' });
   }
 });
 
@@ -7137,7 +7348,7 @@ app.post('/api/onedrive/rename', async (req, res) => {
     const data = await r.json();
     res.json({ ok: true, id: data.id, webUrl: data.webUrl, name: data.name || safeName });
   } catch (err) {
-    res.status(502).json({ error: 'OneDrive operation failed', detail: err.message });
+    console.error('[onedrive]', req.method, req.path, err.message); res.status(502).json({ error: 'OneDrive operation failed' });
   }
 });
 
@@ -7149,6 +7360,8 @@ app.post('/api/onedrive/upload-by-id', async (req, res) => {
   if (!folderId || !filename || !contentBase64) {
     return res.status(400).json({ error: 'folderId, filename and contentBase64 are required' });
   }
+  const problem = uploadProblem(filename, contentBase64);
+  if (problem) return res.status(400).json({ error: problem });
   try {
     const token = await getGraphAppToken();
     const driveId = await resolveCorporateDriveId(token);
@@ -7162,7 +7375,7 @@ app.post('/api/onedrive/upload-by-id', async (req, res) => {
     const data = await r.json();
     res.json({ ok: true, id: data.id, webUrl: data.webUrl });
   } catch (err) {
-    res.status(502).json({ error: 'OneDrive operation failed', detail: err.message });
+    console.error('[onedrive]', req.method, req.path, err.message); res.status(502).json({ error: 'OneDrive operation failed' });
   }
 });
 
@@ -7173,6 +7386,7 @@ app.get('/api/onedrive/item/:id', async (req, res) => {
   try {
     const token = await getGraphAppToken();
     const driveId = await resolveCorporateDriveId(token);
+    if (await isBlockedDriveItem(token, driveId, req.params.id)) return res.status(403).json(ONEDRIVE_BLOCKED_RESPONSE);
     const r = await fetch(
       `https://graph.microsoft.com/v1.0/drives/${driveId}/items/${encodeURIComponent(req.params.id)}?$select=id,webUrl,name`,
       { headers: { Authorization: 'Bearer ' + token } }
@@ -7182,7 +7396,7 @@ app.get('/api/onedrive/item/:id', async (req, res) => {
     const d = await r.json();
     res.json({ ok: true, id: d.id, webUrl: d.webUrl, name: d.name });
   } catch (err) {
-    res.status(502).json({ error: 'OneDrive operation failed', detail: err.message });
+    console.error('[onedrive]', req.method, req.path, err.message); res.status(502).json({ error: 'OneDrive operation failed' });
   }
 });
 
@@ -7205,7 +7419,7 @@ app.get('/api/onedrive/by-path', async (req, res) => {
     const d = await r.json();
     res.json({ ok: true, id: d.id, webUrl: d.webUrl, name: d.name });
   } catch (err) {
-    res.status(502).json({ error: 'OneDrive operation failed', detail: err.message });
+    console.error('[onedrive]', req.method, req.path, err.message); res.status(502).json({ error: 'OneDrive operation failed' });
   }
 });
 
@@ -7234,10 +7448,12 @@ app.get('/api/onedrive/children', async (req, res) => {
     if (!r.ok) throw new Error('children failed ' + r.status);
     const d = await r.json();
     let items = (d.value || []).map(x => ({ id: x.id, webUrl: x.webUrl, name: x.name, isFolder: !!x.folder }));
+    // At the drive root, show only the folders the app is allowed to use.
+    if (!id && !path) items = items.filter(x => isAllowedDriveRoot(x.name));
     if (prefix) items = items.filter(x => (x.name || '').toLowerCase().startsWith(prefix));
     res.json({ ok: true, items });
   } catch (err) {
-    res.status(502).json({ error: 'OneDrive operation failed', detail: err.message });
+    console.error('[onedrive]', req.method, req.path, err.message); res.status(502).json({ error: 'OneDrive operation failed' });
   }
 });
 
@@ -7270,7 +7486,7 @@ app.post('/api/onedrive/child-folder', async (req, res) => {
     const d = await cr.json();
     res.json({ ok: true, id: d.id, webUrl: d.webUrl, name: d.name });
   } catch (err) {
-    res.status(502).json({ error: 'OneDrive operation failed', detail: err.message });
+    console.error('[onedrive]', req.method, req.path, err.message); res.status(502).json({ error: 'OneDrive operation failed' });
   }
 });
 
@@ -7285,14 +7501,20 @@ app.post('/api/onedrive/share', async (req, res) => {
     const u = String(url);
     const b64 = Buffer.from(u).toString('base64').replace(/=+$/, '').replace(/\//g, '_').replace(/\+/g, '-');
     const r = await fetch(
-      `https://graph.microsoft.com/v1.0/shares/u!${b64}/driveItem?$select=id,webUrl,name,folder`,
+      `https://graph.microsoft.com/v1.0/shares/u!${b64}/driveItem?$select=id,webUrl,name,folder,parentReference`,
       { headers: { Authorization: 'Bearer ' + token } }
     );
     if (!r.ok) throw new Error('share resolve failed ' + r.status);
     const d = await r.json();
+    // The app token can resolve links to any drive in the tenant; only answer for
+    // items on the corporate drive, inside the folders the app may use.
+    const driveId = await resolveCorporateDriveId(token);
+    if (!d.parentReference || d.parentReference.driveId !== driveId || await isBlockedDriveItem(token, driveId, d.id)) {
+      return res.status(403).json(ONEDRIVE_BLOCKED_RESPONSE);
+    }
     res.json({ ok: true, id: d.id, webUrl: d.webUrl, name: d.name, isFolder: !!d.folder });
   } catch (err) {
-    res.status(502).json({ error: 'OneDrive operation failed', detail: err.message });
+    console.error('[onedrive]', req.method, req.path, err.message); res.status(502).json({ error: 'OneDrive operation failed' });
   }
 });
 
@@ -7328,7 +7550,7 @@ app.post('/api/auth/qr/start', async (req, res) => {
     }
     res.json({ ok: true, pairingToken, expiresInMs: 120000 });
   } catch (err) {
-    res.status(500).json({ error: 'Failed to start pairing', detail: err.message });
+    console.error('[qr/scan]', req.path, err.message); res.status(500).json({ error: 'Failed to start pairing' });
   }
 });
 
@@ -7363,8 +7585,7 @@ app.post('/api/auth/qr/exchange', async (req, res) => {
     const phMidnight = new Date(Date.now() + PH_OFFSET);
     phMidnight.setUTCHours(24, 0, 0, 0);
     const expiresAt = phMidnight.getTime() - PH_OFFSET;
-    await db.collection('scanner_sessions').doc(scannerToken).set({
-      token: scannerToken,
+    await db.collection('scanner_sessions').doc(sessionDocId(scannerToken)).set({
       userId: pairing.userId,
       username: pairing.username,
       createdAt: Date.now(),
@@ -7372,7 +7593,7 @@ app.post('/api/auth/qr/exchange', async (req, res) => {
     });
     res.json({ ok: true, token: scannerToken, user: userResponse(userDoc.id, userDoc.data()), expiresAt, context: pairing.context || null });
   } catch (err) {
-    res.status(500).json({ error: 'Failed to exchange code', detail: err.message });
+    console.error('[qr/scan]', req.path, err.message); res.status(500).json({ error: 'Failed to exchange code' });
   }
 });
 
@@ -7387,7 +7608,7 @@ app.get('/api/auth/qr/status', async (req, res) => {
     const pairing = pairSnap.exists ? pairSnap.data() : null;
     res.json({ ok: true, paired: !!(pairing && pairing.used) });
   } catch (err) {
-    res.status(500).json({ error: 'Failed to read pairing status', detail: err.message });
+    console.error('[qr/scan]', req.path, err.message); res.status(500).json({ error: 'Failed to read pairing status' });
   }
 });
 
@@ -7442,7 +7663,7 @@ app.post('/api/scan-jobs/:jobId/result', async (req, res) => {
     res.json({ ok: true });
   } catch (err) {
     if (err.httpStatus) return res.status(err.httpStatus).json({ error: err.message });
-    res.status(500).json({ error: 'Failed to record scan result', detail: err.message });
+    console.error('[qr/scan]', req.path, err.message); res.status(500).json({ error: 'Failed to record scan result' });
   }
 });
 
@@ -7460,7 +7681,7 @@ app.get('/api/scan-jobs/:jobId', async (req, res) => {
     const since = Math.max(0, Number(req.query.since) || 0);
     res.json({ ok: true, results: all.slice(since), total: all.length });
   } catch (err) {
-    res.status(500).json({ error: 'Failed to read scan job', detail: err.message });
+    console.error('[qr/scan]', req.path, err.message); res.status(500).json({ error: 'Failed to read scan job' });
   }
 });
 
@@ -7649,6 +7870,12 @@ The JSON MUST exactly match this structure:
 app.post('/api/receipts/parse', async (req, res) => {
   const user = await getCurrentUser(req);
   if (!user) return res.status(401).json({ ok: false, error: 'Unauthorized' });
+  try {
+    const budget = await loginThrottle.hit('ai-receipt', String(user.id));
+    if (budget.locked) return res.status(429).json({ ok: false, error: tooManyAttempts(budget.retryAfterMs) });
+  } catch (e) {
+    console.warn('[receipts] rate-limit check failed, allowing:', e.message);
+  }
 
   const { imageBase64, mimeType } = req.body || {};
   if (!imageBase64 || typeof imageBase64 !== 'string') {
@@ -7703,6 +7930,12 @@ If several receipts are visible, corners are obscured, or the paper boundary is 
 app.post('/api/receipts/detect-crop', async (req, res) => {
   const user = await getCurrentUser(req);
   if (!user) return res.status(401).json({ ok: false, error: 'Unauthorized' });
+  try {
+    const budget = await loginThrottle.hit('ai-receipt', String(user.id));
+    if (budget.locked) return res.status(429).json({ ok: false, error: tooManyAttempts(budget.retryAfterMs) });
+  } catch (e) {
+    console.warn('[receipts] rate-limit check failed, allowing:', e.message);
+  }
 
   const { imageBase64, mimeType } = req.body || {};
   if (!imageBase64 || typeof imageBase64 !== 'string') {
@@ -8098,6 +8331,8 @@ app.post('/api/overhead-expenses', async (req, res) => {
   const user = await getCurrentUser(req);
   if (!user) return res.status(401).json({ success: false, error: 'Unauthorized' });
   try {
+    const staffError = await vetExpenseWriteForStaff(user, req.body || {});
+    if (staffError) return res.status(403).json({ success: false, error: staffError });
     const body = req.body;
     const now = new Date().toISOString();
     if (Array.isArray(body.expenses)) {
@@ -8434,7 +8669,11 @@ if (!process.env.K_SERVICE) {
 app.use((err, _req, res, _next) => {
   console.error('Unhandled server error:', err);
   if (!res.headersSent) {
-    res.status(err.status || 500).json({ success: false, error: err.message || 'Internal server error' });
+    // 4xx errors (e.g. a malformed JSON body) say what was wrong; anything else
+    // stays generic so internals never reach the client (the log has the detail).
+    const status = err.status || err.statusCode || 500;
+    const message = status >= 400 && status < 500 && err.expose !== false ? (err.message || 'Bad request') : 'Internal server error';
+    res.status(status).json({ success: false, error: message });
   }
 });
 

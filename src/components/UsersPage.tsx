@@ -188,7 +188,7 @@ export default function UsersPage() {
     if (!token) return;
     if (!addUsername.trim()) { setAddError('Username is required'); return; }
     if (!addEmail.trim()) { setAddError('Email is required'); return; }
-    if (addPassword.length < 6) { setAddError('Password must be at least 6 characters long'); return; }
+    if (addPassword.length < 8) { setAddError('Password must be at least 8 characters long'); return; }
     setAddSaving(true);
     setAddError(null);
     try {
@@ -232,8 +232,8 @@ export default function UsersPage() {
       setError('Email is required');
       return;
     }
-    if (editPassword && editPassword.length < 6) {
-      setError('Password must be at least 6 characters long');
+    if (editPassword && editPassword.length < 8) {
+      setError('Password must be at least 8 characters long');
       return;
     }
     setSavingId(editingId);
@@ -731,7 +731,7 @@ export default function UsersPage() {
               type="password"
               value={addPassword}
               onChange={(e) => setAddPassword(e.target.value)}
-              helperText="At least 6 characters"
+              helperText="At least 8 characters"
               fullWidth
             />
             <TextField

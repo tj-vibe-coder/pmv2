@@ -794,7 +794,7 @@ const ProgressReportTab: React.FC<ProgressReportTabProps> = ({
           if (photo.file) {
             blob = photo.file;
           } else if (pdToken && pdDriveId && photo.oneDriveId) {
-            blob = await fetchDriveItemBlob(pdToken, pdDriveId, photo.oneDriveId);
+            blob = await fetchDriveItemBlob(pdToken, pdDriveId, photo.oneDriveId, photo.filename);
             const lowerName = (photo.filename || '').toLowerCase();
             if (blob && (lowerName.endsWith('.heic') || lowerName.endsWith('.heif') ||
                 blob.type === 'image/heic' || blob.type === 'image/heif')) {

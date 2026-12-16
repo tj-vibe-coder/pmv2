@@ -44,6 +44,7 @@ import LaunchIcon from '@mui/icons-material/Launch';
 import ContentCopyIcon from '@mui/icons-material/ContentCopy';
 import dataService from '../../services/dataService';
 import type { AiChart, AiChartType } from '../../types/AiAssist';
+import { csvRow } from '../../utils/csv';
 
 // Matches the NET_PACIFIC_COLORS constant redeclared per-page across this app
 // (see docs/DESIGN_PHILOSOPHY.md §2 / src/components/Dashboard.tsx).
@@ -163,9 +164,9 @@ function AiChartPanel({ chart, onOpenStudio }: AiChartPanelProps): React.ReactEl
   const handleExportCsv = () => {
     setExportMenuAnchor(null);
     const headers = ['Group', field.valueLabel];
-    const csvRows = [headers.join(',')];
+    const csvRows = [csvRow(headers)];
     rows.forEach((r) => {
-      csvRows.push(`"${r.group.replace(/"/g, '""')}",${r.value}`);
+      csvRows.push(csvRow([r.group, r.value]));
     });
     const blob = new Blob([csvRows.join('\n')], { type: 'text/csv;charset=utf-8;' });
     const url = URL.createObjectURL(blob);

@@ -106,8 +106,8 @@ const UserApprovalsPage: React.FC = () => {
 
   const submitResolve = async () => {
     if (!resolveTarget) return;
-    if (newPassword.length < 6) {
-      setResolveErr('Password must be at least 6 characters long.');
+    if (newPassword.length < 8) {
+      setResolveErr('Password must be at least 8 characters long.');
       return;
     }
     const token = localStorage.getItem('netpacific_token');
@@ -328,7 +328,7 @@ const UserApprovalsPage: React.FC = () => {
             onKeyDown={(e) => { if (e.key === 'Enter') submitResolve(); }}
             disabled={resolving}
             size="small"
-            helperText="At least 6 characters. Shown as text so you can copy it to send to the user."
+            helperText="At least 8 characters. Shown as text so you can copy it to send to the user."
           />
         </DialogContent>
         <DialogActions sx={{ px: 3, pb: 2 }}>

@@ -1167,7 +1167,7 @@ const ExpenseMonitoring: React.FC = () => {
     if (!expense.receiptRef?.oneDriveId) return;
     setViewer({ expense, url: null });
     try {
-      const blob = await fetchDriveItemBlob('server', 'server', expense.receiptRef.oneDriveId);
+      const blob = await fetchDriveItemBlob('server', 'server', expense.receiptRef.oneDriveId, expense.receiptRef.filename);
       setViewer((prev) => (prev && prev.expense.id === expense.id ? { ...prev, url: URL.createObjectURL(blob) } : prev));
     } catch (err) {
       console.warn('[OneDrive] receipt image fetch failed:', err);

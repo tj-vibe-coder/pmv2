@@ -57,6 +57,7 @@ import DeleteOutlineIcon from '@mui/icons-material/DeleteOutline';
 import DescriptionIcon from '@mui/icons-material/Description';
 import DuplicateQuotationDialog from './DuplicateQuotationDialog';
 import type { CustomerPO } from '../../types/Quotation';
+import { safeOpen } from '../../utils/safeUrl';
 
 export default function ProjectDetail() {
   const { id = '' } = useParams();
@@ -487,7 +488,7 @@ export default function ProjectDetail() {
 
     // No id to verify against — just open.
     if (!folderId) {
-      window.open(folderUrl, '_blank', 'noopener');
+      safeOpen(folderUrl);
       return;
     }
 
@@ -495,7 +496,7 @@ export default function ProjectDetail() {
       const token = await getOneDriveToken();
       if (!token) {
         // Not signed in — just open and let OneDrive prompt for sign-in.
-        window.open(folderUrl, '_blank', 'noopener');
+        safeOpen(folderUrl);
         return;
       }
       const driveId = await resolveCorporateDriveId(token);
@@ -510,7 +511,7 @@ export default function ProjectDetail() {
             : { executionFolderUrl: freshUrl };
           updateProject(project.id, urlPatch).catch(() => {});
         }
-        window.open(freshUrl || folderUrl, '_blank', 'noopener');
+        safeOpen(freshUrl || folderUrl);
         return;
       }
       // Self-heal: folder was deleted in OneDrive. Clear stored URL/id so the
@@ -539,7 +540,7 @@ export default function ProjectDetail() {
       // user isn't blocked. They'll see the OneDrive error directly if it's broken.
       // eslint-disable-next-line no-console
       console.warn(`[OneDrive] verify ${which} folder failed, opening anyway`, err);
-      window.open(folderUrl, '_blank', 'noopener');
+      safeOpen(folderUrl);
     }
   };
 

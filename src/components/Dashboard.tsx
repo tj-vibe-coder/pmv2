@@ -69,6 +69,7 @@ import { API_BASE } from '../config/api';
 import { useNavigate } from 'react-router-dom';
 import UntaggedExpensesPanel from './UntaggedExpensesPanel';
 import type { ProjectSpend, ProjectSpendMonitor } from '../types/ProjectSpendMonitor';
+import { csvCell, csvUnguard } from '../utils/csv';
 
 // Legacy fallback only: spend now lives in Firestore `project_expenses`
 // (GET /api/project-expenses). Used when that request fails.
@@ -982,7 +983,7 @@ const Dashboard: React.FC<DashboardProps> = ({ onProjectSelect, refreshTrigger: 
         for (let i = 1; i < lines.length; i++) {
           if (!lines[i].trim()) continue;
           
-          const values = lines[i].split(',').map(v => v.trim().replace(/"/g, ''));
+          const values = lines[i].split(',').map(v => csvUnguard(v.trim().replace(/"/g, '')));
           const project: any = {};
           
           headers.forEach((header, index) => {
@@ -1175,16 +1176,8 @@ const Dashboard: React.FC<DashboardProps> = ({ onProjectSelect, refreshTrigger: 
 
   // Enhanced CSV export with all fields
   const exportToCSV = () => {
-    // Function to escape CSV values properly
-    const escapeCSV = (value: any): string => {
-      if (value === null || value === undefined) return '';
-      const str = String(value);
-      // If value contains comma, double quote, or newline, wrap in quotes and escape internal quotes
-      if (str.includes(',') || str.includes('"') || str.includes('\n') || str.includes('\r')) {
-        return `"${str.replace(/"/g, '""')}"`;
-      }
-      return str;
-    };
+    // csvCell quotes/escapes and guards against spreadsheet formula injection.
+    const escapeCSV = csvCell;
 
     // Define headers in exact order
     const headers = [

@@ -16,6 +16,15 @@ on:
           - hosting
           - functions
 
+# The job only reads the repo; the deploy itself uses the service account.
+permissions:
+  contents: read
+
+# Never run two deploys at once (a later push waits for the earlier one).
+concurrency:
+  group: deploy-firebase
+  cancel-in-progress: false
+
 jobs:
   deploy:
     name: Build & Deploy
@@ -67,8 +76,14 @@ jobs:
           ONEDRIVE_INBOX_ROOT=02 Overhead/_Inbox
           EOF
 
+      # Passed through an env var (not pasted into the script), so quotes in the
+      # key can't break or inject into the shell command.
       - name: Write Firebase service account key
-        run: echo '${{ secrets.FIREBASE_SERVICE_ACCOUNT }}' > "$RUNNER_TEMP/firebase-sa.json"
+        env:
+          FIREBASE_SA: ${{ secrets.FIREBASE_SERVICE_ACCOUNT }}
+        run: |
+          umask 077
+          printf '%s' "$FIREBASE_SA" > "$RUNNER_TEMP/firebase-sa.json"
 
       - name: Deploy to Firebase (all)
         if: ${{ github.event_name == 'push' || inputs.target == 'all' }}
@@ -87,3 +102,7 @@ jobs:
         run: bash scripts/firebase-deploy.sh --only functions
         env:
           GOOGLE_APPLICATION_CREDENTIALS: ${{ runner.temp }}/firebase-sa.json
+
+      - name: Remove credentials
+        if: always()
+        run: rm -f "$RUNNER_TEMP/firebase-sa.json" functions/.env
