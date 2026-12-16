@@ -222,11 +222,15 @@ const DTRPage: React.FC<DTRPageProps> = ({ employeeId: propEmployeeId, employeeN
   // Flush offline-queued punches, then reflect what's left.
   const syncNow = useCallback(async () => {
     if (queueCount() === 0) { setPendingSync(0); return; }
-    const { synced, failed } = await flushQueue(API_BASE);
+    const { synced, failed, dropped } = await flushQueue(API_BASE);
     setPendingSync(queueCount());
-    if (synced > 0) {
-      setFeedback({ severity: failed ? 'warning' : 'success', message: `Synced ${synced} offline punch${synced === 1 ? '' : 'es'}${failed ? ` · ${failed} still pending` : ''}.` });
-      await fetchEntries();
+    if (synced > 0 || dropped > 0) {
+      const parts: string[] = [];
+      if (synced > 0) parts.push(`Synced ${synced} offline punch${synced === 1 ? '' : 'es'}`);
+      if (dropped > 0) parts.push(`${dropped} offline punch${dropped === 1 ? '' : 'es'} removed (rejected by the server or queued by another account)`);
+      if (failed > 0) parts.push(`${failed} still pending`);
+      setFeedback({ severity: failed || dropped ? 'warning' : 'success', message: `${parts.join(' · ')}.` });
+      if (synced > 0) await fetchEntries();
     }
   }, [fetchEntries]);
 
@@ -429,8 +433,8 @@ const DTRPage: React.FC<DTRPageProps> = ({ employeeId: propEmployeeId, employeeN
         errors++;
       } catch {
         // Network failure (no signal): stash the punch to sync when back online.
-        enqueuePunch({ key: `${employeeId}:${row.dateStr}`, employeeId, entryDate: row.dateStr, existingId: row.existingId, body, queuedAt: new Date().toISOString() });
-        queued++;
+        if (enqueuePunch({ key: `${employeeId}:${row.dateStr}`, employeeId, entryDate: row.dateStr, existingId: row.existingId, body, queuedAt: new Date().toISOString() })) queued++;
+        else errors++;
       }
     }
     setSaving(false);

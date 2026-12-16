@@ -20,7 +20,12 @@ import {
 } from '@mui/icons-material';
 import { Project } from '../../types/Project';
 import { useOneDriveAuth } from '../../contexts/OneDriveAuthContext';
-import { uploadToOneDrive } from '../../services/onedriveService';
+import { onedriveConfig } from '../../config/onedriveConfig';
+import {
+  uploadFileToFolder,
+  uploadFileToFolderById,
+  sanitizeForOneDrive,
+} from '../../services/onedriveFolderService';
 import { safeOpen } from '../../utils/safeUrl';
 import {
   getAttachments,
@@ -31,13 +36,24 @@ import {
 
 const NET_PACIFIC_COLORS = { primary: '#2c5aa0' };
 
+/**
+ * Where a project's attachments go on the corporate drive (server proxy, never
+ * a direct Graph call): the project's execution folder when it has one,
+ * otherwise `<execution root>/Project Attachments/<project no>`.
+ */
+function attachmentFolderPath(project: Project): string {
+  const root = onedriveConfig.executionRoot || '01 Execution';
+  const label = sanitizeForOneDrive(String(project.project_no || '').trim()) || `Project ${project.id}`;
+  return `${root}/Project Attachments/${label}`;
+}
+
 export interface AttachmentsTabProps {
   project: Project;
   currentUser: { full_name?: string | null; username?: string; email?: string } | null;
 }
 
 const AttachmentsTab: React.FC<AttachmentsTabProps> = ({ project, currentUser }) => {
-  const { isConfigured, isAuthenticated, isLoading: authLoading, error: authError, login, getAccessToken } = useOneDriveAuth();
+  const { isConfigured, isAuthenticated, isLoading: authLoading, error: authError, login } = useOneDriveAuth();
   const [attachments, setAttachments] = useState<ProjectAttachment[]>([]);
   const [loading, setLoading] = useState(true);
   const [uploading, setUploading] = useState(false);
@@ -72,19 +88,22 @@ const AttachmentsTab: React.FC<AttachmentsTabProps> = ({ project, currentUser })
     setUploadError(null);
 
     try {
-      const token = await getAccessToken();
-      if (!token) {
-        setUploadError('Could not get access token. Please sign in again.');
+      const filename = sanitizeForOneDrive(file.name);
+      if (!filename) {
+        setUploadError('That file name cannot be stored on OneDrive. Rename the file and try again.');
         return;
       }
-
-      const result = await uploadToOneDrive(token, project.id, file.name, file);
+      // Uploads go through the app's server (/api/onedrive/*), which signs in
+      // to OneDrive itself; the browser never talks to Microsoft Graph.
+      const result = project.executionFolderId
+        ? await uploadFileToFolderById('', '', project.executionFolderId, filename, file)
+        : await uploadFileToFolder('', '', attachmentFolderPath(project), filename, file);
 
       await saveAttachment(project.id, {
-        filename: file.name,
+        filename,
         onedrive_item_id: result.id,
         onedrive_web_url: result.webUrl || undefined,
-        file_size: result.size,
+        file_size: file.size,
         uploaded_by: currentUser?.username || currentUser?.email || undefined,
       });
 
@@ -103,7 +122,7 @@ const AttachmentsTab: React.FC<AttachmentsTabProps> = ({ project, currentUser })
   };
 
   const handleDelete = async (att: ProjectAttachment) => {
-    if (!window.confirm(`Remove "${att.filename}" from this project? (File remains in your OneDrive)`)) return;
+    if (!window.confirm(`Remove "${att.filename}" from this project? (File remains on OneDrive)`)) return;
     try {
       await deleteAttachment(project.id, att.id);
       await fetchAttachments();
@@ -139,7 +158,8 @@ const AttachmentsTab: React.FC<AttachmentsTabProps> = ({ project, currentUser })
         Project Attachments (OneDrive)
       </Typography>
       <Typography variant="body2" color="text.secondary" sx={{ mb: 2 }}>
-        Attach files to this project. Files are stored in your OneDrive under Projects/{project.id}/
+        Attach files to this project. Files are stored on the company OneDrive
+        {project.executionFolderId ? ' in the project\'s execution folder.' : ` under ${attachmentFolderPath(project)}/.`}
       </Typography>
 
       {authError && (

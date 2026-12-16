@@ -16,7 +16,7 @@
 
 const URL_KEY = /(url|uri|href|link|src)$/i;
 const SAFE_INLINE_IMAGE = /^data:image\/(png|jpe?g|webp|gif|heic|heif);base64,/i;
-const MAX_DEPTH = 12;
+const MAX_DEPTH = 32; // far deeper than any real record; deeper bodies are refused
 
 // Browsers ignore leading whitespace/control characters and tabs/newlines
 // inside a scheme ("java\tscript:"), so compare the cleaned-up form.
@@ -35,15 +35,30 @@ function isSafeStoredUrl(value) {
   return false; // javascript:, vbscript:, file:, blob:, odopen:, ...
 }
 
+// Some records store their rows as a JSON string (rows_json, receipts_json);
+// those strings are checked like the objects they hold.
+const JSON_STRING_KEY = /_json$/i;
+
 // Returns the dotted path of the first unsafe link in `body`, or null.
-function findUnsafeUrl(body, prefix = '', depth = 0) {
-  if (!body || typeof body !== 'object' || depth > MAX_DEPTH) return null;
+// `urlKey`: the nearest key names a link, so plain strings in an array under
+// it (`links: ['javascript:…']`) are links too. Anything nested deeper than
+// MAX_DEPTH is refused rather than left unchecked.
+function findUnsafeUrl(body, prefix = '', depth = 0, urlKey = false) {
+  if (!body || typeof body !== 'object') return null;
+  if (depth > MAX_DEPTH) return prefix || '(body)';
   for (const [key, value] of Object.entries(body)) {
     const here = prefix ? `${prefix}.${key}` : key;
+    const isUrlKey = Array.isArray(body) ? urlKey : URL_KEY.test(key) || /(urls|links|uris|hrefs)$/i.test(key);
     if (typeof value === 'string') {
-      if (URL_KEY.test(key) && !isSafeStoredUrl(value)) return here;
+      if (isUrlKey && !isSafeStoredUrl(value)) return here;
+      if (!Array.isArray(body) && JSON_STRING_KEY.test(key) && /^\s*[[{]/.test(value)) {
+        let parsed = null;
+        try { parsed = JSON.parse(value); } catch (_) { parsed = null; }
+        const found = parsed ? findUnsafeUrl(parsed, here, depth + 1) : null;
+        if (found) return found;
+      }
     } else if (value && typeof value === 'object') {
-      const found = findUnsafeUrl(value, here, depth + 1);
+      const found = findUnsafeUrl(value, here, depth + 1, isUrlKey);
       if (found) return found;
     }
   }

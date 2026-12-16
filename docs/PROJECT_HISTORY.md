@@ -1303,3 +1303,72 @@ Fixes for the December 2026 read-only security audit (report kept outside the re
   - CSV exports guard formula cells (`src/utils/csv.ts`; the CSV imports strip the guard again).
   - A 401 from the API carrying the current token clears the session and returns to login (`apiAuthFetch.ts` → `AuthContext`).
   - `public/auth-callback.html` was removed.
+
+### 2026-12-16 — Second security audit fixes (same branch, PR #184; not yet merged or deployed)
+- **Who may change what.** Enforced in the access gate (`server/apiAccess.js`), so it holds whatever a handler does.
+  - Invoice and SOA writes are admin/superadmin only (`ADMIN_ONLY_WRITES`); so is deleting a client. Staff still create and edit clients. The project page's "Create invoice" button now gets a 403 for staff.
+  - `tax_filer` writes only: its own logout and password change, the deductible flag on expense rows (`PATCH /api/project-expenses|overhead-expenses/:id`, which accepts no other field from that role), `/api/finance-evidence/*`, and OneDrive uploads of BIR 2307 evidence (`TAX_FILER_WRITES`).
+  - Viewers cannot write service reports, progress reports, completion certificates or schedule branding.
+  - The P&L was already superadmin-only; no change.
+  - Pending RJ decision: whether these defaults fit. The roles were chosen in the audit, not by RJ.
+- **Calcsheet.**
+  - The legacy import is admin-only. It refuses to overwrite an awarded project, or a project with a locked quotation. It never imports `awarded`, the award-lock fields, `createdBy*` or `mainProject*`.
+  - Re-awarding an already-awarded project is admin-only (409 for staff).
+  - Create strips the server-only fields. On PUT, staff can't change `mainProject*`. Staff can't delete an awarded project.
+  - Deleting a quotation version and changing calcsheet settings are admin-only.
+  - Presets and the scope library strip dotted keys and author fields.
+- **Login.**
+  - The failed-login count is reserved in a transaction before the password is checked (`loginThrottle.reserve`), so parallel guesses can't pass the limit.
+  - Unknown usernames are checked against a dummy hash, so timing doesn't reveal which accounts exist.
+  - Password change uses the same reservation.
+  - Register and forgot-password add a site-wide backstop of 30 per hour.
+- **Client address for throttles.** `CLIENT_IP_HOPS`: when unset, the leftmost `X-Forwarded-For` entry is used, as before. When set to N, the entry N from the right is used. The server logs the entry count once. RJ should read that log line in production, then set the value.
+- **Request bodies.** Body parsers run only on `/api` paths.
+  - The stored-link check (`server/requestSafety.js`) also covers arrays under link-named keys and `*_json` string fields.
+  - Bodies nested deeper than 32 levels are refused.
+- **Money.**
+  - **Liquidations: submit.** The submit is claimed in a transaction (`submit_lock_at`, 2 minutes). The form, the CA balance and the reimbursement claim are written in one transaction, so a double submit can't charge the CA twice.
+  - **Liquidations: revision approval.** Claimed the same way (`revision_applying_at`).
+  - **Liquidations: delete.** Staff can delete drafts only. A partly-reimbursed form is refused before anything changes. An admin delete also removes the synced expense rows.
+  - **Liquidations: line amounts.** Staff can't enter negative line amounts.
+  - **DTR.** Only known fields are accepted. Day types must be known. Hours must be finite, between 0 and 24, and regular plus overtime ≤ 24. Tardiness must be between 0 and 1440 minutes. Moving an entry's date runs the lock and duplicate checks. Staff may use holiday day types only on dates in `payroll_holidays`.
+  - **Expenses.**
+    - Amounts must be finite on every write, and above zero for staff.
+    - Staff can't mark a cost as an owner's capital, or change the amount of a synced row.
+    - A liquidation sync needs a submitted liquidation, and is refused if that row is already recorded in either ledger.
+    - Edits run `expensePatchProblem` (which also fixes tax-filer deductible edits on others' rows).
+  - **Finance trace.** Non-admins no longer see investments.
+  - **Payroll.**
+    - Rates are superadmin-only on employee create and update, and are stripped from payslip reads.
+    - Payslips and DTR inside an approved or paid run are superadmin-only.
+    - New runs can't carry approval or payment fields.
+    - Pay requires an approved run.
+  - **Cash advances.** Nobody but a superadmin approves their own CA. The amount must be finite. Close runs in a transaction.
+- **OneDrive.**
+  - `00 Finance` is readable only by admins, superadmins and the tax filer.
+  - Viewers and phone-scanner sessions write only into the receipt folders.
+  - Staff uploads use `conflictBehavior=rename`, so a same-name upload no longer replaces another person's file. Admins still replace, for re-exported quotations.
+  - The blocked file-type list is longer, and it now also applies to rename and to move-with-name. Trailing dots and spaces are ignored.
+  - `.url` files must be a plain https shortcut to SharePoint/OneDrive.
+  - Content downloads send `attachment`, `nosniff` and `CSP: sandbox`.
+  - `children?id=root` is refused.
+  - The health route hides the drive owner and id from non-admins.
+- **Other.**
+  - Report and certificate records stamp `created_by` on the server. Only the creator or an admin may delete them. Project attachments do the same (`uploaded_by_id`).
+  - Suppliers are saved write-then-prune, so a failed save no longer empties the list.
+  - Backups are superadmin-only and always go under `00 System/Backups/`.
+  - SOA, backup and receipt-parse errors are generic.
+  - Tax filers and viewers get staff names but not phone numbers or emails.
+  - A physical-receipt handover can't reopen a recorded review.
+  - Source maps are no longer deployed (`**/*.map` in hosting `ignore`).
+- **Client.**
+  - pdf.js loads its worker from the app's own bundle, not jsdelivr (`pdfjsLoader.ts`).
+  - Logout and session expiry clear per-user browser data (`clearUserData.ts`). Records that live only in the browser (POs, material requests and others) are kept on purpose, pending a move to the server.
+  - The offline DTR queue tags each punch with its user and drops other users' punches and 4xx failures.
+  - The scanner pairing always asks first and names the account.
+  - The hard-coded signature image and its name-match auto-apply are removed.
+  - Project attachments upload through the server proxy (the dead direct Graph call and `onedriveService.ts` are removed).
+- **Still open.**
+  - `xlsx` 0.18.5 has known advisories. The fix is SheetJS 0.20.3 from `cdn.sheetjs.com`; it was not installed without approval.
+  - `CI=true npm run build` fails on an existing lint warning in `DeliveryPage.tsx`.
+  - Server tests: 449 pass, and the same 6 fail as on `main`.

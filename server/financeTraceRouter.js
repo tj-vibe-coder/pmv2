@@ -92,9 +92,10 @@ function canViewOrigin(user, record) {
     if (record.collection === 'overhead_expenses') return data.createdBy === user.id;
     return data.createdBy === user.id || SYNC_SOURCE_TYPES.has(data.sourceType);
   }
-  // Investment Tracker itself is admin-managed, but trace links are intentionally
-  // viewable to authenticated finance users. Mutation still remains admin-only.
-  return true;
+  // Investments are owners' capital (who put in how much): admins only, like
+  // the Investment Tracker. A non-admin's trace stops at their own records.
+  if (record.type === 'investment') return false;
+  return false;
 }
 
 function edgeKey(left, right) {

@@ -95,6 +95,7 @@ for (const file of ['server.js','functions/server.js']) {
       const db=new FinanceFirestore({liquidations:{liq}});let handler;let result;let status=200;
       const context={app:{put:(_path,fn)=>handler=fn,post:(_path,fn)=>handler=fn},db,
         getCurrentUser:async()=>({id:'kim',role:'user',full_name:'Kim'}),console,
+        FieldValue:{increment:n=>({__increment:n}),delete:()=>undefined},LIQ_SUBMIT_LOCK_MS:120000,
         parseLiqRows:raw=>typeof raw==='string'?JSON.parse(raw):raw||[],require:name=>require('../'+name)};
       // The handlers call the server's total check (defined elsewhere in server.js).
       const totalAt=source.indexOf('function liquidationTotalFromRows');

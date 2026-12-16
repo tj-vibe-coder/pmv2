@@ -1,7 +1,7 @@
 import React, { createContext, useContext, useState, useEffect, ReactNode } from 'react';
 import { User, LoginCredentials, AuthResponse } from '../types/User';
 import { API_BASE } from '../config/api';
-import { clearLastPage } from '../utils/lastPage';
+import { clearUserData } from '../utils/clearUserData';
 import { SESSION_EXPIRED_EVENT } from '../utils/apiAuthFetch';
 
 interface AuthContextType {
@@ -56,8 +56,7 @@ export const AuthProvider: React.FC<AuthProviderProps> = ({ children }) => {
       .then(async (res) => {
         if (res.status === 401) {
           // Real auth failure — token is invalid/expired. Clear and bail.
-          localStorage.removeItem('netpacific_user');
-          localStorage.removeItem('netpacific_token');
+          clearUserData({ keepLastPage: true });
           setUser(null);
           return;
         }
@@ -73,8 +72,7 @@ export const AuthProvider: React.FC<AuthProviderProps> = ({ children }) => {
           localStorage.setItem('netpacific_user', JSON.stringify(data.user));
         } else if (!data.success || data?.error === 'Unauthorized' || data?.error === 'Invalid token' || data?.code === 401) {
           // Server returned 200 with an explicit auth failure payload (older APIs did this).
-          localStorage.removeItem('netpacific_user');
-          localStorage.removeItem('netpacific_token');
+          clearUserData({ keepLastPage: true });
           setUser(null);
         }
         // Else: keep the cached session as-is.
@@ -88,10 +86,14 @@ export const AuthProvider: React.FC<AuthProviderProps> = ({ children }) => {
   }, []);
 
   // An API call answered 401 for the saved token: apiAuthFetch already cleared
-  // storage, so drop the in-memory user too and the login screen shows. The
-  // last-page memory is kept so the user lands back where they were.
+  // the token, so drop the in-memory user and the rest of the per-user data
+  // (shared devices) and the login screen shows. The last-page memory is kept
+  // so the user lands back where they were.
   useEffect(() => {
-    const onExpired = () => setUser(null);
+    const onExpired = () => {
+      clearUserData({ keepLastPage: true });
+      setUser(null);
+    };
     window.addEventListener(SESSION_EXPIRED_EVENT, onExpired);
     return () => window.removeEventListener(SESSION_EXPIRED_EVENT, onExpired);
   }, []);
@@ -130,9 +132,9 @@ export const AuthProvider: React.FC<AuthProviderProps> = ({ children }) => {
   const logout = () => {
     const savedToken = localStorage.getItem('netpacific_token');
     setUser(null);
-    localStorage.removeItem('netpacific_user');
-    localStorage.removeItem('netpacific_token');
-    clearLastPage();
+    // Token, cached user, last page, ID cards and other per-user data
+    // (see utils/clearUserData) so the next person on this device sees none.
+    clearUserData();
     if (savedToken) {
       // Best-effort server-side session revocation. Never awaited/blocking —
       // the user is already logged out locally regardless of outcome.

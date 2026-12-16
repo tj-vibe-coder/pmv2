@@ -2,23 +2,9 @@
 // letterhead text on page 1. Used by the legacy import flow to auto-pick
 // which kind(s) to import without forcing the user to inspect each PDF.
 
+import { loadPdfjs } from './pdfjsLoader';
+
 export type PdfIssuer = 'IOCT' | 'ACTI' | 'unknown';
-
-let pdfjsPromise: Promise<any> | null = null;
-
-async function loadPdfjs(): Promise<any> {
-  if (pdfjsPromise) return pdfjsPromise;
-  pdfjsPromise = (async () => {
-    // Lazy import keeps pdfjs out of the main bundle for users who don't import legacy data.
-    const pdfjs = await import(/* webpackChunkName: "pdfjs" */ 'pdfjs-dist/legacy/build/pdf.mjs');
-    // Point the worker at the bundled file via the same CDN version. CRA cannot easily
-    // serve the worker from node_modules, so jsDelivr is the path of least resistance.
-    pdfjs.GlobalWorkerOptions.workerSrc =
-      `https://cdn.jsdelivr.net/npm/pdfjs-dist@${pdfjs.version}/legacy/build/pdf.worker.min.mjs`;
-    return pdfjs;
-  })();
-  return pdfjsPromise;
-}
 
 export async function detectIssuerFromPdf(file: File): Promise<PdfIssuer> {
   try {

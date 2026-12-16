@@ -1,5 +1,11 @@
 'use strict';
 
+// A caller may name the backup's subfolder, never a folder elsewhere on the drive.
+function safeBackupSubfolder(name) {
+  const leaf = String(name || '').replace(/\\/g, '/').split('/').map((x) => x.trim()).filter((x) => x && x !== '.' && x !== '..').pop() || '';
+  return leaf.replace(/[<>:"|?*]/g, '').slice(0, 80);
+}
+
 const express = require('express');
 const { exportFirestoreDatabase } = require('./firestoreExport');
 const { uploadBackupToOneDrive } = require('./onedriveBackup');
@@ -26,8 +32,9 @@ function createBackupsRouter(opts) {
         return res.status(401).json({ success: false, error: 'Unauthorized' });
       }
       const role = String(user.role || '').toLowerCase();
-      if (role !== 'admin' && role !== 'superadmin') {
-        return res.status(403).json({ success: false, error: 'Admin role required to manage system backups' });
+      // Backups hold every collection, including password hashes: superadmin only.
+      if (role !== 'superadmin') {
+        return res.status(403).json({ success: false, error: 'Superadmin role required to manage system backups' });
       }
       req.user = user;
       next();
@@ -87,7 +94,7 @@ function createBackupsRouter(opts) {
       });
     } catch (err) {
       console.error('[Backups] Status error:', err);
-      res.status(500).json({ success: false, error: err.message });
+      res.status(500).json({ success: false, error: 'Backup operation failed; see the server log' });
     }
   });
 
@@ -107,7 +114,7 @@ function createBackupsRouter(opts) {
       res.json({ success: true, history: items });
     } catch (err) {
       console.error('[Backups] History fetch error:', err);
-      res.status(500).json({ success: false, error: err.message });
+      res.status(500).json({ success: false, error: 'Backup operation failed; see the server log' });
     }
   });
 
@@ -129,7 +136,8 @@ function createBackupsRouter(opts) {
             getGraphAppToken,
             resolveCorporateDriveId,
             ensureFolderByPath,
-            folderPath: targetFolder || `00 System/Backups/${stamp}`,
+            // Always under 00 System/Backups (which the OneDrive proxy never serves).
+            folderPath: `00 System/Backups/${safeBackupSubfolder(targetFolder) || stamp}`,
             timestamp,
             snapshotJson: exportResult.snapshotJson,
             manifest: exportResult.manifest,
@@ -186,7 +194,7 @@ function createBackupsRouter(opts) {
       });
     } catch (err) {
       console.error('[Backups] Backup creation failed:', err);
-      res.status(500).json({ success: false, error: err.message });
+      res.status(500).json({ success: false, error: 'Backup operation failed; see the server log' });
     }
   });
 
@@ -202,7 +210,7 @@ function createBackupsRouter(opts) {
       res.send(exportResult.snapshotJson);
     } catch (err) {
       console.error('[Backups] Direct download error:', err);
-      res.status(500).json({ success: false, error: err.message });
+      res.status(500).json({ success: false, error: 'Backup operation failed; see the server log' });
     }
   });
 

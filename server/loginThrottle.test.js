@@ -64,3 +64,29 @@ test('client address and retry wording', () => {
   assert.equal(retryMinutes(1), 1);
   assert.equal(retryMinutes(61_000), 2);
 });
+
+test('reserve counts the attempt before the password check, so a burst gets at most max tries', async () => {
+  // Firestore retries conflicting transactions, which serialises them; model
+  // that by running the fake's transactions one at a time.
+  const db = fakeDb();
+  const runOne = db.runTransaction;
+  let queue = Promise.resolve();
+  db.runTransaction = (fn) => { const p = queue.then(() => runOne(fn)); queue = p.catch(() => {}); return p; };
+  const t = 1_000_000;
+  const throttle = createLoginThrottle({ db, now: () => t, policies: { login: { max: 5, windowMs: 60_000, lockMs: 60_000 } } });
+  const results = await Promise.all(Array.from({ length: 50 }, () => throttle.reserve('login', 'victim')));
+  assert.equal(results.filter((r) => r.allowed).length, 5);
+  assert.equal(results.filter((r) => !r.allowed).length, 45);
+  assert.equal(results.filter((r) => r.allowed && r.locked).length, 1, 'only the last allowed attempt sees the lock');
+  await throttle.clear('login', 'victim');
+  assert.equal((await throttle.reserve('login', 'victim')).allowed, true, 'a success clears the budget');
+});
+
+test('CLIENT_IP_HOPS picks the address the front end appended, not the caller-supplied one', () => {
+  const req = { headers: { 'x-forwarded-for': 'spoofed, 198.51.100.7, 10.1.2.3' } };
+  assert.equal(clientAddress(req, undefined), 'spoofed', 'unset keeps the old behaviour');
+  assert.equal(clientAddress(req, '0'), '10.1.2.3');
+  assert.equal(clientAddress(req, '1'), '198.51.100.7');
+  assert.equal(clientAddress(req, '9'), 'spoofed', 'never runs off the left end');
+  assert.equal(clientAddress(req, 'x'), 'spoofed');
+});

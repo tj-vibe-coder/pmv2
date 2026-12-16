@@ -70,7 +70,43 @@ const VIEWER_READ_ONLY = [
   /^\/api\/agent-keys(\/|$)/,
   /^\/api\/onedrive\/(move|rename|share)$/,
   /^\/api\/onedrive\/item\/[^/]+(\/content)?$/, // DELETE item, PUT content
+  /^\/api\/(service|progress)-reports(\/|$)/,
+  /^\/api\/completion-certificates(\/|$)/,
+  /^\/api\/schedule-branding(\/|$)/,
 ];
+
+// Writes only an admin or superadmin may make, whatever the route handler says.
+// Invoices and SOAs are receivables (an SOA marked "settled" books the money as
+// collected); the app only offers them on the admin finance pages. Deleting a
+// client cascades into projects and quotations.
+const ADMIN_ONLY_WRITES = [
+  [null, /^\/api\/invoices(\/|$)/],
+  [null, /^\/api\/soa(\/|$)/],
+  ['DELETE', /^\/api\/clients\/[^/]+$/],
+];
+
+// tax_filer accounts (the outside bookkeeper) read the finance ledger and only
+// write these: their own login, the deductible flag on expense rows (the PATCH
+// handlers restrict which fields), and BIR 2307 evidence (financeEvidence*.js
+// checks the document type per role).
+const TAX_FILER_WRITES = [
+  ['POST', /^\/api\/auth\/(logout|change-password)$/],
+  ['PATCH', /^\/api\/(project|overhead)-expenses\/[^/]+$/],
+  ['POST', /^\/api\/onedrive\/upload$/],
+  [null, /^\/api\/finance-evidence(\/|$)/],
+];
+
+const isWrite = (method) => !['GET', 'HEAD', 'OPTIONS'].includes(method);
+const matchesAny = (rules, method, path) => rules.some(([verb, pattern]) => (verb === null || verb === method) && pattern.test(path));
+
+// Resolves to an error message when this user's role may not make this write.
+function roleWriteBlock(user, method, path) {
+  if (!user || !isWrite(method)) return null;
+  const admin = user.role === 'superadmin' || user.role === 'admin';
+  if (!admin && matchesAny(ADMIN_ONLY_WRITES, method, path)) return 'Only an admin can change this';
+  if (user.role === 'tax_filer' && !matchesAny(TAX_FILER_WRITES, method, path)) return 'Tax filer accounts cannot change this';
+  return null;
+}
 
 // Express routes case-insensitively and tolerates a trailing slash, so compare
 // the same way: '/API/Projects/' must not slip past as a non-API path.
@@ -117,6 +153,8 @@ function createApiAccessGate({ getCurrentUser, isActiveUser }) {
     if (isViewerWriteBlocked(user, req.method, path)) {
       return res.status(403).json({ success: false, error: 'Viewer accounts cannot change this' });
     }
+    const roleBlock = roleWriteBlock(user, req.method, path);
+    if (roleBlock) return res.status(403).json({ success: false, error: roleBlock });
     return next();
   };
 }
@@ -127,6 +165,9 @@ module.exports = {
   AGENT_ROUTES,
   VIEWER_READ_ONLY,
   isViewerWriteBlocked,
+  roleWriteBlock,
+  ADMIN_ONLY_WRITES,
+  TAX_FILER_WRITES,
   normalizeApiPath,
   isApiPath,
   routeMatches,

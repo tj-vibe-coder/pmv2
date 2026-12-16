@@ -275,9 +275,18 @@ test('GET never exposes another user\'s manual expense as a possible match', asy
   };
   const server = await createTestServer({ user: { id: 'u1', role: 'user', approved: true }, seed });
   t.after(() => server.close());
+  // Investments are admin-only now, so a staff user can't open this trace at all.
   const response = await request(server, '/api/finance-trace/investment/i1');
-  assert.equal(response.status, 200);
-  assert.equal(response.body.candidates.some((candidate) => candidate.node.id === 'hidden'), false);
+  assert.equal(response.status, 404);
+  assert.equal(JSON.stringify(response.body).includes('hidden'), false);
+});
+
+test('GET hides investments from a non-admin trace of their own expense', async (t) => {
+  const server = await createTestServer({ user: { id: 'u1', role: 'user', approved: true } });
+  t.after(() => server.close());
+  const response = await request(server, '/api/finance-trace/expense/e2');
+  const text = JSON.stringify(response.body);
+  assert.equal(/"type":"investment"/.test(text), false);
 });
 
 test('GET hides another employee liquidation from a non-admin', async (t) => {

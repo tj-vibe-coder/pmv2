@@ -20,9 +20,9 @@ function load(graph, status = 200, env = {}) {
       const item = graph && graph.byId ? graph.byId[id] : graph;
       return { ok: status >= 200 && status < 300 && !!item, status: item ? status : 404, json: async () => item };
     },
-    encodeURIComponent, decodeURIComponent, String,
+    encodeURIComponent, decodeURIComponent, String, Buffer, URL,
   };
-  vm.runInNewContext(`${source.slice(start, end)}; this.guard = { isBlockedDrivePath, isBlockedDriveItem, isAllowedDriveRoot, uploadProblem };`, context);
+  vm.runInNewContext(`${source.slice(start, end)}; this.guard = { isBlockedDrivePath, isBlockedDriveItem, isAllowedDriveRoot, uploadProblem, isWritableDrivePath, fileNameProblem };`, context);
   return context.guard;
 }
 
@@ -53,7 +53,7 @@ test('only the folders the app uses are reachable; ONEDRIVE_ALLOWED_ROOTS replac
 test('uploads refuse executable/active-content types, path-like names and oversize files', () => {
   const { uploadProblem } = load();
   const small = Buffer.from('x').toString('base64');
-  for (const name of ['receipt.jpg', 'scan.PDF', 'Quotation.xlsx', 'Proposal.url', 'photo.heic', 'noext']) {
+  for (const name of ['receipt.jpg', 'scan.PDF', 'Quotation.xlsx', 'photo.heic', 'noext']) { // .url: see the shortcut test
     assert.equal(uploadProblem(name, small), null, name);
   }
   for (const name of ['page.html', 'x.HTM', 'logo.svg', 'run.exe', 'a.ps1', 'b.js', 'c.hta', '../a.jpg', 'a/b.jpg', '']) {
@@ -90,4 +90,58 @@ test('without parentReference.path, the guard walks up parent ids to the root', 
   assert.equal(await isBlockedDriveItem('t', 'd', 'rcpt'), false);
   assert.equal(await isBlockedDriveItem('t', 'd', 'liq'), false);
   assert.equal(await isBlockedDriveItem('t', 'd', 'root'), false);
+});
+
+test('writes need a real allowed folder; top-level folders and the root cannot be changed', async () => {
+  const { isWritableDrivePath } = load();
+  for (const p of ['', '/', ' / ', '\\']) assert.equal(isWritableDrivePath(p), false, JSON.stringify(p));
+  assert.equal(isWritableDrivePath('00 Finance'), true);
+  assert.equal(isWritableDrivePath('Liquidation Receipts/2026'), true);
+  assert.equal(isWritableDrivePath('HR/2026'), false);
+
+  const top = { name: '01 Execution', parentReference: { path: '/drive/root:' } };
+  const inner = { name: 'PCS-1', parentReference: { path: '/drive/root:/01 Execution' } };
+  const root = { name: 'root', root: {} };
+  assert.equal(await load(top).isBlockedDriveItem('t', 'd', 'x', 'modify'), true, 'top-level folder is protected');
+  assert.equal(await load(top).isBlockedDriveItem('t', 'd', 'x', 'container'), false, 'can create inside it');
+  assert.equal(await load(top).isBlockedDriveItem('t', 'd', 'x'), false, 'can read it');
+  assert.equal(await load(inner).isBlockedDriveItem('t', 'd', 'x', 'modify'), false, 'project folders can still move');
+  assert.equal(await load(root).isBlockedDriveItem('t', 'd', 'x', 'container'), true, 'nothing created at the root');
+  assert.equal(await load(root).isBlockedDriveItem('t', 'd', 'x', 'modify'), true);
+
+  const byId = {
+    root: { name: 'root', root: {} },
+    exe: { name: '01 Execution', parentReference: { id: 'root' } },
+    proj: { name: 'PCS-1', parentReference: { id: 'exe' } },
+  };
+  const walk = load({ byId });
+  assert.equal(await walk.isBlockedDriveItem('t', 'd', 'exe', 'modify'), true);
+  assert.equal(await walk.isBlockedDriveItem('t', 'd', 'proj', 'modify'), false);
+  assert.equal(await walk.isBlockedDriveItem('t', 'd', 'root', 'container'), true);
+});
+
+test('folders are limited by role: finance for admins and the tax filer, receipts only for viewers', () => {
+  const { isWritableDrivePath, isBlockedDrivePath } = load();
+  const staff = { role: 'user' }; const viewer = { role: 'viewer' }; const phone = { role: 'user', scannerScope: true };
+  const bookkeeper = { role: 'tax_filer' }; const admin = { role: 'admin' };
+  assert.equal(isBlockedDrivePath('00 Finance/INV-1', staff), true);
+  assert.equal(isBlockedDrivePath('00 Finance/INV-1', bookkeeper), false);
+  assert.equal(isBlockedDrivePath('00 Finance/INV-1', admin), false);
+  assert.equal(isWritableDrivePath('Liquidation Receipts/2026', viewer), true);
+  assert.equal(isWritableDrivePath('01 Execution/P1', viewer), false);
+  assert.equal(isWritableDrivePath('01 Execution/P1', phone), false);
+  assert.equal(isWritableDrivePath('01 Execution/P1', staff), true);
+  assert.equal(isBlockedDrivePath('01 Execution/P1', viewer), false, 'viewers can still read');
+});
+
+test('dangerous names are refused on upload and rename; .url files must be plain company links', () => {
+  const { uploadProblem, fileNameProblem } = load();
+  const b64 = (t) => Buffer.from(t).toString('base64');
+  assert.match(fileNameProblem('receipt.html'), /can't be stored/);
+  assert.match(fileNameProblem('receipt.HTML. '), /can't be stored/);
+  assert.equal(fileNameProblem('panel.dwg'), null);
+  assert.equal(uploadProblem('p.url', b64('[InternetShortcut]\r\nURL=https://contoso.sharepoint.com/sites/x\r\n')), null);
+  assert.ok(uploadProblem('p.url', b64('[InternetShortcut]\r\nURL=file://server/share\r\n')));
+  assert.ok(uploadProblem('p.url', b64('[InternetShortcut]\r\nURL=https://contoso.sharepoint.com/x\r\nIconFile=\\\\evil\\i.ico\r\n')));
+  assert.ok(uploadProblem('p.url', b64('[InternetShortcut]\r\nURL=https://evil.example/x\r\n')));
 });
