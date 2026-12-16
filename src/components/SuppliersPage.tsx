@@ -23,6 +23,7 @@ import {
   useMediaQuery,
 } from '@mui/material';
 import { Add as AddIcon, Delete as DeleteIcon, ExpandMore as ExpandMoreIcon, ExpandLess as ExpandLessIcon, Edit as EditIcon, Sync as SyncIcon, FileDownload as FileDownloadIcon, Upload as UploadIcon, Search as SearchIcon } from '@mui/icons-material';
+import { csvCell, csvUnguard } from '../utils/csv';
 
 export const SUPPLIERS_STORAGE_KEY = 'suppliersList';
 
@@ -167,14 +168,8 @@ const SuppliersPage: React.FC = () => {
     );
   }, [suppliers, searchQuery]);
 
-  const escapeCsv = (v: string) => {
-    if (!v) return '';
-    const s = String(v);
-    if (s.includes(',') || s.includes('"') || s.includes('\n') || s.includes('\r')) {
-      return `"${s.replace(/"/g, '""')}"`;
-    }
-    return s;
-  };
+  // Quotes/escapes and guards against spreadsheet formula injection.
+  const escapeCsv = csvCell;
 
   const exportToCSV = () => {
     const headers = ['Supplier Name', 'Contact', 'Email', 'Phone', 'Address', 'Payment Terms', 'Product Name', 'Part #', 'Brand', 'Description', 'Unit', 'Unit Price (PHP)', 'Price Date'];
@@ -204,7 +199,7 @@ const SuppliersPage: React.FC = () => {
             escapeCsv(p.brand || ''),
             escapeCsv(p.description || ''),
             escapeCsv(p.unit || ''),
-            p.unitPrice != null ? String(p.unitPrice) : '',
+            csvCell(p.unitPrice),
             escapeCsv(p.priceDate || ''),
           ]);
         }
@@ -281,7 +276,7 @@ const SuppliersPage: React.FC = () => {
         const bySupplier = new Map<string, { supplier: Omit<Supplier, 'products'>; products: SupplierProduct[] }>();
         for (let i = 1; i < rows.length; i++) {
           const cells = rows[i];
-          const get = (c: number) => (c >= 0 && cells[c] !== undefined ? String(cells[c]).replace(/^"|"$/g, '').trim() : '');
+          const get = (c: number) => (c >= 0 && cells[c] !== undefined ? csvUnguard(String(cells[c]).replace(/^"|"$/g, '').trim()) : '');
           const supName = get(supplierNameCol);
           if (!supName) continue;
           const normKey = normalizeSupplierName(supName);

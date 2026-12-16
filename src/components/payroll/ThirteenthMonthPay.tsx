@@ -17,6 +17,7 @@ import { computeThirteenthMonth, ThirteenthMonthRow } from '../../utils/thirteen
 import { NON_TAXABLE } from '../../utils/taxTable';
 import { downloadThirteenthMonthPayslips } from '../../utils/thirteenthMonthPayslipPdf';
 import { useAuth } from '../../contexts/AuthContext';
+import { csvCell } from '../../utils/csv';
 
 const NET_PACIFIC_COLORS = {
   primary: '#2c5aa0',
@@ -149,13 +150,14 @@ const ThirteenthMonthPay: React.FC = () => {
 
   const exportCSV = () => {
     const headers = ['Employee', 'Employee No.', 'Designation', 'Type', 'Status', 'Payslips', 'Basic Salary Earned', '13th Month To Date', 'Est. Full Year', 'Taxable Excess', 'Amount Paid', 'Pay Date'];
-    const esc = (v: string) => (/[",\n]/.test(v) ? `"${v.replace(/"/g, '""')}"` : v);
+    // Quotes/escapes and guards against spreadsheet formula injection.
+    const esc = csvCell;
     const lines = rows.map((r) => {
       const paid = payouts[r.employeeId];
       return [
-        esc(r.name), esc(r.employeeNumber), esc(r.designation), r.employeeType, r.isActive ? 'Active' : 'Inactive', String(r.payslipCount),
+        esc(r.name), esc(r.employeeNumber), esc(r.designation), esc(r.employeeType), r.isActive ? 'Active' : 'Inactive', String(r.payslipCount),
         r.basicEarned.toFixed(2), r.earnedToDate.toFixed(2), r.projected.toFixed(2), r.taxableExcess.toFixed(2),
-        paid ? paid.amount.toFixed(2) : '', paid ? paid.payDate : '',
+        paid ? paid.amount.toFixed(2) : '', paid ? esc(paid.payDate) : '',
       ];
     });
     const csv = [headers, ...lines].map((l) => l.join(',')).join('\n');

@@ -582,7 +582,7 @@ const ServiceReportTab: React.FC<ServiceReportTabProps> = ({
           if (photo.file) {
             blob = photo.file;
           } else if (pdToken && pdDriveId && photo.oneDriveId) {
-            blob = await fetchDriveItemBlob(pdToken, pdDriveId, photo.oneDriveId);
+            blob = await fetchDriveItemBlob(pdToken, pdDriveId, photo.oneDriveId, photo.filename);
             // Photos uploaded before HEIC→JPEG conversion existed are stored
             // as .heic on OneDrive — browsers can't decode them directly.
             const lowerName = (photo.filename || '').toLowerCase();

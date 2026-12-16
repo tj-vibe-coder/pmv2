@@ -12,6 +12,7 @@ const USERS = {
   'Bearer pending': { id: 'u2', role: 'user', approved: 0 },
   'Bearer boss': { id: 'u3', role: 'superadmin', approved: 0 },
   'Bearer phone': { id: 'u1', role: 'user', approved: 1, scannerScope: true },
+  'Bearer viewer': { id: 'u4', role: 'viewer', approved: 1 },
 };
 
 async function withServer(fn) {
@@ -23,13 +24,17 @@ async function withServer(fn) {
   }));
   // Stand-ins for real routes; reaching one means the gate let the request through.
   for (const p of ['/api/auth/login', '/api/auth/register', '/api/auth/forgot-password', '/api/auth/qr/exchange',
-    '/api/auth/logout', '/api/suppliers', '/api/onedrive/upload', '/api/project-expenses', '/api/scan-jobs/:id/result']) {
+    '/api/auth/logout', '/api/suppliers', '/api/onedrive/upload', '/api/project-expenses', '/api/scan-jobs/:id/result',
+    '/api/liquidations', '/api/onedrive/move', '/api/calcsheet/projects']) {
     app.post(p, (_req, res) => res.json({ reached: true }));
   }
   for (const p of ['/api/health', '/api/projects', '/api/calcsheet/quotations', '/api/auth/me', '/api/onedrive/children']) {
     app.get(p, (_req, res) => res.json({ reached: true }));
   }
   app.delete('/api/projects', (_req, res) => res.json({ reached: true }));
+  app.put('/api/projects/:id', (_req, res) => res.json({ reached: true }));
+  app.delete('/api/onedrive/item/:id', (_req, res) => res.json({ reached: true }));
+  app.put('/api/onedrive/item/:id/content', (_req, res) => res.json({ reached: true }));
   app.get('/not-api', (_req, res) => res.json({ reached: true }));
   const server = app.listen(0);
   const base = `http://127.0.0.1:${server.address().port}`;
@@ -96,6 +101,26 @@ test('phone scanner sessions reach only the scanner routes, with 403 so the phon
     ]) {
       assert.equal(await call(method, url, 'phone'), 403, `${method} ${url}`);
     }
+  });
+});
+
+test('viewer accounts can read and file their own forms, but cannot change company records', async () => {
+  await withServer(async (call) => {
+    for (const [method, url] of [
+      ['GET', '/api/projects'], ['GET', '/api/calcsheet/quotations'], ['GET', '/api/onedrive/children'],
+      ['POST', '/api/liquidations'], ['POST', '/api/project-expenses'], ['POST', '/api/onedrive/upload'],
+    ]) {
+      assert.equal(await call(method, url, 'viewer'), 200, `${method} ${url}`);
+    }
+    for (const [method, url] of [
+      ['DELETE', '/api/projects'], ['PUT', '/api/projects/p1'], ['POST', '/api/suppliers'],
+      ['POST', '/api/calcsheet/projects'], ['POST', '/api/onedrive/move'], ['DELETE', '/api/onedrive/item/x1'],
+      ['PUT', '/api/onedrive/item/x1/content'], ['PUT', '/API/Projects/p1/'],
+    ]) {
+      assert.equal(await call(method, url, 'viewer'), 403, `${method} ${url}`);
+    }
+    // A regular staff account is not affected by the viewer rule.
+    assert.equal(await call('PUT', '/api/projects/p1', 'staff'), 200);
   });
 });
 

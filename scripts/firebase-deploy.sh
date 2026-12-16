@@ -23,7 +23,10 @@
 set -uo pipefail
 
 log="$(mktemp)"
-npx firebase-tools deploy "$@" --project pmv2-851ae --non-interactive 2>&1 | tee "$log"
+# Pinned so a compromised or broken new firebase-tools release can't run with
+# the deploy key. Bump FIREBASE_TOOLS_VERSION deliberately.
+FIREBASE_TOOLS_VERSION="${FIREBASE_TOOLS_VERSION:-15.40.0}"
+npx --yes "firebase-tools@${FIREBASE_TOOLS_VERSION}" deploy "$@" --project pmv2-851ae --non-interactive 2>&1 | tee "$log"
 code=${PIPESTATUS[0]}
 
 if [ "$code" -ne 0 ] && grep -q "is the current active version" "$log"; then

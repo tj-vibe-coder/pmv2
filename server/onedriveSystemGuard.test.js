@@ -1,6 +1,7 @@
 'use strict';
-// The OneDrive proxy refuses the '00 System' tree (old backups there hold
-// credentials). Runs the guard helpers straight out of server.js.
+// The OneDrive proxy only reaches the top-level folders the app uses, and always
+// refuses the '00 System' tree (old backups there hold credentials). Runs the
+// guard helpers straight out of server.js.
 const { test } = require('node:test');
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
@@ -11,8 +12,9 @@ const start = source.indexOf('const ONEDRIVE_BLOCKED_ROOTS');
 const end = source.indexOf('function contentTypeForFilename', start);
 
 // `graph` is either one item returned for every lookup, or a map of item id → item.
-function load(graph, status = 200) {
+function load(graph, status = 200, env = {}) {
   const context = {
+    process: { env }, console: { warn() {}, error() {}, log() {} }, Set, Math,
     fetch: async (url) => {
       const id = decodeURIComponent(url.split('/items/')[1].split('?')[0]);
       const item = graph && graph.byId ? graph.byId[id] : graph;
@@ -20,7 +22,7 @@ function load(graph, status = 200) {
     },
     encodeURIComponent, decodeURIComponent, String,
   };
-  vm.runInNewContext(`${source.slice(start, end)}; this.guard = { isBlockedDrivePath, isBlockedDriveItem };`, context);
+  vm.runInNewContext(`${source.slice(start, end)}; this.guard = { isBlockedDrivePath, isBlockedDriveItem, isAllowedDriveRoot, uploadProblem };`, context);
   return context.guard;
 }
 
@@ -30,14 +32,41 @@ test('paths into the 00 System tree are refused, however they are spelled', () =
     'Liquidation Receipts/../00 System/Backups', './00 System', '01 Execution/..']) {
     assert.equal(isBlockedDrivePath(p), true, p);
   }
-  for (const p of ['00 Proposal/IO Proposal', '01 Execution/2026', 'Liquidation Receipts/2026/LQ26-001', '00 Systems', 'Projects/00 System', '']) {
+  for (const p of ['00 Proposal/IO Proposal', '01 Execution/2026', 'Liquidation Receipts/2026/LQ26-001', '00 finance/SOA', '']) {
     assert.equal(isBlockedDrivePath(p), false, p);
   }
+});
+
+test('only the folders the app uses are reachable; ONEDRIVE_ALLOWED_ROOTS replaces the list', () => {
+  const { isBlockedDrivePath, isAllowedDriveRoot } = load();
+  for (const p of ['00 Systems', 'Projects/00 System', 'HR/Payslips', 'Personal', 'Desktop/notes.txt']) {
+    assert.equal(isBlockedDrivePath(p), true, p);
+  }
+  assert.equal(isAllowedDriveRoot('Cash Advance Proofs'), true);
+  assert.equal(isAllowedDriveRoot('HR'), false);
+  const custom = load(undefined, 200, { ONEDRIVE_ALLOWED_ROOTS: 'HR, 00 System' });
+  assert.equal(custom.isBlockedDrivePath('HR/x'), false);
+  assert.equal(custom.isBlockedDrivePath('01 Execution/x'), true);
+  assert.equal(custom.isBlockedDrivePath('00 System/Backups'), true, '00 System stays refused even if listed');
+});
+
+test('uploads refuse executable/active-content types, path-like names and oversize files', () => {
+  const { uploadProblem } = load();
+  const small = Buffer.from('x').toString('base64');
+  for (const name of ['receipt.jpg', 'scan.PDF', 'Quotation.xlsx', 'Proposal.url', 'photo.heic', 'noext']) {
+    assert.equal(uploadProblem(name, small), null, name);
+  }
+  for (const name of ['page.html', 'x.HTM', 'logo.svg', 'run.exe', 'a.ps1', 'b.js', 'c.hta', '../a.jpg', 'a/b.jpg', '']) {
+    assert.notEqual(uploadProblem(name, small), null, name);
+  }
+  assert.notEqual(uploadProblem('big.pdf', 'A'.repeat(41 * 1024 * 1024)), null);
 });
 
 test('items are refused when they are, or sit inside, the 00 System folder', async () => {
   assert.equal(await load({ name: '00 System', parentReference: { path: '/drive/root:' } }).isBlockedDriveItem('t', 'd', 'x'), true);
   assert.equal(await load({ name: 'snap.json', parentReference: { path: '/drives/abc/root:/00%20System/Backups/2026-10-01' } }).isBlockedDriveItem('t', 'd', 'x'), true);
+  assert.equal(await load({ name: 'payslip.pdf', parentReference: { path: '/drive/root:/HR/2026' } }).isBlockedDriveItem('t', 'd', 'x'), true);
+  assert.equal(await load({ name: 'HR', parentReference: { path: '/drive/root:' } }).isBlockedDriveItem('t', 'd', 'x'), true);
   assert.equal(await load({ name: 'receipt.jpg', parentReference: { path: '/drive/root:/Liquidation Receipts/2026' } }).isBlockedDriveItem('t', 'd', 'x'), false);
   assert.equal(await load({ name: 'root', root: {} }).isBlockedDriveItem('t', 'd', 'x'), false);
   // Unknown location → refuse; missing item → let the real call return its 404.

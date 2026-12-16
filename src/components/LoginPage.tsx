@@ -122,7 +122,7 @@ const LoginPage: React.FC = () => {
     if (!registrationData.email.trim()) return 'Email is required';
     if (!registrationData.password) return 'Password is required';
     if (registrationData.password !== registrationData.confirmPassword) return 'Passwords do not match';
-    if (registrationData.password.length < 6) return 'Password must be at least 6 characters long';
+    if (registrationData.password.length < 8) return 'Password must be at least 8 characters long';
     const emailRegex = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
     if (!emailRegex.test(registrationData.email)) return 'Please enter a valid email address';
     return null;

@@ -1250,3 +1250,56 @@ Renzel's export of CA2611-009 showed 11 "Previous CA details" rows, 8 of them KI
 - **Tax Status formatted like Scope of Work** (2026-12-16, TJ): on Non-VAT quotations the clause is now a "Tax Status" section heading with the text as a normal bullet (was a bold paragraph starting "TAX STATUS:"), still first in the Terms and Conditions. A typed `termsOverrides.taxStatus` or the default keeps its text; a leading "TAX STATUS:" is dropped when printed.
 - **Deliverables at Handover on/off switch** (2026-12-16, TJ): "Print Deliverables at Handover" switch above the field in the Terms accordion. Off sets `termsOverrides.hideHandover: true` — the section isn't printed and the field hides, but any typed text is kept for when it's switched back on. Counts as a custom term (the Terms accordion shows "Custom").
 - **General Requirements priced from the project amount** (2026-12-16, TJ: "auto compute based on the amount of the project, but transportation, accommodation, airfare manual"): `GeneralReqLine.pctOfProject` — a line with a % costs that % of contract components + engineering services (as priced to the client, before discount, delivery and VAT; General Requirements excluded so there's no loop). `utils/calcsheet/generalReqAuto.ts` (`generalReqBase`, `syncAutoGeneralReqts`); the editor reprices on every change (effect beside the ₱4M VAT one) and stores the result in `unitPrice`, so totals/PDF/Excel need no change; the global or per-line General Req. markup still applies on top. Editor: "% of project" column (blank = "manual"), the Unit Price cell locks on % rows (`Column.cellReadOnly` in EditableTable), and a hint shows the base amount. New starter list (A-0010…A-0100): Mobilization 1%, Airfare (manual), Accommodation and meals (manual), Site transportation (manual), Tools/test equipment/consumables 1.5%, PPE and safety 0.5%, Site entry requirements 0.25%, Insurance 0.5%, Project management and coordination 3%, Documentation and as-built drawings 1% — starting %s for TJ to adjust. "General Contingency" dropped (it printed on the client's PDF; contingency belongs in Pricing Controls). Existing quotations keep their manual lines until a % is typed; legacy and awarded quotations never reprice.
+
+### 2026-12-16 — Security audit fixes (branch `security/audit-fixes`, not yet merged or deployed)
+
+Fixes for the December 2026 read-only security audit (report kept outside the repo). What changed:
+
+- **Roles.**
+  - `viewer` can no longer write to projects, clients, suppliers, calcsheet, invoices, SOA/BLS, pricelists, schedules, finance evidence or agent keys, or move/rename/share/delete/overwrite OneDrive items. Viewers can still file their own forms. The rule is `VIEWER_READ_ONLY` in `server/apiAccess.js`.
+  - Bulk `DELETE /api/projects` and `POST /api/projects/bulk` are admin/superadmin only.
+  - `POST /api/suppliers` checks the whole list before it wipes anything. A non-admin save may remove at most one supplier (with its products) or one product.
+- **Sessions.**
+  - `auth_sessions` and `scanner_sessions` docs are now keyed by the SHA-256 of the token (`sessionDocId`), so a Firestore export or console read no longer gives working logins.
+  - `AUTH_SESSION_VERSION` is now 3, so **everyone is logged out once** when this deploys.
+- **Passwords and usernames.**
+  - The minimum password length is now 8 (server and forms).
+  - Usernames and emails are unique regardless of case (`findUserConflict`).
+- **Stored links.** `server/requestSafety.js` rejects API writes whose `…url/uri/href/link/src` fields hold `javascript:`, `data:text/html` and similar. Firestore field-path keys (`{"awarded.price": …}`) are stripped on project, calcsheet and invoice writes. The client also opens links only through `safeOpen`.
+- **Money.**
+  - The server recomputes liquidation totals from the rows: negative totals, or totals that don't match the rows, get a 400. This covers create, draft PUT and propose-edit.
+  - Non-admins can't create `po_sync`/`migrated` expenses.
+  - A `liquidation_sync` expense must match a row of the caller's own liquidation.
+  - Client `createdAt` and `fundingSource.linkedInvestmentId` are ignored for non-admins.
+- **OneDrive proxy.**
+  - Only the app's own top-level folders are reachable: 00 Proposal, 01 Execution, 00 Overhead Receipts, 00 Finance, 02 Overhead, Project Receipts, Liquidation/Cash Advance Receipts, Cash Advance/Reimbursement Proofs, plus the first folder of any configured `ONEDRIVE_*_ROOT`. Set `ONEDRIVE_ALLOWED_ROOTS` to replace the list. Refusals are logged as `[onedrive] refused a path…`.
+  - Item metadata and share-link resolution are checked against the list, and the root listing is filtered.
+  - Uploads refuse html/svg/js/exe-type files and anything over 30 MB.
+  - Receipt relabel only moves items under Liquidation Receipts.
+  - Error responses no longer include Graph error text.
+- **Other server changes.**
+  - Public auth routes parse bodies of at most 64 KB, and only after the access gate.
+  - 5xx errors return a generic message.
+  - Gemini receipt parse/crop is limited to 300 per user per hour (`ai-receipt` throttle).
+- **Config.**
+  - `firestore.rules` denies all client access (the app only uses the Admin SDK) and is wired into `firebase.json`.
+  - Hosting now sends nosniff, `X-Frame-Options: DENY`, Referrer-Policy, HSTS, Permissions-Policy and an enforced CSP of `frame-ancestors 'none'; object-src 'none'; base-uri 'self'; form-action 'self'`. A full CSP runs in **Report-Only**: check the console for violations before enforcing it.
+  - The function has `maxInstances: 10`.
+  - The deploy workflow has `permissions: contents: read` and a concurrency guard. It writes the key through an env var and deletes the key and `functions/.env` afterwards.
+  - `scripts/firebase-deploy.sh` pins `firebase-tools@15.40.0` (override with `FIREBASE_TOOLS_VERSION`).
+- **Dependencies.** Ran `npm audit fix` (no `--force`) on both lockfiles. Functions went from 2 critical + 7 high to 9 moderate. What's left in the root is build-time only (react-scripts), plus `xlsx` and `exceljs`'s `unzipper`, which have no fix in place.
+- **Not done in code (owner action):**
+  - rotate the old default-account passwords
+  - make the GitHub repo private and delete the stale branches that still carry the old user seed
+  - ask GitHub Support to purge PR refs
+  - move CI to Workload Identity Federation
+  - move env secrets to Secret Manager
+  - check the live Firestore rules in the console
+  - `loginThrottle` still trusts the leftmost `X-Forwarded-For`; switching it needs a live check of what Hosting forwards
+- **Client side (same branch).**
+  - Stored links open only through `safeOpen` (`src/utils/safeUrl.ts`: absolute http(s) only, with `noopener`).
+  - `fetchDriveItemBlob` re-types blobs from the filename (`src/utils/safeMime.ts`), so an HTML file renamed or mislabelled can't run inside the receipt viewer.
+  - The `/scan?token=` page asks before replacing a signed-in session with a scanner session and removes the token from the URL.
+  - CSV exports guard formula cells (`src/utils/csv.ts`; the CSV imports strip the guard again).
+  - A 401 from the API carrying the current token clears the session and returns to login (`apiAuthFetch.ts` → `AuthContext`).
+  - `public/auth-callback.html` was removed.

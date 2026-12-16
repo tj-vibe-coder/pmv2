@@ -56,6 +56,7 @@ import { computeTotals } from '../../utils/calcsheet/calc';
 import { API_BASE } from '../../config/api';
 import type { AiChartType } from '../../types/AiAssist';
 import type { Quotation } from '../../types/Quotation';
+import { csvRow } from '../../utils/csv';
 
 function formatMonthLabel(yyyyMm: string): string {
   if (!yyyyMm || yyyyMm.length < 7) return yyyyMm || 'Current';
@@ -1284,7 +1285,7 @@ export default function AnalyticsStudioPage({ domainScope }: AnalyticsStudioPage
     const csvRows = [headers.join(',')];
     currentRows.forEach((r) => {
       const typeStr = (r as any).isForecast ? 'Forecast (Projected)' : 'Actual Historical';
-      csvRows.push(`"${r.group.replace(/"/g, '""')}",${r.value},${r.count ?? ''},"${typeStr}"`);
+      csvRows.push(csvRow([r.group, r.value, r.count ?? '', typeStr]));
     });
     const blob = new Blob([csvRows.join('\n')], { type: 'text/csv;charset=utf-8;' });
     const url = URL.createObjectURL(blob);

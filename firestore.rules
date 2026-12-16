@@ -1,0 +1,14 @@
+rules_version = '2';
+
+// The browser never talks to Firestore directly: every read and write goes
+// through the API (server.js), which uses the Admin SDK and is not bound by
+// these rules. So no client gets any access. If a page ever needs the client
+// SDK, add a narrow rule for that one collection here; never open the whole
+// database.
+service cloud.firestore {
+  match /databases/{database}/documents {
+    match /{document=**} {
+      allow read, write: if false;
+    }
+  }
+}

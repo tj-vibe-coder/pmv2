@@ -1547,7 +1547,7 @@ export default function QuotationEditor() {
     try {
       const { blob, filename } = await exportQuotationPdf(
         quotation, project, recipient ?? null, customer ?? null, effectiveSalesContacts,
-        { layout, save: !folder, loadAnnex: (a) => fetchDriveItemBlob('', '', a.driveItemId) },
+        { layout, save: !folder, loadAnnex: (a) => fetchDriveItemBlob('', '', a.driveItemId, a.fileName) },
       );
       // Into the chosen folder, replacing an older copy; a normal download
       // if there is none or writing to it fails.

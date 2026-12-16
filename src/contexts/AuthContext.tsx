@@ -2,6 +2,7 @@ import React, { createContext, useContext, useState, useEffect, ReactNode } from
 import { User, LoginCredentials, AuthResponse } from '../types/User';
 import { API_BASE } from '../config/api';
 import { clearLastPage } from '../utils/lastPage';
+import { SESSION_EXPIRED_EVENT } from '../utils/apiAuthFetch';
 
 interface AuthContextType {
   user: User | null;
@@ -84,6 +85,15 @@ export const AuthProvider: React.FC<AuthProviderProps> = ({ children }) => {
         console.warn('[Auth] /api/auth/me network error; keeping cached session:', err);
       })
       .finally(() => setIsLoading(false));
+  }, []);
+
+  // An API call answered 401 for the saved token: apiAuthFetch already cleared
+  // storage, so drop the in-memory user too and the login screen shows. The
+  // last-page memory is kept so the user lands back where they were.
+  useEffect(() => {
+    const onExpired = () => setUser(null);
+    window.addEventListener(SESSION_EXPIRED_EVENT, onExpired);
+    return () => window.removeEventListener(SESSION_EXPIRED_EVENT, onExpired);
   }, []);
 
   const login = async (credentials: LoginCredentials): Promise<{ success: boolean; error?: string }> => {

@@ -21,6 +21,7 @@ import {
 import { Project } from '../../types/Project';
 import { useOneDriveAuth } from '../../contexts/OneDriveAuthContext';
 import { uploadToOneDrive } from '../../services/onedriveService';
+import { safeOpen } from '../../utils/safeUrl';
 import {
   getAttachments,
   saveAttachment,
@@ -97,7 +98,7 @@ const AttachmentsTab: React.FC<AttachmentsTabProps> = ({ project, currentUser })
 
   const handleOpen = (att: ProjectAttachment) => {
     if (att.onedrive_web_url) {
-      window.open(att.onedrive_web_url, '_blank');
+      safeOpen(att.onedrive_web_url);
     }
   };
 

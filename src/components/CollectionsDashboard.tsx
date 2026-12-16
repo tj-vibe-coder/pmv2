@@ -47,6 +47,8 @@ import { API_BASE } from '../config/api';
 import { useSearchParams, useNavigate } from 'react-router-dom';
 import InvoiceDocumentsPanel from './finance/InvoiceDocumentsPanel';
 import { useAuth } from '../contexts/AuthContext';
+import { safeOpen } from '../utils/safeUrl';
+import { csvCell } from '../utils/csv';
 
 const API = `${API_BASE}/api`;
 const ACTI_NAME = 'Advance Controle Technologie Inc';
@@ -643,15 +645,6 @@ export default function CollectionsDashboard() {
 
   // ─── Export CSV for Settled Ledger ──────────────────────────────────────
   const exportCollectedToCSV = () => {
-    const escapeCSV = (value: unknown): string => {
-      if (value === null || value === undefined) return '';
-      const str = String(value);
-      if (str.includes(',') || str.includes('"') || str.includes('\n') || str.includes('\r')) {
-        return `"${str.replace(/"/g, '""')}"`;
-      }
-      return str;
-    };
-
     const headers = [
       'Collection Date',
       'Project No',
@@ -698,7 +691,7 @@ export default function CollectionsDashboard() {
         matchingSoas.map(s => s.soaNo).join('; ') || '',
         inv.scan_file?.onedrive_web_url || '',
         inv.notes || '',
-      ].map(escapeCSV).join(',');
+      ].map(csvCell).join(',');
     });
 
     const csvContent = [headers.join(','), ...rows].join('\r\n');
@@ -1298,7 +1291,7 @@ export default function CollectionsDashboard() {
                         )}
                         <Button size="small" onClick={() => setDocumentsInvoice(inv)}>Documents</Button>
                         {inv.scan_file?.onedrive_web_url && (
-                          <IconButton color="info" onClick={() => window.open(inv.scan_file!.onedrive_web_url, '_blank')} aria-label="View scan"><VisibilityIcon fontSize="small" /></IconButton>
+                          <IconButton color="info" onClick={() => safeOpen(inv.scan_file!.onedrive_web_url)} aria-label="View scan"><VisibilityIcon fontSize="small" /></IconButton>
                         )}
                         <Box sx={{ flex: 1 }} />
                         <IconButton onClick={() => openEdit(inv)} aria-label="Edit"><EditIcon fontSize="small" /></IconButton>
@@ -1443,7 +1436,7 @@ export default function CollectionsDashboard() {
                           )}
                           {inv.scan_file?.onedrive_web_url ? (
                             <Tooltip title={`View scan: ${inv.scan_file.filename}`}>
-                              <IconButton size="small" color="info" onClick={() => window.open(inv.scan_file!.onedrive_web_url, '_blank')}>
+                              <IconButton size="small" color="info" onClick={() => safeOpen(inv.scan_file!.onedrive_web_url)}>
                                 <VisibilityIcon fontSize="small" />
                               </IconButton>
                             </Tooltip>
@@ -1700,7 +1693,7 @@ export default function CollectionsDashboard() {
                         <IconButton color="success" onClick={() => openCollect(inv)} aria-label="Update collection amount"><PaymentIcon fontSize="small" /></IconButton>
                         <Button size="small" onClick={() => setDocumentsInvoice(inv)}>Documents</Button>
                         {inv.scan_file?.onedrive_web_url && (
-                          <IconButton color="info" onClick={() => window.open(inv.scan_file!.onedrive_web_url, '_blank')} aria-label="View scan"><VisibilityIcon fontSize="small" /></IconButton>
+                          <IconButton color="info" onClick={() => safeOpen(inv.scan_file!.onedrive_web_url)} aria-label="View scan"><VisibilityIcon fontSize="small" /></IconButton>
                         )}
                         {inv.pb_number && (
                           <IconButton
@@ -1812,7 +1805,7 @@ export default function CollectionsDashboard() {
                                 gap: 0.25,
                                 '&:hover': { textDecoration: 'underline' },
                               }}
-                              onClick={() => window.open(inv.scan_file!.onedrive_web_url, '_blank')}
+                              onClick={() => safeOpen(inv.scan_file!.onedrive_web_url)}
                             >
                               <VisibilityIcon sx={{ fontSize: 12 }} /> Scan on file
                             </Typography>
@@ -1898,7 +1891,7 @@ export default function CollectionsDashboard() {
                           </Tooltip>
                           {inv.scan_file?.onedrive_web_url ? (
                             <Tooltip title={`View scan: ${inv.scan_file.filename}`}>
-                              <IconButton size="small" color="info" onClick={() => window.open(inv.scan_file!.onedrive_web_url, '_blank')}>
+                              <IconButton size="small" color="info" onClick={() => safeOpen(inv.scan_file!.onedrive_web_url)}>
                                 <VisibilityIcon fontSize="small" />
                               </IconButton>
                             </Tooltip>

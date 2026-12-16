@@ -9,6 +9,7 @@ import { API_BASE } from '../../config/api';
 import { normalizeExpenseCategory } from '../../data/financeCategories';
 import type { Project as CalcsheetProject, Quotation } from '../../types/Quotation';
 import { resolveCalcsheetBudget } from '../../utils/calcsheetBudget';
+import { csvCell } from '../../utils/csv';
 
 const NET_PACIFIC_COLORS = {
   primary: '#2c5aa0', secondary: '#1e4a72', accent1: '#4f7bc8', accent2: '#3c6ba5',
@@ -64,12 +65,8 @@ function groupBy<T>(items: T[], key: (item: T) => string): Map<string, T[]> {
   return map;
 }
 
-function escapeCSVField(val: string): string {
-  if (val.includes(',') || val.includes('"') || val.includes('\n')) {
-    return '"' + val.replace(/"/g, '""') + '"';
-  }
-  return val;
-}
+// Quotes/escapes and guards against spreadsheet formula injection.
+const escapeCSVField = csvCell;
 
 const ProjectExpenseReport: React.FC = () => {
   const { projectId } = useParams<{ projectId: string }>();
