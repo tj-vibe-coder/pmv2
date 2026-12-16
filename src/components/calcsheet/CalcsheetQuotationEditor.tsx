@@ -37,6 +37,7 @@ import ArrowUpwardIcon from '@mui/icons-material/ArrowUpward';
 import ArrowDownwardIcon from '@mui/icons-material/ArrowDownward';
 import OpenInNewIcon from '@mui/icons-material/OpenInNew';
 import { amountBeforeVat, vatThresholdPatch, VAT_IN_THRESHOLD } from '../../utils/calcsheet/vatThreshold';
+import { generalReqBase, syncAutoGeneralReqts } from '../../utils/calcsheet/generalReqAuto';
 import { ISSUER_NAMES, DEFAULT_SCOPE_OF_WORK, DEFAULT_EXCLUSIONS, defaultBasisOfProposal, defaultDeliveryText, defaultTaxStatusTerm, DEFAULT_WARRANTY_EXCLUSION, deliveryLeadSentence, deliveryLeadTimeMissing, deliveryTextWithInstallation, hasEngineeringServices, installationLeadTimeMissing, defaultAfterSalesText, defaultHandoverText } from '../../utils/calcsheet/defaultTerms';
 import { quotationRefNo } from '../../utils/calcsheet/codes';
 import { sanitizeNumericText, parseLenientFloat, parseLenientInt } from '../../utils/calcsheet/numberInput';
@@ -420,6 +421,14 @@ export default function QuotationEditor() {
     if (!draft || draft.awardedAt) return;
     const patch = vatThresholdPatch(draft);
     if (patch) setDraft((d) => (d ? ({ ...d, ...patch } as Quotation) : d));
+  }, [draft]);
+
+  // General Requirements lines with a "% of project" reprice themselves
+  // whenever the supply/services amount changes (TJ, 2026-12-16).
+  useEffect(() => {
+    if (!draft || draft.awardedAt) return;
+    const next = syncAutoGeneralReqts(draft);
+    if (next) setDraft((d) => (d ? { ...d, generalReqts: next } : d));
   }, [draft]);
 
   // Margin summary: separates true markup (= profit on a clean run) from the
@@ -923,7 +932,11 @@ export default function QuotationEditor() {
     { key: 'description', card: 'title', label: 'Description', multiline: true },
     { key: 'qty', card: 'summary', label: 'Qty', width: 70, type: 'number', align: 'right' },
     { key: 'uom', label: 'UOM', width: 70 },
-    { key: 'unitPrice', card: 'summary', label: 'Unit Price', width: 120, type: 'number', align: 'right', step: 0.01 },
+    // Set → the line prices itself at this % of supply + services (the Unit
+    // Price cell locks); blank → manual price (airfare, accommodation, …).
+    { key: 'pctOfProject', label: '% of project', width: 90, type: 'number', align: 'right', step: 0.01, nullable: true, placeholder: 'manual' },
+    { key: 'unitPrice', card: 'summary', label: 'Unit Price', width: 120, type: 'number', align: 'right', step: 0.01,
+      cellReadOnly: (r) => r.pctOfProject != null },
     // Shows the global General Req. markup (greyed) until a per-line override is
     // typed; clearing the cell falls back to the global again.
     { key: 'markupPct', label: 'Markup %', width: 80, type: 'number', align: 'right', step: 0.01, nullable: true, placeholder: String(quotation.generalReqMarkupPct || 0) },
@@ -2498,6 +2511,13 @@ export default function QuotationEditor() {
           </Stack>
           {!generalReqtsLocked && <Button startIcon={<AddIcon />} size="small" onClick={addGeneral}>Add row</Button>}
         </Stack>
+        {!generalReqtsLocked && (
+          <Typography variant="caption" color="text.secondary" sx={{ display: 'block', mb: 0.5 }}>
+            Lines with a "% of project" are priced from the supply + engineering services amount
+            ({PHP(generalReqBase(quotation))}) and update when it changes. Leave the % blank to type the price
+            yourself (airfare, accommodation, site transportation).
+          </Typography>
+        )}
         <EditableTable
           rows={quotation.generalReqts}
           columns={generalCols}

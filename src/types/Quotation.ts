@@ -166,6 +166,11 @@ export interface GeneralReqLine {
   qty: number;
   uom: string;
   markupPct?: number;
+  /** Set → the line is priced automatically at this % of the project amount
+   * (contract components + engineering services, before discount and VAT;
+   * see utils/calcsheet/generalReqAuto.ts). The editor keeps `unitPrice` in
+   * step. Unset → manual line (airfare, accommodation, site transportation). */
+  pctOfProject?: number;
 }
 
 export interface HistoricalPriceSource {

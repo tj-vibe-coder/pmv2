@@ -31,6 +31,9 @@ export interface Column<T> {
   type?: 'text' | 'number';
   render?: (row: T, idx: number) => ReactNode;
   editable?: boolean;
+  // Locks this column's cell on some rows only (e.g. a price the editor
+  // computes for that row); the value still shows.
+  cellReadOnly?: (row: T) => boolean;
   step?: number;
   min?: number;
   mono?: boolean;
@@ -246,7 +249,7 @@ function SortableRow<T extends { id: string }>({
                 min={c.min}
                 align={c.align}
                 mono={c.mono}
-                readOnly={readOnly}
+                readOnly={readOnly || !!c.cellReadOnly?.(row)}
                 nullable={c.nullable}
                 placeholder={c.placeholder}
                 onChange={(v) => onChange(idx, c.key as keyof T, v)}
@@ -256,7 +259,7 @@ function SortableRow<T extends { id: string }>({
                 value={value ?? ''}
                 align={c.align}
                 mono={c.mono}
-                readOnly={readOnly}
+                readOnly={readOnly || !!c.cellReadOnly?.(row)}
                 multiline={c.multiline}
                 onChange={(v) => onChange(idx, c.key as keyof T, v)}
               />
@@ -379,13 +382,13 @@ function SortableCard<T extends { id: string }>({
     if (c.editable === false) return <Box sx={{ fontFamily: c.mono ? 'monospace' : undefined, fontSize: '0.8125rem', px: 0.5 }}>{value}</Box>;
     return c.type === 'number' ? (
       <NumberCell
-        value={value} step={c.step} min={c.min} align="left" mono={c.mono} readOnly={readOnly}
+        value={value} step={c.step} min={c.min} align="left" mono={c.mono} readOnly={readOnly || !!c.cellReadOnly?.(row)}
         nullable={c.nullable} placeholder={c.placeholder}
         onChange={(v) => onChange(idx, c.key as keyof T, v)}
       />
     ) : (
       <TextCell
-        value={value ?? ''} align="left" mono={c.mono} readOnly={readOnly} multiline={c.multiline}
+        value={value ?? ''} align="left" mono={c.mono} readOnly={readOnly || !!c.cellReadOnly?.(row)} multiline={c.multiline}
         onChange={(v) => onChange(idx, c.key as keyof T, v)}
       />
     );
