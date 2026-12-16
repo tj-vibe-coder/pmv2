@@ -36,7 +36,8 @@ import UploadFileIcon from '@mui/icons-material/UploadFile';
 import ArrowUpwardIcon from '@mui/icons-material/ArrowUpward';
 import ArrowDownwardIcon from '@mui/icons-material/ArrowDownward';
 import OpenInNewIcon from '@mui/icons-material/OpenInNew';
-import { ISSUER_NAMES, DEFAULT_SCOPE_OF_WORK, defaultBasisOfProposal, defaultDeliveryText, defaultTaxStatusTerm, DEFAULT_WARRANTY_EXCLUSION, deliveryLeadSentence, deliveryLeadTimeMissing } from '../../utils/calcsheet/defaultTerms';
+import { amountBeforeVat, vatThresholdPatch, VAT_IN_THRESHOLD } from '../../utils/calcsheet/vatThreshold';
+import { ISSUER_NAMES, DEFAULT_SCOPE_OF_WORK, DEFAULT_EXCLUSIONS, defaultBasisOfProposal, defaultDeliveryText, defaultTaxStatusTerm, DEFAULT_WARRANTY_EXCLUSION, deliveryLeadSentence, deliveryLeadTimeMissing, deliveryTextWithInstallation, hasEngineeringServices, installationLeadTimeMissing, defaultAfterSalesText, defaultHandoverText } from '../../utils/calcsheet/defaultTerms';
 import { quotationRefNo } from '../../utils/calcsheet/codes';
 import { sanitizeNumericText, parseLenientFloat, parseLenientInt } from '../../utils/calcsheet/numberInput';
 import { FloatingTotalsWidget } from './FloatingTotalsWidget';
@@ -67,6 +68,9 @@ import SiemensPlcDialog, { type PlcSubmitSection } from './SiemensPlcDialog';
 import DesigoBmsDialog from './DesigoBmsDialog';
 import ControlPanelDialog from './ControlPanelDialog';
 import MemoryIcon from '@mui/icons-material/Memory';
+import FolderOpenIcon from '@mui/icons-material/FolderOpen';
+import { saveAs } from 'file-saver';
+import { chooseExportFolder, ensureFolderPermission, exportFolderSupported, forgetExportFolder, getExportFolder, saveIntoFolder, type ExportFolderHandle } from '../../utils/exportFolder';
 import type { PricelistItem } from '../../types/Pricelist';
 import type { ProductHistoryAddSelection } from '../../types/ProductHistory';
 import ComponentTimingDialog, {
@@ -409,6 +413,15 @@ export default function QuotationEditor() {
 
   const totals = useMemo(() => draft ? computeTotals(draft) : null, [draft]);
 
+  // ₱4M rule: at ₱4M and above (before VAT) the quotation is VAT-in at 12%,
+  // switched automatically as the amount changes; back under ₱4M it returns
+  // to its own VAT settings. Not on legacy or awarded (locked) quotations.
+  useEffect(() => {
+    if (!draft || draft.awardedAt) return;
+    const patch = vatThresholdPatch(draft);
+    if (patch) setDraft((d) => (d ? ({ ...d, ...patch } as Quotation) : d));
+  }, [draft]);
+
   // Margin summary: separates true markup (= profit on a clean run) from the
   // contingency reserve (= buffer for overruns; not earned profit). Total
   // margin excludes contingency — contingency is reported as a separate line
@@ -488,7 +501,19 @@ export default function QuotationEditor() {
   // (decided when the save dialog opens).
   const [askLeadTime, setAskLeadTime] = useState(false);
   const [leadTimeText, setLeadTimeText] = useState('');
+  // Same for the installation lead time, when engineering services are quoted.
+  const [askInstallTime, setAskInstallTime] = useState(false);
+  const [installTimeText, setInstallTimeText] = useState('');
   const [exportConfirmOpen, setExportConfirmOpen] = useState(false);
+  // Folder the PDF is written into (replacing a same-name file), when the
+  // browser supports it; null = normal download to Downloads.
+  const [exportFolderName, setExportFolderName] = useState<string | null>(null);
+  useEffect(() => {
+    if (!exportConfirmOpen || !exportFolderSupported()) return;
+    let live = true;
+    void getExportFolder().then((h) => { if (live) setExportFolderName(h?.name ?? null); });
+    return () => { live = false; };
+  }, [exportConfirmOpen]);
   const [exportTermsConfirmed, setExportTermsConfirmed] = useState(false);
   const [pendingExportLayout, setPendingExportLayout] = useState<QuotationPdfLayout>('standard');
 
@@ -609,6 +634,8 @@ export default function QuotationEditor() {
   // read-only treatment as a legacy snapshot. Revise via Duplicate.
   const priceLocked = !!quotation.awardedAt;
   const inputsLocked = isLegacy || priceLocked;
+  // The ₱4M rule holds VAT on: the VAT switches are locked while it applies.
+  const vatForced = !isLegacy && amountBeforeVat(quotation) >= VAT_IN_THRESHOLD;
   // Scope category, fixed at quotation creation (see QuotationScopeCategory).
   // 'supply' leaves only B (Components) editable; 'services' leaves only B
   // locked (A and C stay editable); 'both' (default, incl. every quotation
@@ -622,7 +649,7 @@ export default function QuotationEditor() {
   // (Save / Export PDF) so the team can eyeball the actual Delivery wording —
   // the thing most often left stale, e.g. after enabling the delivery fee —
   // without having to open the Terms & Conditions accordion separately.
-  const effectiveDeliveryText = quotation.termsOverrides?.deliveryLines ?? defaultDeliveryText(quotation.deliveryTerms);
+  const effectiveDeliveryText = deliveryTextWithInstallation(quotation);
   const quotationDate =
     quotation.dateSent
     || quotation.createdAt?.slice(0, 10)
@@ -648,7 +675,10 @@ export default function QuotationEditor() {
     setDraft((d) => {
       if (!d) return d;
       const existing = d.termsOverrides ?? {};
-      const updated = { ...existing, [key]: value || undefined };
+      // Exclusions, Deliverables and After-Sales keep '' (cleared on purpose →
+      // the section is left out); blank anything else falls back to the default.
+      const keepsBlank = key === 'exclusions' || key === 'handover' || key === 'afterSales';
+      const updated = { ...existing, [key]: keepsBlank ? value : (value || undefined) };
       return { ...d, termsOverrides: updated };
     });
   };
@@ -745,6 +775,8 @@ export default function QuotationEditor() {
     setSaveTermsConfirmed(false);
     setAskLeadTime(deliveryLeadTimeMissing(quotation));
     setLeadTimeText('');
+    setAskInstallTime(installationLeadTimeMissing(quotation));
+    setInstallTimeText('');
     setRemarkDialogOpen(true);
   };
 
@@ -756,13 +788,40 @@ export default function QuotationEditor() {
     setExportConfirmOpen(true);
   };
 
-  const confirmExportPdf = () => {
+  const confirmExportPdf = async () => {
     setExportConfirmOpen(false);
-    void exportPdf(pendingExportLayout);
+    // Runs from the click, so the browser can ask to allow editing the folder.
+    let folder: ExportFolderHandle | null = null;
+    try {
+      folder = await getExportFolder();
+      if (folder && !(await ensureFolderPermission(folder))) folder = null;
+    } catch {
+      folder = null;
+    }
+    void exportPdf(pendingExportLayout, folder);
+  };
+  const pickExportFolder = async () => {
+    try {
+      const h = await chooseExportFolder();
+      if (h) setExportFolderName(h.name);
+    } catch (err) {
+      setToast({ msg: `Could not use that folder: ${err instanceof Error ? err.message : String(err)}`, sev: 'warning' });
+    }
+  };
+  const switchExportToDownloads = async () => {
+    await forgetExportFolder();
+    setExportFolderName(null);
   };
 
-  const leadTimeNeeded = askLeadTime && !leadTimeText.trim();
+  const leadTimeNeeded = (askLeadTime && !leadTimeText.trim()) || (askInstallTime && !installTimeText.trim());
   const canConfirmSave = saveTermsConfirmed && !leadTimeNeeded;
+  // The quotation as this save will store it: lead times typed in the save
+  // dialog filled in.
+  const withTypedLeadTimes = (q: Quotation): Quotation => ({
+    ...q,
+    ...(askLeadTime ? { deliveryTerms: deliveryLeadSentence(leadTimeText.trim() || '…') } : {}),
+    ...(askInstallTime ? { installationLeadTime: installTimeText.trim() || '…' } : {}),
+  });
 
   const confirmSave = async (remark: string) => {
     if (!canConfirmSave || !draft) return;
@@ -770,7 +829,7 @@ export default function QuotationEditor() {
     setSaving(true);
     try {
       // Lead time typed in the save dialog becomes the first Delivery line.
-      const toSave: Quotation = askLeadTime ? { ...draft, deliveryTerms: deliveryLeadSentence(leadTimeText) } : draft;
+      const toSave: Quotation = withTypedLeadTimes(draft);
       // Send the full draft as the patch — the store's updateQuotation handles
       // PUT to the server and updates local state on success. The remark is
       // attached server-side to the version snapshot of the pre-save state.
@@ -1471,12 +1530,26 @@ export default function QuotationEditor() {
   // corporate config present + signed in + project has a folder linked).
   // (Hook declarations live higher up to satisfy rules-of-hooks ordering.)
 
-  const exportPdf = async (layout: QuotationPdfLayout = 'standard') => {
+  const exportPdf = async (layout: QuotationPdfLayout = 'standard', folder: ExportFolderHandle | null = null) => {
     try {
       const { blob, filename } = await exportQuotationPdf(
         quotation, project, recipient ?? null, customer ?? null, effectiveSalesContacts,
-        { layout, loadAnnex: (a) => fetchDriveItemBlob('', '', a.driveItemId) },
+        { layout, save: !folder, loadAnnex: (a) => fetchDriveItemBlob('', '', a.driveItemId) },
       );
+      // Into the chosen folder, replacing an older copy; a normal download
+      // if there is none or writing to it fails.
+      let saved = `Saved ${filename}`;
+      if (folder) {
+        try {
+          const { replaced } = await saveIntoFolder(folder, filename, blob);
+          saved = replaced ? `Replaced ${filename} in “${folder.name}”` : `Saved ${filename} to “${folder.name}”`;
+        } catch (err) {
+          // eslint-disable-next-line no-console
+          console.warn('[Export] could not write to the chosen folder', err);
+          saveAs(blob, filename);
+          saved = `Saved ${filename} to Downloads (could not write to “${folder.name}”)`;
+        }
+      }
 
       // Use whichever folder is current. After promotion to 'won', the move
       // preserves the drive item id; either field references the same physical
@@ -1486,24 +1559,24 @@ export default function QuotationEditor() {
         : project.proposalFolderId;
 
       if (!isCorporateOneDriveConfigured() || !oneDriveSignedIn || !folderId) {
-        setToast({ msg: `Saved ${filename}`, sev: 'info' });
+        setToast({ msg: `${saved}`, sev: 'info' });
         return;
       }
 
       // Fire upload; show success/failure toast but never block the local save.
-      setToast({ msg: `Saved ${filename} · uploading to OneDrive…`, sev: 'info' });
+      setToast({ msg: `${saved} · uploading to OneDrive…`, sev: 'info' });
       try {
         const token = await getOneDriveToken();
         if (!token) {
-          setToast({ msg: `Saved ${filename} · OneDrive upload skipped (no token)`, sev: 'warning' });
+          setToast({ msg: `${saved} · OneDrive upload skipped (no token)`, sev: 'warning' });
           return;
         }
         const driveId = await resolveCorporateDriveId(token);
         await uploadFileToFolderById(token, driveId, folderId, filename, blob);
-        setToast({ msg: `Saved ${filename} · uploaded to OneDrive ✓`, sev: 'success' });
+        setToast({ msg: `${saved} · uploaded to OneDrive ✓`, sev: 'success' });
       } catch (err) {
         const msg = err instanceof Error ? err.message : String(err);
-        setToast({ msg: `Saved ${filename} · OneDrive upload failed: ${msg}`, sev: 'warning' });
+        setToast({ msg: `${saved} · OneDrive upload failed: ${msg}`, sev: 'warning' });
         // eslint-disable-next-line no-console
         console.warn('[OneDrive] PDF upload failed (non-blocking)', err);
       }
@@ -1552,10 +1625,13 @@ export default function QuotationEditor() {
   const to = quotation.termsOverrides;
   const hasCustomTerms = !!to && (
     (!!to.scopeOfWork && to.scopeOfWork !== DEFAULT_SCOPE_OF_WORK) ||
-    !!to.exclusions ||
+    (to.exclusions !== undefined && to.exclusions !== DEFAULT_EXCLUSIONS) ||
     (!!to.basisOfProposal && to.basisOfProposal !== defaultBasisOfProposal(ISSUER_NAMES[quotation.kind])) ||
     (!!to.deliveryLines && to.deliveryLines !== defaultDeliveryText(quotation.deliveryTerms)) ||
     (!!to.warrantyExclusion && to.warrantyExclusion !== DEFAULT_WARRANTY_EXCLUSION) ||
+    (to.handover !== undefined && to.handover !== defaultHandoverText(quotation)) ||
+    !!to.hideHandover ||
+    (to.afterSales !== undefined && to.afterSales !== defaultAfterSalesText(quotation)) ||
     (!!to.taxStatus && to.taxStatus !== defaultTaxStatusTerm(ISSUER_NAMES[quotation.kind]))
   );
 
@@ -1951,6 +2027,10 @@ export default function QuotationEditor() {
                     label={<Typography variant="caption">Budgetary offer</Typography>}
                   />
                   <FormControlLabel
+                    control={<Switch size="small" checked={!cl.hidePrice} onChange={(e) => setCoverLetter('hidePrice', !e.target.checked)} disabled={inputsLocked || !cl.enabled} />}
+                    label={<Typography variant="caption">State the total price</Typography>}
+                  />
+                  <FormControlLabel
                     control={<Switch size="small" checked={!!cl.showAuthorizedBy && authDiffers} onChange={(e) => setCoverLetter('showAuthorizedBy', e.target.checked)} disabled={inputsLocked || !cl.enabled || !authDiffers} />}
                     label={<Typography variant="caption">{authDiffers ? `Also signed by ${authName} (Authorized by)` : 'Second signature: set a different "Authorized by" first'}</Typography>}
                   />
@@ -1993,13 +2073,13 @@ export default function QuotationEditor() {
                           <Typography variant="body2" sx={{ fontWeight: 600 }}>Annexes</Typography>
                           <Typography variant="caption" color="text.secondary" component="div" sx={{ mb: 1 }}>
                             Extra documents such as a system architecture or Gantt chart (PDF, PNG or JPG, up to {Math.round(ANNEX_MAX_BYTES / 1024 / 1024)} MB each).
-                            They are listed in the letter after Annex B and added to the end of the PDF, in this order. Files are stored in the project's OneDrive folder under "Annexes".
+                            They are listed in the letter after its last numbered line and added to the end of the PDF, in this order. Files are stored in the project's OneDrive folder under "Annexes".
                           </Typography>
                           <Stack spacing={1}>
                             {annexes.map((a, i) => (
                               <Stack key={a.id} direction="row" alignItems="center" flexWrap="wrap" useFlexGap columnGap={1} rowGap={0.5}
                                 sx={{ p: 1, border: '1px solid', borderColor: 'divider', borderRadius: 1 }}>
-                                <Chip label={labels[i]?.label ?? 'Annex'} size="small" sx={{ fontWeight: 600 }} />
+                                <Chip label={labels[i]?.label ?? '•'} size="small" sx={{ fontWeight: 600 }} />
                                 <TextField
                                   size="small"
                                   label="Title in the letter"
@@ -2097,11 +2177,39 @@ export default function QuotationEditor() {
                 multiline
                 minRows={2}
                 fullWidth
-                value={quotation.termsOverrides?.exclusions ?? ''}
+                value={quotation.termsOverrides?.exclusions ?? DEFAULT_EXCLUSIONS}
                 onChange={(e) => setTermsOverride('exclusions', e.target.value)}
-                placeholder={'- Civil, structural, and mechanical works\n- Permits, licenses, and government fees\n- Items and services not explicitly listed in the Scope of Work'}
-                helperText="Optional — adds an Exclusions section to the PDF, right after Scope of Work. Each line on its own row (start with '- '). Leave blank to omit the section entirely — there is no default text."
+                helperText="Printed right after Scope of Work, each line on its own row (start with '- '). Edit to suit the project; clear it to leave Exclusions out."
               />
+
+              {/* On/off switch; the text is kept while it's off (TJ, 2026-12-16). */}
+              <Box>
+                <FormControlLabel
+                  control={(
+                    <Switch
+                      checked={!quotation.termsOverrides?.hideHandover}
+                      disabled={inputsLocked}
+                      onChange={(e) => setDraft((d) => d ? {
+                        ...d,
+                        termsOverrides: { ...(d.termsOverrides ?? {}), hideHandover: e.target.checked ? undefined : true },
+                      } : d)}
+                    />
+                  )}
+                  label="Print Deliverables at Handover"
+                />
+                {!quotation.termsOverrides?.hideHandover && (
+                  <TextField
+                    label="Deliverables at handover"
+                    multiline
+                    minRows={2}
+                    fullWidth
+                    sx={{ mt: 1 }}
+                    value={quotation.termsOverrides?.handover ?? defaultHandoverText(quotation)}
+                    onChange={(e) => setTermsOverride('handover', e.target.value)}
+                    helperText="What the client receives at handover, each line on its own row (start with '- '). The default follows the quotation: documents and programs with engineering services, product documents for supply only."
+                  />
+                )}
+              </Box>
 
               <TextField
                 label="Basis of Proposal"
@@ -2120,14 +2228,38 @@ export default function QuotationEditor() {
                 const installWeeks = installDays > 0 ? Math.ceil(installDays / 7) : 0;
                 const deliveryWeeks = maxComponentLead > 0 ? Math.ceil(maxComponentLead / 7) : 0;
                 const parts: string[] = [];
-                if (installWeeks > 0) parts.push(`Installation is ${installWeeks} week${installWeeks > 1 ? 's' : ''} (${installDays} days)`);
                 if (deliveryWeeks > 0) parts.push(`Delivery of components is ${deliveryWeeks} week${deliveryWeeks > 1 ? 's' : ''} (${maxComponentLead} days)`);
                 const suggestedLine1 = parts.length > 0
                   ? parts.join('. ') + ', upon receipt of a technically and commercially clarified purchase order.'
                   : '';
                 const effectiveText = quotation.termsOverrides?.deliveryLines ?? defaultDeliveryText(quotation.deliveryTerms);
                 const suggestedText = defaultDeliveryText(suggestedLine1);
+                const suggestedInstall = installWeeks > 0 ? `${installWeeks} week${installWeeks > 1 ? 's' : ''}` : '';
                 return (
+                  <>
+                  {/* Only quotations with engineering services print an
+                      installation lead time; supply-only ones don't. */}
+                  {hasEngineeringServices(quotation) && (
+                    <TextField
+                      label="Installation lead time"
+                      size="small"
+                      fullWidth
+                      value={quotation.installationLeadTime ?? ''}
+                      onChange={(e) => setField('installationLeadTime', e.target.value || undefined)}
+                      disabled={inputsLocked}
+                      placeholder={suggestedInstall ? `e.g. ${suggestedInstall}` : 'e.g. 3-4 weeks'}
+                      helperText={<span>
+                        Printed under Delivery: "{(quotation.installationLeadTime ?? '').trim()
+                          ? deliveryTextWithInstallation(quotation).split('\n').pop()?.replace(/^- /, '')
+                          : 'Installation, testing and commissioning is …, from delivery of materials to site and site readiness.'}"
+                        {suggestedInstall && !(quotation.installationLeadTime ?? '').trim() && (
+                          <> Suggested from scope days ({installDays} days): {suggestedInstall}{' '}
+                            <Typography component="span" variant="caption" sx={{ color: 'primary.main', cursor: 'pointer', textDecoration: 'underline' }} onClick={() => setField('installationLeadTime', suggestedInstall)}>Apply</Typography>
+                          </>
+                        )}
+                      </span>}
+                    />
+                  )}
                   <TextField
                     label="Delivery — all bullet lines"
                     multiline
@@ -2139,6 +2271,7 @@ export default function QuotationEditor() {
                       ? <span>Suggested (from scope days / component lead time): {suggestedLine1} <Typography component="span" variant="caption" sx={{ color: 'primary.main', cursor: 'pointer', textDecoration: 'underline' }} onClick={() => setTermsOverride('deliveryLines', suggestedText)}>Apply</Typography></span>
                       : "Each line on its own row (start with '- '). Clear to fall back to the default DDP wording."}
                   />
+                  </>
                 );
               })()}
 
@@ -2150,6 +2283,16 @@ export default function QuotationEditor() {
                 value={quotation.termsOverrides?.warrantyExclusion ?? DEFAULT_WARRANTY_EXCLUSION}
                 onChange={(e) => setTermsOverride('warrantyExclusion', e.target.value)}
                 helperText="Replaces the default warranty-exclusion sentence (the coverage sentence above it stays driven by the Warranty months field)"
+              />
+
+              <TextField
+                label="After-sales support"
+                multiline
+                minRows={2}
+                fullWidth
+                value={quotation.termsOverrides?.afterSales ?? defaultAfterSalesText(quotation)}
+                onChange={(e) => setTermsOverride('afterSales', e.target.value)}
+                helperText="Printed after Warranty: our response times and support after handover. Edit the times to what we can keep for this client and location; clear it to leave the section out."
               />
             </Stack>
           </AccordionDetails>
@@ -2169,7 +2312,7 @@ export default function QuotationEditor() {
                       size="small"
                       checked={!!quotation.nonVat}
                       onChange={(e) => setDraft((d) => d ? ({ ...d, nonVat: e.target.checked, ...(e.target.checked ? { vatPct: 0 } : {}) } as Quotation) : d)}
-                      disabled={inputsLocked}
+                      disabled={inputsLocked || vatForced}
                     />
                   }
                   label={<Typography variant="body2">Non-VAT</Typography>}
@@ -2181,16 +2324,22 @@ export default function QuotationEditor() {
                     size="small"
                     checked={quotation.vatPct > 0}
                     onChange={(e) => setField('vatPct', e.target.checked ? 12 : 0)}
-                    disabled={inputsLocked || !!quotation.nonVat}
+                    disabled={inputsLocked || !!quotation.nonVat || vatForced}
                   />
                 }
                 label={<Typography variant="body2">Include VAT</Typography>}
               />
               {quotation.vatPct > 0 && (
-                <NumField label="VAT %" value={quotation.vatPct} onChange={(v) => setField('vatPct', v)} sx={{ width: 80 }} disabled={inputsLocked} />
+                <NumField label="VAT %" value={quotation.vatPct} onChange={(v) => setField('vatPct', v)} sx={{ width: 80 }} disabled={inputsLocked || vatForced} />
               )}
             </Stack>
           </Stack>
+          {vatForced && (
+            <Alert severity="info" sx={{ py: 0 }}>
+              VAT-in (12%) is applied automatically: this quotation is ₱4,000,000 or more before VAT.
+              {quotation.vatAuto?.nonVat ? ' It goes back to Non-VAT if the amount drops under ₱4M.' : ''}
+            </Alert>
+          )}
 
           {/* Delivery fee & minimum-order surcharge (opt-in) */}
           <Box>
@@ -2980,13 +3129,26 @@ export default function QuotationEditor() {
               sx={{ mb: 1.5 }}
             />
           )}
+          {askInstallTime && (
+            <TextField
+              fullWidth
+              required
+              size="small"
+              label="Installation lead time"
+              placeholder="e.g. 3-4 weeks"
+              value={installTimeText}
+              onChange={(e) => setInstallTimeText(e.target.value)}
+              helperText="This quotation has engineering services but no installation lead time yet. It goes under Delivery in the Terms."
+              sx={{ mb: 1.5 }}
+            />
+          )}
           <Typography variant="caption" color="text.secondary" sx={{ display: 'block', mb: 0.5 }}>
-            {askLeadTime ? 'Delivery terms after this save:' : 'Current Delivery terms on this quotation:'}
+            {askLeadTime || askInstallTime ? 'Delivery terms after this save:' : 'Current Delivery terms on this quotation:'}
           </Typography>
           <Box sx={{ p: 1, mb: 1.5, bgcolor: 'action.hover', borderRadius: 1, whiteSpace: 'pre-line' }}>
             <Typography variant="caption" color="text.secondary">
-              {askLeadTime
-                ? defaultDeliveryText(deliveryLeadSentence(leadTimeText.trim() || '…'))
+              {askLeadTime || askInstallTime
+                ? deliveryTextWithInstallation(withTypedLeadTimes(quotation))
                 : effectiveDeliveryText}
             </Typography>
           </Box>
@@ -3026,7 +3188,7 @@ export default function QuotationEditor() {
         onKeyDown={(e) => {
           if (e.key === 'Enter' && !e.shiftKey) {
             e.preventDefault();
-            if (exportTermsConfirmed) confirmExportPdf();
+            if (exportTermsConfirmed) void confirmExportPdf();
           }
         }}
       >
@@ -3057,6 +3219,20 @@ export default function QuotationEditor() {
               </Typography>
             }
           />
+          {/* Where the PDF goes. A chosen folder gets the file replaced on
+              every export; Downloads adds "(1)" (Chrome/Edge desktop only). */}
+          {exportFolderSupported() && (
+            <Box sx={{ mt: 1.5, p: 1, border: 1, borderColor: 'divider', borderRadius: 1, display: 'flex', flexWrap: 'wrap', alignItems: 'center', columnGap: 1, rowGap: 0.5 }}>
+              <FolderOpenIcon fontSize="small" color="action" />
+              <Typography variant="body2" sx={{ flex: 1, minWidth: 180 }}>
+                {exportFolderName
+                  ? <>Saves to folder <b>{exportFolderName}</b>, replacing an older file with the same name.</>
+                  : <>Saves to Downloads, where a repeat export becomes "… (1).pdf". Choose a folder to replace the old file instead.</>}
+              </Typography>
+              <Button size="small" onClick={() => void pickExportFolder()}>{exportFolderName ? 'Change' : 'Choose folder'}</Button>
+              {exportFolderName && <Button size="small" color="inherit" onClick={() => void switchExportToDownloads()}>Use Downloads</Button>}
+            </Box>
+          )}
         </DialogContent>
         <DialogActions sx={{ px: 3, pb: 2 }}>
           <Button onClick={() => setExportConfirmOpen(false)}>Cancel</Button>
@@ -3065,7 +3241,7 @@ export default function QuotationEditor() {
             color="primary"
             startIcon={<PictureAsPdfIcon />}
             disabled={!exportTermsConfirmed}
-            onClick={confirmExportPdf}
+            onClick={() => void confirmExportPdf()}
           >
             Confirm &amp; Export
           </Button>

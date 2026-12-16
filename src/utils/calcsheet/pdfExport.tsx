@@ -1,7 +1,8 @@
+import { Fragment } from 'react';
 import { Document, Page, Text, View, Image, StyleSheet, Font, pdf } from '@react-pdf/renderer';
 import { saveAs } from 'file-saver';
 import { format } from 'date-fns';
-import { PDFDocument, StandardFonts, rgb, type PDFFont } from 'pdf-lib';
+import { PDFDocument, StandardFonts, rgb, type PDFFont, type PDFPage } from 'pdf-lib';
 import fontkit from '@pdf-lib/fontkit';
 import type { Client, ComponentLine, Project, QuotationAnnex, QuotationKind, Quotation, SalesContact } from '../../types/Quotation';
 import { resolveContact } from '../../types/Client';
@@ -9,14 +10,14 @@ import {
   computeTotals, lineGeneralTotal, componentLineTotal, componentSellingUnit, serviceLineAmount, PHP, NUM,
   formatDiscountPct,
 } from './calc';
-import { DEFAULT_SCOPE_OF_WORK, defaultBasisOfProposal, defaultDeliveryText, defaultTaxStatusTerm, DEFAULT_WARRANTY_EXCLUSION } from './defaultTerms';
+import { DEFAULT_EXCLUSIONS, DEFAULT_SCOPE_OF_WORK, defaultAfterSalesText, defaultHandoverText, defaultBasisOfProposal, defaultTaxStatusTerm, DEFAULT_WARRANTY_EXCLUSION, deliveryTextWithInstallation, hasEngineeringServices } from './defaultTerms';
 import { quotationExportRefNo } from './codes';
 import { quotationPdfScale, COMPACT_FIT_SCALES, type QuotationPdfLayout } from './quotationPdfLayout';
 import { subheaderBefore } from './subheaders';
 import { componentExportDetails } from './componentExportDetails';
 import {
   BUDGETARY_PARAGRAPH, DEFAULT_COVER_LETTER_BODY, annexFileKind, annexListLines, coverLetterBodyWithAnnexes,
-  coverLetterParagraphs, coverLetterValidUntil, defaultCoverLetterSubject,
+  coverLetterParagraphs, coverLetterPriceText, coverLetterScopeSentence, coverLetterValidUntil, defaultCoverLetterSubject, shortDeliveryText,
 } from './coverLetter';
 
 // Keep words whole — react-pdf hyphenates by default ("trans-port"), which
@@ -543,12 +544,15 @@ const coverStyles = StyleSheet.create({
   k: { width: 66 },
   v: { flex: 1 },
   email: { color: EMAIL_BLUE },
-  tagline: { fontWeight: 700, textAlign: 'center', marginTop: 16, marginBottom: 14 },
   subject: { fontWeight: 700, marginBottom: 12 },
   salutation: { marginBottom: 10 },
   para: { marginBottom: 9 },
   firstLine: { textIndent: 36 },
   annexRow: { flexDirection: 'row', paddingLeft: 30 },
+  // The offer's main points: label column + value, indented like the list.
+  offerRow: { flexDirection: 'row', paddingLeft: 30, marginBottom: 1.5 },
+  offerKey: { width: 96, fontWeight: 700 },
+  offerValue: { flex: 1 },
   annexMark: { width: 44 },
   annexText: { flex: 1 },
   closing: { marginTop: 6 },
@@ -569,12 +573,9 @@ function coverSalutationName(name: string | undefined, gender: string | undefine
   return parts.join(' ');
 }
 
-// Letter lines like "(i) Annex A: Price Schedule" print as an indented list.
+// Letter lines like "(i) Price Schedule" print as an indented list.
 const ANNEX_LINE = /^\(([ivxlc]+|[a-z]|\d+)\)\s+(.*)$/i;
 
-/** IOCT's tagline (CLAUDE.md §1), centered under the reference block.
- * IOCT letters only — it isn't ACTI's. */
-const COVER_TAGLINE = '“Empowering industries with intelligent control solutions.”';
 
 function CoverLetterPage({ quotation, project, recipient, salesContacts, refNo, dateSent }: {
   quotation: Quotation; project: Project; recipient: Client | null; salesContacts: SalesContact[];
@@ -594,12 +595,44 @@ function CoverLetterPage({ quotation, project, recipient, salesContacts, refNo, 
   const showAuth = !!cl.showAuthorizedBy && !!authName && authName.toLowerCase() !== prepName.trim().toLowerCase();
   const authTitle = lookupStaff(authName, salesContacts, quotation.kind)?.title || '';
   const subject = cl.subject?.trim() || defaultCoverLetterSubject(project.name, !!cl.budgetary);
-  const body = coverLetterBodyWithAnnexes(
-    cl.body?.trim() ? cl.body : DEFAULT_COVER_LETTER_BODY,
-    (cl.annexes ?? []).map((a) => a.title),
-  );
+  const body = coverLetterBody(quotation);
   const paragraphs = coverLetterParagraphs(body);
   const validUntil = coverLetterValidUntil(dateSent, quotation.validityDays);
+  // After the opening paragraph: what the proposal covers, then its main
+  // points (price, delivery, installation, payment, warranty) in a short
+  // two-column list, so the reader has the offer without opening the tables.
+  const hasSupply = quotation.components.some((l) => !l.optional && !l.isHeader && !l.isChildHeader);
+  const hasServices = hasEngineeringServices(quotation);
+  const scopeSentence = coverLetterScopeSentence(project.name, {
+    supply: hasSupply, services: hasServices, general: quotation.generalReqts.length > 0,
+  }) ?? 'The main points of our offer are:';
+  const installLead = (quotation.installationLeadTime ?? '').trim();
+  const offerRows: [string, string][] = [];
+  if (!cl.hidePrice) {
+    offerRows.push([
+      cl.budgetary ? 'Budgetary price' : 'Total price',
+      coverLetterPriceText(PHP(computeTotals(quotation).grandTotal), !!quotation.nonVat, quotation.vatPct),
+    ]);
+  }
+  if (hasSupply) offerRows.push(['Delivery', shortDeliveryText(deliveryTextWithInstallation(quotation).split('\n')[0])]);
+  if (hasServices && installLead) {
+    offerRows.push(['Installation', /^installation\b/i.test(installLead)
+      ? installLead.replace(/\.\s*$/, '')
+      : `${installLead}, from delivery of materials to site and site readiness`]);
+  }
+  if (quotation.paymentTerms?.trim()) offerRows.push(['Payment terms', quotation.paymentTerms.trim().replace(/\.\s*$/, '')]);
+  if (quotation.warrantyMonths > 0) offerRows.push(['Warranty', `${quotation.warrantyMonths} months from project completion and acceptance`]);
+  const offerBlock = offerRows.length ? (
+    <View style={coverStyles.para} wrap={false}>
+      <Text style={{ marginBottom: 4 }}>{scopeSentence}</Text>
+      {offerRows.map(([k, v]) => (
+        <View key={k} style={coverStyles.offerRow}>
+          <Text style={coverStyles.offerKey}>{k}</Text>
+          <Text style={coverStyles.offerValue}>{v}</Text>
+        </View>
+      ))}
+    </View>
+  ) : null;
   const kv = (k: string, v: string | undefined, email = false) => v ? (
     <View style={coverStyles.kv}>
       <Text style={coverStyles.k}>{k}</Text>
@@ -626,6 +659,7 @@ function CoverLetterPage({ quotation, project, recipient, salesContacts, refNo, 
         <Text>{issuer.addressLines.join(' ')}</Text>
         {issuer.tin && <Text>{issuer.tin}</Text>}
       </View>
+      {/* No tagline on the letter (TJ, 2026-12-16). */}
       {/* eslint-disable-next-line jsx-a11y/alt-text */}
       <Image src={logoUrl} style={isIoct ? coverStyles.logo : coverStyles.logoActi} />
       {!isIoct && <Text style={coverStyles.logoName}>{issuer.name}</Text>}
@@ -655,14 +689,17 @@ function CoverLetterPage({ quotation, project, recipient, salesContacts, refNo, 
         </View>
       </View>
 
-      {isIoct ? <Text style={coverStyles.tagline}>{COVER_TAGLINE}</Text> : <View style={{ height: 18 }} />}
+      <View style={{ height: 18 }} />
 
       <Text style={coverStyles.subject}>{subject}</Text>
       <Text style={coverStyles.salutation}>Dear {coverSalutationName(contact?.name, contact?.gender)},</Text>
       {paragraphs.map((lines, i) => (
-        <View key={i} style={coverStyles.para}>
-          {lines.map((text, j) => line(text, j, i === 0 && j === 0))}
-        </View>
+        <Fragment key={i}>
+          <View style={coverStyles.para}>
+            {lines.map((text, j) => line(text, j, i === 0 && j === 0))}
+          </View>
+          {i === 0 && offerBlock}
+        </Fragment>
       ))}
       {cl.budgetary && <Text style={coverStyles.para}>{BUDGETARY_PARAGRAPH}</Text>}
 
@@ -697,11 +734,12 @@ async function appendAnnexes(
 ): Promise<void> {
   const annexes = quotation.coverLetter?.annexes ?? [];
   if (!annexes.length) return;
-  const body = quotation.coverLetter?.body?.trim() ? quotation.coverLetter.body : DEFAULT_COVER_LETTER_BODY;
+  const cl = quotation.coverLetter ?? {};
+  const body = cl.body?.trim() ? cl.body : DEFAULT_COVER_LETTER_BODY;
   const labels = annexListLines(body, annexes.map((a) => a.title));
   for (let i = 0; i < annexes.length; i++) {
     const annex = annexes[i];
-    const name = `${labels[i].label} (${annex.fileName})`;
+    const name = `Attachment ${labels[i].label} (${annex.fileName})`;
     if (!loadAnnex) throw new Error(`${name} could not be loaded`);
     let bytes: Uint8Array;
     try {
@@ -719,6 +757,7 @@ async function appendAnnexes(
       }
       const pages = await pdfDoc.copyPages(src, src.getPageIndices());
       pages.forEach((p) => pdfDoc.addPage(p));
+      labelAnnexPage(pdfDoc, pages[0], annex.title.trim() || annex.fileName, captionFont);
     } else if (kind === 'png' || kind === 'jpg') {
       const img = kind === 'png' ? await pdfDoc.embedPng(bytes) : await pdfDoc.embedJpg(bytes);
       // Landscape page for a wide picture (Gantt charts, architecture drawings).
@@ -727,7 +766,7 @@ async function appendAnnexes(
       const page = pdfDoc.addPage([pw, ph]);
       const margin = 36;
       const captionSize = 11;
-      const caption = `${labels[i].label}: ${annex.title.trim() || annex.fileName}`;
+      const caption = annex.title.trim() || annex.fileName;
       page.drawText(caption, { x: margin, y: ph - margin - captionSize, size: captionSize, font: captionFont, color: rgb(0.133, 0.133, 0.133) });
       const boxW = pw - margin * 2;
       const boxH = ph - margin * 2 - captionSize - 12;
@@ -739,6 +778,36 @@ async function appendAnnexes(
       throw new Error(`${name} is not a PDF, PNG or JPG file`);
     }
   }
+}
+
+/** The letter text as printed: the user's body (or the default) with the
+ * uploaded annexes added to its list. */
+function coverLetterBody(quotation: Quotation): string {
+  const cl = quotation.coverLetter ?? {};
+  return coverLetterBodyWithAnnexes(
+    cl.body?.trim() ? cl.body : DEFAULT_COVER_LETTER_BODY,
+    (cl.annexes ?? []).map((a) => a.title),
+  );
+}
+
+/** Puts the annex's title ("System architecture") in the top margin of an uploaded
+ * annex's first page (on a white patch, top right), so the reader can match
+ * it to the letter. A rotated page can't take that stamp safely, so it gets
+ * a plain title page in front instead. */
+function labelAnnexPage(pdfDoc: PDFDocument, page: PDFPage, label: string, font: PDFFont): void {
+  const size = 8.5;
+  if (page.getRotation().angle % 360 !== 0) {
+    const index = pdfDoc.getPages().indexOf(page);
+    const title = pdfDoc.insertPage(index, [A4_W, A4_H]);
+    title.drawText(label, { x: 56, y: A4_H / 2, size: 16, font, color: rgb(0.133, 0.133, 0.133) });
+    return;
+  }
+  const { x: bx, y: by, width, height } = page.getCropBox();
+  const textW = font.widthOfTextAtSize(label, size);
+  const x = bx + width - 24 - textW;
+  const y = by + height - 20;
+  page.drawRectangle({ x: x - 4, y: y - 3, width: textW + 8, height: size + 6, color: rgb(1, 1, 1) });
+  page.drawText(label, { x, y, size, font, color: rgb(0.133, 0.133, 0.133) });
 }
 
 /** Whether this quotation prints a cover letter (switched on; IOCT or ACTI). */
@@ -771,6 +840,7 @@ function QuotationDoc({ quotation, project, recipient, salesContacts, layout, sc
   const to0 = quotation.termsOverrides ?? {};
   const termsCharCount = [
     to0.scopeOfWork, to0.exclusions, to0.basisOfProposal, to0.deliveryLines, to0.warrantyExclusion,
+    to0.hideHandover ? '' : (to0.handover ?? defaultHandoverText(quotation)), to0.afterSales ?? defaultAfterSalesText(quotation),
     nonVat ? (to0.taxStatus || defaultTaxStatusTerm(ISSUER_INFO[quotation.kind].name)) : undefined,
   ].reduce((sum, t) => sum + (t?.length || 0), 0);
   const scale = scaleOverride ?? quotationPdfScale({ totalRows, termsCharCount, layout });
@@ -898,6 +968,10 @@ function QuotationDoc({ quotation, project, recipient, salesContacts, layout, sc
   // Resolve which contact the quotation addresses (explicit contactId or primary)
   const recipContact = resolveContact(recipient, quotation.contactId);
   const recipFirst = firstName(recipContact?.name);
+  const letterOn = hasCoverLetter(quotation);
+  const exclusions = to.exclusions ?? DEFAULT_EXCLUSIONS;
+  const handover = to.hideHandover ? '' : (to.handover ?? defaultHandoverText(quotation));
+  const afterSales = to.afterSales ?? defaultAfterSalesText(quotation);
 
   return (
     <Document>
@@ -976,13 +1050,18 @@ function QuotationDoc({ quotation, project, recipient, salesContacts, layout, sc
           </View>
         </View>
 
-        {/* ─── GREETING ─── */}
-        <Text style={styles.greeting}>
-          Dear {honorific(recipContact?.gender)}{recipFirst ? ` ${recipFirst}` : ''},
-        </Text>
-        <Text style={styles.intro}>
-          We greatly appreciate your inquiry and are delighted to present our formal quotation for your review.
-        </Text>
+        {/* ─── GREETING ─── left out with a cover letter: the letter already
+            greets the reader. */}
+        {!letterOn && (
+          <>
+            <Text style={styles.greeting}>
+              Dear {honorific(recipContact?.gender)}{recipFirst ? ` ${recipFirst}` : ''},
+            </Text>
+            <Text style={styles.intro}>
+              We greatly appreciate your inquiry and are delighted to present our formal quotation for your review.
+            </Text>
+          </>
+        )}
 
         {/* ─── SECTION A — GENERAL REQUIREMENTS ─── */}
         {hasA && (
@@ -1431,19 +1510,32 @@ function QuotationDoc({ quotation, project, recipient, salesContacts, layout, sc
         <View style={styles.terms} break={!!quotation.pageBreakBeforeTerms}>
           <View wrap={false}>
             <Text style={styles.termsTitle}>Terms and Conditions</Text>
+            {/* Non-VAT: its own "Tax Status" section, formatted like Scope of
+                Work (TJ, 2026-12-16; was a bold "TAX STATUS:" paragraph). A
+                typed or older text's "TAX STATUS:" prefix is dropped. */}
             {nonVat && (
-              <Text style={[styles.termText, { fontWeight: 700, marginTop: 4, marginBottom: 2 }]}>
-                {to.taxStatus || defaultTaxStatusTerm(issuer.name)}
-              </Text>
+              <>
+                <Text style={styles.termSubtitle} minPresenceAhead={28}>Tax Status</Text>
+                {termBullets((to.taxStatus || defaultTaxStatusTerm(issuer.name)).replace(/^\s*-?\s*TAX STATUS:\s*/i, ''))}
+              </>
             )}
             <Text style={styles.termSubtitle} minPresenceAhead={28}>Scope of Work</Text>
             {termBullets(to.scopeOfWork || DEFAULT_SCOPE_OF_WORK)}
           </View>
 
-          {to.exclusions && (
+          {/* Default list unless the quotation has its own; '' (field
+              cleared in the editor) leaves the section out. */}
+          {exclusions.trim() && (
             <>
               <Text style={styles.termSubtitle} minPresenceAhead={28}>Exclusions</Text>
-              {termBullets(to.exclusions)}
+              {termBullets(exclusions)}
+            </>
+          )}
+
+          {handover.trim() && (
+            <>
+              <Text style={styles.termSubtitle} minPresenceAhead={28}>Deliverables at Handover</Text>
+              {termBullets(handover)}
             </>
           )}
 
@@ -1454,7 +1546,7 @@ function QuotationDoc({ quotation, project, recipient, salesContacts, layout, sc
           {termBullets(`This quotation is valid for ${numToWords(quotation.validityDays)} (${quotation.validityDays}) calendar days from issuance.`)}
 
           <Text style={styles.termSubtitle} minPresenceAhead={28}>Delivery</Text>
-          {termBullets(to.deliveryLines || defaultDeliveryText(quotation.deliveryTerms))}
+          {termBullets(deliveryTextWithInstallation(quotation))}
 
           <Text style={styles.termSubtitle} minPresenceAhead={28}>Payment Terms</Text>
           {termBullets(`${(quotation.paymentTerms || '').replace(/\.+\s*$/, '')}.`)}
@@ -1463,6 +1555,13 @@ function QuotationDoc({ quotation, project, recipient, salesContacts, layout, sc
           {termBullets(
             `${numToWords(quotation.warrantyMonths).charAt(0).toUpperCase() + numToWords(quotation.warrantyMonths).slice(1)} (${quotation.warrantyMonths}) months from project completion and acceptance, covering defects in materials and workmanship under normal operating conditions.`,
             to.warrantyExclusion || DEFAULT_WARRANTY_EXCLUSION,
+          )}
+
+          {afterSales.trim() && (
+            <>
+              <Text style={styles.termSubtitle} minPresenceAhead={28}>After-Sales Support</Text>
+              {termBullets(afterSales)}
+            </>
           )}
         </View>
 
@@ -1549,6 +1648,7 @@ export async function exportQuotationPdf(
     }
   }
 
+  const refNo = quotationExportRefNo(project.code, recipient?.code, quotation.revision);
   const arrayBuffer = await blob.arrayBuffer();
   const pdfDoc = await PDFDocument.load(arrayBuffer);
   const pages = pdfDoc.getPages();
@@ -1558,9 +1658,10 @@ export async function exportQuotationPdf(
   for (let i = 0; i < totalPages; i++) {
     const page = pages[i];
     const { width } = page.getSize();
-    // The plain format (IOCT and ACTI) prints just "Page N" (matches the
-    // reference proposal).
-    const text = `Page ${i + 1}`;
+    // Every page carries the reference and "Page N of M", so a loose printed
+    // page can be traced and a missing one noticed. M counts the letter and
+    // quotation; appended annexes keep their own pages and carry their label.
+    const text = `${refNo}  ·  Page ${i + 1} of ${totalPages}`;
     const size = 8.5;
     const textWidth = font.widthOfTextAtSize(text, size);
     page.drawText(text, {
@@ -1582,7 +1683,7 @@ export async function exportQuotationPdf(
 
   const modifiedBytes = await pdfDoc.save();
   const modifiedBlob = new Blob([modifiedBytes], { type: 'application/pdf' });
-  const filename = `${quotationExportRefNo(project.code, recipient?.code, quotation.revision)}.pdf`;
+  const filename = `${refNo}.pdf`;
   if (options.save !== false) {
     saveAs(modifiedBlob, filename);
   }

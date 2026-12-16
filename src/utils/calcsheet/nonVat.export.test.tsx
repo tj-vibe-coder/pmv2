@@ -78,8 +78,9 @@ it('prints the non-VAT totals block and leading Tax Status clause on the PDF', a
   expect(text).toContain('N/A (Non-VAT)');
   expect(text).toContain('TOTAL AMOUNT PAYABLE');
   expect(text).toContain('23,750.00');
-  expect(text).toContain('TAX STATUS: IO Control Technologie OPC is a NON-VAT registered taxpayer');
-  expect(text.indexOf('TAX STATUS')).toBeLessThan(text.indexOf('Scope of Work'));
+  expect(text).toContain('Terms and ConditionsTax Status•IO Control Technologie OPC is a NON-VAT registered taxpayer');
+  expect(text).not.toContain('TAX STATUS:');
+  expect(text.indexOf('Tax Status')).toBeLessThan(text.indexOf('Scope of Work'));
   expect(text.toLowerCase()).not.toContain('vat-ex');
   expect(text.toLowerCase()).not.toContain('vat-in');
   expect(text).not.toContain('0% VAT');
@@ -90,7 +91,7 @@ it('leaves a VAT quotation unchanged (no Non-VAT wording)', async () => {
   const text = render(<>{mockCaptured.element}</>).container.textContent ?? '';
   expect(text).toContain('VAT-IN');
   expect(text).not.toContain('Non-VAT');
-  expect(text).not.toContain('TAX STATUS');
+  expect(text).not.toContain('Tax Status');
 });
 
 it('prints the non-VAT totals block on the Excel export', async () => {

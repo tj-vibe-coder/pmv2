@@ -38,11 +38,112 @@ export function deliveryLeadSentence(leadTime: string): string {
   return `Delivery is ${t.replace(/[.\s]+$/, '')}, upon receipt of a technically and commercially clarified purchase order.`;
 }
 
+// Printed when a quotation has no Exclusions of its own
+// (`termsOverrides.exclusions` undefined). Clearing the field in the editor
+// stores '' and leaves the section out.
+export const DEFAULT_EXCLUSIONS = [
+  '- Civil, structural, architectural and mechanical works',
+  '- Power supply and feeder cables up to the control panel, unless listed in this proposal',
+  '- Permits, licenses and government fees',
+  '- Plant network, IT infrastructure and internet connection outside the listed items',
+  "- Information, access and utilities to be provided by the Client (I/O lists, existing programs and passwords, site access, power and water)",
+  '- Work outside regular working hours, standby time and delays caused by others',
+  '- Items and services not explicitly listed in this proposal',
+].join('\n');
+
+// ─── Installation lead time ─────────────────────────────────────────────────
+// A quotation with engineering services prints how long installation takes,
+// as a line under Delivery; a supply-only quotation prints none (TJ,
+// 2026-12-16). `installationLeadTime` holds just the period ("3-4 weeks").
+
+type DeliveryInputs = {
+  services?: { isHeader?: boolean; isChildHeader?: boolean }[];
+  deliveryTerms?: string;
+  installationLeadTime?: string;
+  termsOverrides?: { deliveryLines?: string };
+};
+
+/** True when the quotation prices any engineering service line. */
+export function hasEngineeringServices(q: DeliveryInputs): boolean {
+  return (q.services ?? []).some((l) => !l.isHeader && !l.isChildHeader);
+}
+
+/** "3-4 weeks" → the Delivery line. A full sentence starting with
+ * "Installation" is kept as typed. */
+export function installationLeadSentence(leadTime: string): string {
+  const t = leadTime.trim().replace(/^-\s*/, '').replace(/[.\s]+$/, '');
+  if (/^installation\b/i.test(t)) return `${t}.`;
+  return `Installation, testing and commissioning is ${t}, from delivery of materials to site and site readiness.`;
+}
+
+/** Delivery lines already mention installation (hand-written Delivery block). */
+function deliveryMentionsInstallation(q: DeliveryInputs): boolean {
+  return /\binstallation\b/i.test(q.termsOverrides?.deliveryLines ?? '');
+}
+
+/** The Delivery bullets as printed: the delivery lines, plus the installation
+ * line when the quotation has engineering services and a lead time is set. */
+export function deliveryTextWithInstallation(q: DeliveryInputs): string {
+  const base = q.termsOverrides?.deliveryLines || defaultDeliveryText(q.deliveryTerms);
+  const lead = (q.installationLeadTime ?? '').trim();
+  if (!lead || !hasEngineeringServices(q) || deliveryMentionsInstallation(q)) return base;
+  return `${base}\n- ${installationLeadSentence(lead)}`;
+}
+
+/** The save dialog asks for an installation lead time: engineering services
+ * are quoted but none is set (and the Delivery block doesn't cover it). */
+export function installationLeadTimeMissing(q: DeliveryInputs): boolean {
+  return hasEngineeringServices(q) && !(q.installationLeadTime ?? '').trim() && !deliveryMentionsInstallation(q);
+}
+
+// ─── Deliverables at handover & after-sales support ────────────────────────
+// What the Client receives when the project is handed over, and how we
+// support them afterwards (TJ, 2026-12-16 — "what makes it stand out").
+// Both print in the terms; each quotation can edit them
+// (`termsOverrides.handover` / `.afterSales`), and '' leaves the section out.
+
+type HandoverInputs = DeliveryInputs & { components?: { optional?: boolean; isHeader?: boolean; isChildHeader?: boolean }[] };
+
+function hasSuppliedComponents(q: HandoverInputs): boolean {
+  return (q.components ?? []).some((l) => !l.optional && !l.isHeader && !l.isChildHeader);
+}
+
+/** Engineering projects list the documents and programs the Client gets;
+ * supply-only quotations list the product documents. */
+export function defaultHandoverText(q: HandoverInputs): string {
+  const datasheets = '- Manufacturer datasheets, manuals and warranty certificates of the supplied components';
+  if (!hasEngineeringServices(q)) return datasheets;
+  return [
+    '- Functional design specification and I/O list',
+    '- Control panel, wiring and network drawings, updated to as-built',
+    '- Backup copies of the final PLC, HMI and SCADA programs',
+    '- Factory and site acceptance test (FAT/SAT) and commissioning reports',
+    '- Operator and maintenance training, with a short operating guide',
+    ...(hasSuppliedComponents(q) ? [datasheets] : []),
+  ].join('\n');
+}
+
+/** Response times during warranty, and how support continues after it. */
+export function defaultAfterSalesText(q: HandoverInputs): string {
+  if (!hasEngineeringServices(q)) {
+    return [
+      '- Technical support by phone and e-mail within 24 hours of the Client\'s report during the warranty period',
+      '- Defective items under warranty are repaired or replaced, subject to the manufacturer\'s warranty terms',
+    ].join('\n');
+  }
+  return [
+    '- During the warranty period: remote support (phone or remote connection) within 24 hours of the Client\'s report, and an engineer on site within 72 hours (Luzon) when the issue cannot be resolved remotely',
+    '- Warranty work is free of charge; issues outside the warranty coverage are charged at our prevailing engineering rates',
+    '- After the warranty, continued support is available under a service agreement',
+  ].join('\n');
+}
+
 export const DEFAULT_WARRANTY_EXCLUSION =
   '- Warranty excludes improper installation, unauthorized modifications, misuse, abnormal conditions, power surges, environmental damage, or force majeure events.';
 
-// Printed in bold as the first Terms and Conditions clause on non-VAT
-// quotations (`Quotation.nonVat`), so clients stop asking for VAT.
+// Printed as the first Terms and Conditions section ("Tax Status", a bullet
+// like Scope of Work) on non-VAT quotations (`Quotation.nonVat`), so clients
+// stop asking for VAT. The "TAX STATUS:" prefix is dropped when printed.
 export function defaultTaxStatusTerm(issuerName: string): string {
   return `TAX STATUS: ${issuerName} is a NON-VAT registered taxpayer (subject to percentage tax). All prices quoted are final and inclusive of all applicable taxes. No VAT is added to this quotation or to the invoice.`;
 }

@@ -67,8 +67,11 @@ it('prints the cover letter in front of the quotation', async () => {
   expect(text).toContain('Valid until13 January 2027');
   expect(text).toContain('Proposal for Demo line PLC upgrade');
   expect(text).toContain('Dear Mr. Santos,');
-  expect(text).toContain('“Empowering industries with intelligent control solutions.”');
-  expect(text).toContain('(i)Annex A: Price Schedule');
+  // No tagline on the letter (TJ, 2026-12-16).
+  expect(text).not.toContain('Empowering industries');
+  expect(text).toContain('Valid until13 January 2027Proposal for Demo line PLC upgrade');
+  expect(text).toContain('(i)Price Schedule');
+  expect(text).not.toContain('Annex');
   expect(text).toContain('Mobile0917 111 1111');
   expect(text).not.toContain(BUDGETARY_PARAGRAPH);
   expect(text).not.toContain('Pedro Cruz');
@@ -87,7 +90,7 @@ it('adds the budgetary subject and paragraph, and the Authorized by signature', 
 it('uses the typed subject and letter text', async () => {
   const text = await pdfText(quotation({ coverLetter: { enabled: true, subject: 'Offer for line 3', body: 'First paragraph.\n\nSecond paragraph.' } }));
   expect(text).toContain('Offer for line 3');
-  expect(text).toContain('First paragraph.Second paragraph.');
+  expect(text).toContain('First paragraph.Our proposal for Demo line PLC upgrade covers engineering services. The main points of our offer are:Total pricePHP 25,000.00 (non-VAT)Payment terms30 daysWarranty12 months from project completion and acceptanceSecond paragraph.');
   expect(text).not.toContain('Annex A');
 });
 
@@ -100,7 +103,7 @@ it('prints an ACTI letter on the ACTI letterhead, without the IOCT tagline', asy
   const letter = text.slice(0, text.indexOf('Yours sincerely,'));
   expect(letter).toContain('Advance Controle Technologie Inc.');
   expect(letter).toContain('Dear Mr. Santos,');
-  expect(letter).toContain('(ii)Annex B: Scope of Work, Terms and Conditions');
+  expect(letter).toContain('(ii)Scope of Work, Terms and Conditions');
   expect(text).toContain('For Advance Controle Technologie Inc.');
   expect(text).not.toContain('Empowering industries');
   expect(text).not.toContain('IO Control Technologie');
@@ -138,7 +141,7 @@ describe('uploaded annexes', () => {
     { id: 'a2', title: 'Gantt chart', fileName: 'gantt.png', driveItemId: 'd2' },
   ];
 
-  it('lists them after Annex B and adds their pages after the quotation, in order', async () => {
+  it('lists them after the letter\'s list and adds their pages after the quotation, in order', async () => {
     const pdfBytes = await twoPagePdf();
     const files: Record<string, Uint8Array> = { d1: pdfBytes, d2: PNG };
     const loaded: string[] = [];
@@ -147,7 +150,7 @@ describe('uploaded annexes', () => {
       save: false, loadAnnex: async (a) => { loaded.push(a.driveItemId); return asBlob(files[a.driveItemId]); },
     });
     const text = render(<>{mockCaptured.element}</>).container.textContent ?? '';
-    expect(text).toContain('(ii)Annex B: Scope of Work, Terms and Conditions(iii)Annex C: System architecture(iv)Annex D: Gantt chart');
+    expect(text).toContain('(ii)Scope of Work, Terms and Conditions(iii)System architecture(iv)Gantt chart');
     expect(loaded).toEqual(['d1', 'd2']);
     // 1 rendered page (the test double) + 2 PDF pages + 1 page for the picture.
     expect(await pageCount(blob)).toBe(4);
@@ -157,14 +160,14 @@ describe('uploaded annexes', () => {
     const q = quotation({ coverLetter: { enabled: true, annexes } });
     await expect(exportQuotationPdf(q, project, recipient, null, salesContacts, {
       save: false, loadAnnex: async () => { throw new Error('404'); },
-    })).rejects.toThrow('Annex C (architecture.pdf) could not be downloaded from OneDrive: 404');
+    })).rejects.toThrow('Attachment (iii) (architecture.pdf) could not be downloaded from OneDrive: 404');
   });
 
   it('rejects a file that is not a PDF or picture', async () => {
     const q = quotation({ coverLetter: { enabled: true, annexes: [annexes[0]] } });
     await expect(exportQuotationPdf(q, project, recipient, null, salesContacts, {
       save: false, loadAnnex: async () => asBlob(new TextEncoder().encode('hello')),
-    })).rejects.toThrow('Annex C (architecture.pdf) is not a PDF, PNG or JPG file');
+    })).rejects.toThrow('Attachment (iii) (architecture.pdf) is not a PDF, PNG or JPG file');
   });
 
   it('leaves annexes out when the cover letter is off', async () => {
@@ -192,4 +195,123 @@ it('prints ACTI quotations in the same format as IOCT, apart from the letterhead
   const acti = strip(await pdfText(quotation({ ...lines, kind: 'ACTI' })));
   expect(acti).toBe(ioct);
   expect(acti).not.toContain('Ref No.: '); // ACTI's old footer reference is gone
+});
+
+describe('proposal layout', () => {
+  it('with a letter: no second greeting on the quotation, and no extra section titles', async () => {
+    const text = await pdfText(quotation({ coverLetter: { enabled: true } }));
+    expect(text).not.toContain('Dear Sir');
+    expect(text).not.toContain('We greatly appreciate your inquiry');
+    expect(text).toContain('Demo line PLC upgradeEngineering Services');
+    expect(text).toContain('Terms and ConditionsTax Status•');
+    expect(text).not.toContain('Annex');
+  });
+
+  it('without a letter: the greeting stays', async () => {
+    const text = await pdfText(quotation({}));
+    expect(text).toContain('Dear Sir Juan,');
+    expect(text).toContain('Terms and ConditionsTax Status•');
+  });
+
+  it('states the total in the letter, with its tax basis, unless switched off', async () => {
+    const vat = await pdfText(quotation({ nonVat: false, vatPct: 12, coverLetter: { enabled: true } }));
+    expect(vat).toMatch(/Total pricePHP [\d,.]+, inclusive of 12% VAT/);
+    const budgetary = await pdfText(quotation({ coverLetter: { enabled: true, budgetary: true } }));
+    expect(budgetary).toContain('Budgetary pricePHP 25,000.00 (non-VAT)');
+    const hidden = await pdfText(quotation({ coverLetter: { enabled: true, hidePrice: true } }));
+    expect(hidden).not.toContain('Total price');
+    expect(hidden).toContain('Payment terms30 days');
+  });
+
+  it('sums up what the proposal covers and its delivery and installation times', async () => {
+    const text = await pdfText(quotation({
+      coverLetter: { enabled: true }, deliveryTerms: 'Delivery is 4-6 weeks, upon receipt of a purchase order.', installationLeadTime: '3-4 weeks',
+      components: [{ id: 'c1', code: 'B1', description: 'PLC CPU', qty: 1, uom: 'pc', unitCost: 1000, forex: 1, contingencyPct: 0, discountPct: 0 }],
+      generalReqts: [{ id: 'g1', code: 'A1', description: 'Mobilization', qty: 1, uom: 'lot', unitPrice: 5000 }],
+    } as Partial<Quotation>));
+    expect(text).toContain('Our proposal for Demo line PLC upgrade covers the supply of components, engineering services and general requirements.');
+    expect(text).toContain('Delivery4-6 weeks upon receipt of a purchase order');
+    expect(text).toContain('Installation3-4 weeks, from delivery of materials to site and site readiness');
+  });
+
+  it('a supply-only letter has no installation line', async () => {
+    const text = await pdfText(quotation({
+      coverLetter: { enabled: true }, services: [], installationLeadTime: '3-4 weeks',
+      components: [{ id: 'c1', code: 'B1', description: 'PLC CPU', qty: 1, uom: 'pc', unitCost: 1000, forex: 1, contingencyPct: 0, discountPct: 0 }],
+    } as Partial<Quotation>));
+    expect(text).toContain('covers the supply of components.');
+    expect(text).not.toContain('Installation3-4');
+  });
+
+  it('prints the default exclusions unless the quotation has its own or cleared them', async () => {
+    expect(await pdfText(quotation({}))).toContain('Exclusions•Civil, structural, architectural and mechanical works');
+    const own = await pdfText(quotation({ termsOverrides: { exclusions: '- Painting' } }));
+    expect(own).toContain('Exclusions•Painting');
+    expect(own).not.toContain('Civil, structural');
+    expect(await pdfText(quotation({ termsOverrides: { exclusions: '' } }))).not.toContain('Exclusions');
+  });
+
+  it('keeps the plain Accepted by block', async () => {
+    expect(await pdfText(quotation({}))).toContain('Accepted by:For and on behalf of Demo Foods Corp');
+  });
+});
+
+describe('installation lead time', () => {
+  const line = 'Installation, testing and commissioning is 3-4 weeks, from delivery of materials to site and site readiness.';
+  it('prints under Delivery when the quotation has engineering services', async () => {
+    const text = await pdfText(quotation({ installationLeadTime: '3-4 weeks' }));
+    expect(text).toContain(`unless otherwise specified.•${line}Payment Terms`);
+  });
+
+  it('prints nothing for a supply-only quotation, even with a lead time set', async () => {
+    const text = await pdfText(quotation({
+      installationLeadTime: '3-4 weeks', services: [],
+      components: [{ id: 'c1', code: 'B1', description: 'PLC CPU', qty: 1, uom: 'pc', unitCost: 1000, forex: 1, contingencyPct: 0, discountPct: 0 }],
+    } as Partial<Quotation>));
+    expect(text).not.toContain('Installation, testing');
+  });
+
+  it('is not added twice when a hand-written Delivery block already covers installation', async () => {
+    const text = await pdfText(quotation({ installationLeadTime: '3-4 weeks', termsOverrides: { deliveryLines: '- Delivery is 2 weeks.\n- Installation is 5 days.' } }));
+    expect(text).not.toContain('Installation, testing');
+    expect(text).toContain('Installation is 5 days.');
+  });
+});
+
+describe('deliverables at handover and after-sales support', () => {
+  const component = { id: 'c1', code: 'B1', description: 'PLC CPU', qty: 1, uom: 'pc', unitCost: 1000, forex: 1, contingencyPct: 0, discountPct: 0 };
+
+  it('lists documents, programs and support response times for an engineering quotation', async () => {
+    const text = await pdfText(quotation({}));
+    expect(text).toContain('Deliverables at Handover');
+    expect(text).toContain('Backup copies of the final PLC, HMI and SCADA programs');
+    expect(text).not.toContain('Manufacturer datasheets'); // no components supplied
+    expect(text).toContain('After-Sales Support');
+    expect(text).toContain('an engineer on site within 72 hours (Luzon)');
+    // Support comes after Warranty.
+    expect(text.indexOf('After-Sales Support')).toBeGreaterThan(text.indexOf('Warranty'));
+  });
+
+  it('a supply-only quotation lists product documents and phone/e-mail support', async () => {
+    const text = await pdfText(quotation({ services: [], components: [component] } as Partial<Quotation>));
+    expect(text).toContain('Deliverables at Handover•Manufacturer datasheets, manuals and warranty certificates of the supplied components');
+    expect(text).toContain('Technical support by phone and e-mail within 24 hours');
+    expect(text).not.toContain('engineer on site');
+  });
+
+  it('prints the quotation’s own text, and leaves a cleared section out', async () => {
+    const own = await pdfText(quotation({ termsOverrides: { handover: '- As-built drawings only', afterSales: '- Support by phone, office hours' } }));
+    expect(own).toContain('Deliverables at Handover•As-built drawings only');
+    expect(own).toContain('After-Sales Support•Support by phone, office hours');
+    const cleared = await pdfText(quotation({ termsOverrides: { handover: '', afterSales: '' } }));
+    expect(cleared).not.toContain('Deliverables at Handover');
+    expect(cleared).not.toContain('After-Sales Support');
+  });
+});
+
+it('leaves Deliverables at Handover out when it is switched off, keeping the rest', async () => {
+  const text = await pdfText(quotation({ termsOverrides: { handover: '- As-built drawings only', hideHandover: true } }));
+  expect(text).not.toContain('Deliverables at Handover');
+  expect(text).not.toContain('As-built drawings only');
+  expect(text).toContain('After-Sales Support');
 });

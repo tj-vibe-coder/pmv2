@@ -7,8 +7,8 @@ export const DEFAULT_COVER_LETTER_BODY = [
   'Thank you for your interest and for giving us the opportunity to quote on your requirement. We are pleased to present our proposal for your review.',
   '',
   'The following documents are attached and form an integral part of this quotation:',
-  '(i) Annex A: Price Schedule',
-  '(ii) Annex B: Scope of Work, Terms and Conditions',
+  '(i) Price Schedule',
+  '(ii) Scope of Work, Terms and Conditions',
   '',
   'Should you have any questions, please do not hesitate to contact us.',
 ].join('\n');
@@ -38,8 +38,8 @@ export function coverLetterParagraphs(body: string): string[][] {
 }
 
 // ─── Annexes ────────────────────────────────────────────────────────────────
-// Uploaded annexes are listed after the letter's last "(ii) Annex B: …" line
-// and continue its numbering: (iii) Annex C, (iv) Annex D, …
+// Uploaded annexes are listed after the letter's last "(ii) …" line
+// and continue its numbering: (iii), (iv), …
 
 /** Largest annex file accepted (the upload travels base64 through the API,
  * whose requests are capped at 32 MB). */
@@ -63,23 +63,21 @@ function fromRoman(s: string): number {
   }, 0);
 }
 
-const ANNEX_LIST_LINE = /^\s*\(([ivxlc]+)\)\s+(?:Annex\s+([A-Z])\b)?/i;
+const ANNEX_LIST_LINE = /^\s*\(([ivxlc]+)\)\s/i;
 
-/** Labels for the uploaded annexes ("Annex C", "Annex D" …) and their list
- * lines, numbered on from the last "(n) Annex X" line in the letter text. */
+/** Numbers for the uploaded attachments ("(iii)", "(iv)" …) and their list
+ * lines, numbered on from the last "(n) …" line in the letter text. The list
+ * prints titles only — no "Annex A/B" lettering (TJ, 2026-12-16). */
 export function annexListLines(body: string, titles: string[]): { label: string; line: string }[] {
   const lines = body.replace(/\r\n/g, '\n').split('\n');
   let roman = 0;
-  let letter = 0; // 0 = A
   for (const l of lines) {
     const m = l.match(ANNEX_LIST_LINE);
-    if (!m) continue;
-    roman = fromRoman(m[1]);
-    if (m[2]) letter = m[2].toUpperCase().charCodeAt(0) - 64; // next letter after this one
+    if (m) roman = fromRoman(m[1]);
   }
   return titles.map((title, i) => {
-    const label = `Annex ${String.fromCharCode(65 + letter + i)}`;
-    return { label, line: `(${toRoman(roman + i + 1)}) ${label}: ${title.trim() || 'Attachment'}` };
+    const label = `(${toRoman(roman + i + 1)})`;
+    return { label, line: `${label} ${title.trim() || 'Attachment'}` };
   });
 }
 
@@ -109,4 +107,33 @@ export function annexFileKind(bytes: Uint8Array): 'pdf' | 'png' | 'jpg' | null {
   if (bytes[0] === 0x89 && bytes[1] === 0x50 && bytes[2] === 0x4e && bytes[3] === 0x47) return 'png';
   if (bytes[0] === 0xff && bytes[1] === 0xd8) return 'jpg';
   return null;
+}
+
+
+/** "Our proposal for Line 3 upgrade covers the supply of components,
+ * engineering services and general requirements." — from the sections the
+ * quotation actually has; null when it has none. */
+export function coverLetterScopeSentence(projectName: string, parts: { supply: boolean; services: boolean; general: boolean }): string | null {
+  const items = [
+    parts.supply && 'the supply of components',
+    parts.services && 'engineering services',
+    parts.general && (parts.supply || parts.services ? 'general requirements' : 'the general requirements'),
+  ].filter(Boolean) as string[];
+  if (!items.length) return null;
+  const list = items.length === 1 ? items[0] : `${items.slice(0, -1).join(', ')} and ${items[items.length - 1]}`;
+  const name = projectName.trim();
+  return `Our proposal${name ? ` for ${name}` : ''} covers ${list}. The main points of our offer are:`;
+}
+
+/** "Delivery is 4-6 weeks, upon receipt of a … purchase order." →
+ * "4-6 weeks upon receipt of a … purchase order" for the letter's summary. */
+export function shortDeliveryText(firstDeliveryLine: string): string {
+  const t = firstDeliveryLine.trim().replace(/^-\s*/, '').replace(/\.\s*$/, '');
+  const m = t.match(/^delivery\s+is\s+(.+?),?\s+(upon\s.+)$/i);
+  return m ? `${m[1]} ${m[2]}` : t;
+}
+
+/** The letter's price line: the amount and its tax basis. */
+export function coverLetterPriceText(amount: string, nonVat: boolean, vatPct: number): string {
+  return nonVat ? `${amount} (non-VAT)` : vatPct > 0 ? `${amount}, inclusive of ${vatPct}% VAT` : amount;
 }

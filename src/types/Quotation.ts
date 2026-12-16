@@ -288,6 +288,9 @@ export interface QuotationCoverLetter {
   body?: string;
   /** Second signature beside "Prepared by": the quotation's `authorizedBy`. */
   showAuthorizedBy?: boolean;
+  /** Leaves out the letter's price sentence ("Our offer for this project
+   * amounts to PHP …, valid until …"), which prints by default. */
+  hidePrice?: boolean;
   /** Extra documents (system architecture, Gantt chart …) uploaded to the
    * project's OneDrive "Annexes" folder. Listed in the letter after the
    * existing annex lines and appended to the exported PDF, in this order. */
@@ -328,6 +331,14 @@ export interface Quotation {
   validityDays: number;
   paymentTerms: string;
   deliveryTerms: string;
+  /** How long installation takes ("3-4 weeks"). Printed as a Delivery line
+   * only when the quotation has engineering services (supply-only quotations
+   * print none) — see `deliveryTextWithInstallation` in defaultTerms.ts. */
+  installationLeadTime?: string;
+  /** Set when the ₱4M rule (utils/calcsheet/vatThreshold.ts) switched this
+   * quotation to VAT-in: the VAT settings it had before, restored if the
+   * amount drops back under ₱4M. null/absent when the rule hasn't acted. */
+  vatAuto?: { nonVat: boolean; vatPct: number } | null;
   warrantyMonths: number;
   productMarkupPct: number;
   productContingencyPct?: number;
@@ -346,7 +357,7 @@ export interface Quotation {
   /** Issuer is a NON-VAT taxpayer (percentage tax). When true the quotation
    * never adds VAT (`vatPct` is forced to 0 in the totals), the printed PDF /
    * Excel totals read "VAT: N/A (Non-VAT)" with no "VAT-EX" / 0% VAT wording,
-   * and a bold TAX STATUS clause leads the Terms and Conditions. New IOCT
+   * and a "Tax Status" section leads the Terms and Conditions. New IOCT
    * quotations default to true; absent (older quotations) reads as false, so
    * existing printed output is unchanged until a user switches it on. */
   nonVat?: boolean;
@@ -374,11 +385,14 @@ export interface Quotation {
   authorizedBy?: string;
   termsOverrides?: {
     scopeOfWork?: string;         // replaces the hardcoded Scope of Work paragraph
-    exclusions?: string;          // adds an Exclusions section (newline-separated bullets); omitted from the PDF entirely if blank, no default text
+    exclusions?: string;          // Exclusions section (newline-separated bullets). Undefined → DEFAULT_EXCLUSIONS (defaultTerms.ts) prints; '' → section left out
     basisOfProposal?: string;     // replaces the hardcoded Basis of Proposal paragraph
     deliveryLines?: string;       // replaces ALL delivery bullet lines (newline-separated, each already starts with "- ")
     warrantyExclusion?: string;   // replaces the hardcoded warranty-exclusion sentence
     taxStatus?: string;           // replaces the TAX STATUS clause printed first in the terms when `nonVat` is on
+    handover?: string;            // "Deliverables at Handover" bullets. Undefined → defaultHandoverText (defaultTerms.ts); '' → section left out
+    hideHandover?: boolean;       // true → Deliverables at Handover is switched off in the editor and not printed (the text is kept)
+    afterSales?: string;          // "After-Sales Support" bullets. Undefined → defaultAfterSalesText (defaultTerms.ts); '' → section left out
   };
   notes?: string;
   exportGeneralReqtsAsLot?: boolean;
