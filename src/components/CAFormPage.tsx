@@ -57,6 +57,7 @@ import { newId } from '../utils/newId';
 import { useFinanceRowFocus } from '../hooks/useFinanceRowFocus';
 import { financeFocusToken, financeFocusUrl } from '../utils/financeTraceFocus';
 import { cashAdvanceOrigin } from '../utils/financeModuleOrigins';
+import { safeHref } from '../utils/safeUrl';
 
 const CA_CATEGORIES = ['Materials', 'Accommodation', 'Allowance', 'Transportation', 'Entertainment'] as const;
 
@@ -857,13 +858,19 @@ export default function CAFormPage() {
       const res = await fetch(`${API_BASE}/api/cash-advances/${id}`, {
         method: 'PATCH',
         headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` },
-        body: JSON.stringify({ status }),
+        // The requester can still edit a pending request: say which amount is
+        // being approved, so the server refuses if it changed in the meantime.
+        body: JSON.stringify({ status, ...(status === 'approved' ? { expected_amount: Number(list.find((ca) => ca.id === id)?.amount) } : {}) }),
       });
       const data = await res.json().catch(() => ({}));
       if (data.success) {
         setSnackbar(status === 'approved' ? 'Cash advance approved' : 'Cash advance rejected');
         fetchList();
-      } else setError(data.error || 'Action failed');
+      } else {
+        setError(data.error || 'Action failed');
+        // 409: the request changed after this list loaded; show the current one.
+        if (res.status === 409) fetchList();
+      }
     } catch (e) {
       setError(e instanceof Error ? e.message : 'Network error');
     } finally {
@@ -966,7 +973,7 @@ export default function CAFormPage() {
         {ca.proofRef && (
           <>
             {' · '}
-            <a href={ca.proofRef.webUrl} target="_blank" rel="noopener noreferrer">Proof</a>
+            <a href={safeHref(ca.proofRef.webUrl)} target="_blank" rel="noopener noreferrer">Proof</a>
           </>
         )}
         {ca.releaseNote && <Box component="span" sx={{ display: 'block', fontStyle: 'italic' }}>{ca.releaseNote}</Box>}
@@ -1916,7 +1923,7 @@ export default function CAFormPage() {
                 <Typography variant="caption" sx={{ overflowWrap: 'anywhere' }}>{releaseProofFile.name}</Typography>
               ) : releaseTarget?.proofRef && !releaseRemoveProof ? (
                 <>
-                  <a href={releaseTarget.proofRef.webUrl} target="_blank" rel="noopener noreferrer" style={{ fontSize: '0.75rem' }}>Current proof</a>
+                  <a href={safeHref(releaseTarget.proofRef.webUrl)} target="_blank" rel="noopener noreferrer" style={{ fontSize: '0.75rem' }}>Current proof</a>
                   <Button size="small" color="error" onClick={() => setReleaseRemoveProof(true)} disabled={releasing}>Remove</Button>
                 </>
               ) : (

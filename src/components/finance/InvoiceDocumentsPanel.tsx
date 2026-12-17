@@ -6,6 +6,7 @@ import { EVIDENCE_TYPES, CertificateEvidence, DocumentFile, EvidenceLink, Eviden
 import { evidenceRequest } from '../../services/financeEvidenceService';
 import { uploadFileToFolder } from '../../services/onedriveFolderService';
 import { onedriveConfig } from '../../config/onedriveConfig';
+import { safeHref } from '../../utils/safeUrl';
 
 interface EvidenceHistoryEvent { id: string; actor: string; at: string; reason: string; before: Record<string, unknown> | null; after: Record<string, unknown> | null }
 const money = (n: number) => (n / 100).toLocaleString('en-PH', { minimumFractionDigits: 2 });
@@ -124,11 +125,11 @@ export default function InvoiceDocumentsPanel({ invoice, onClose, initialType = 
       {error && <Alert severity="error">{error}</Alert>}
       {refreshNotice && <Alert severity="info" onClose={() => setRefreshNotice('')}>{refreshNotice}</Alert>}
       {loading && <Typography>Loading documents…</Typography>}
-      {data.legacy && <Paper variant="outlined" sx={{ p: 1.5 }}><Typography>Legacy scan / supporting pack</Typography><Button href={data.legacy.webUrl} target="_blank" rel="noopener noreferrer">{data.legacy.filename}</Button><Typography variant="caption" display="block">Original scan retained; contents have not been classified.</Typography></Paper>}
+      {data.legacy && <Paper variant="outlined" sx={{ p: 1.5 }}><Typography>Legacy scan / supporting pack</Typography><Button component="a" href={safeHref(data.legacy.webUrl)} disabled={!safeHref(data.legacy.webUrl)} target="_blank" rel="noopener noreferrer">{data.legacy.filename}</Button><Typography variant="caption" display="block">Original scan retained; contents have not been classified.</Typography></Paper>}
       {!loading && (Number(invoice.wht_amount) > 0 || invoice.wht_2307_status) && !data.links.some(l => l.active && l.type === 'bir2307') && <Alert severity="warning">No standalone BIR 2307 linked. Historical flag: {invoice.wht_2307_status || 'expected'}{invoice.wht_2307_ref ? ` — ${invoice.wht_2307_ref}` : ''}. A legacy pack may contain the certificate.</Alert>}
       {data.links.map(row => <Paper key={row.id} variant="outlined" sx={{ p: 1.5, opacity: row.active ? 1 : 0.65 }}><Stack spacing={0.5}>
         <Box><Chip size="small" label={EVIDENCE_TYPES[row.type]} /> {!row.active && <Chip size="small" label="Unlinked" />}</Box>
-        <Button href={row.document.webUrl} target="_blank" rel="noopener noreferrer" sx={{ justifyContent: 'flex-start' }}>{row.document.filename}</Button>
+        <Button component="a" href={safeHref(row.document.webUrl)} disabled={!safeHref(row.document.webUrl)} target="_blank" rel="noopener noreferrer" sx={{ justifyContent: 'flex-start' }}>{row.document.filename}</Button>
         <Typography variant="body2">{row.reference || 'No reference'} · {row.documentDate || 'Date unknown'} · {row.source}</Typography>
         <Typography variant="caption" sx={{ overflowWrap: 'anywhere' }}>Document ID: {row.documentId} · {row.document.provenance}</Typography>
         {row.type === 'bir2307' && row.document.certificate && <Box>
@@ -155,7 +156,7 @@ export default function InvoiceDocumentsPanel({ invoice, onClose, initialType = 
         <TextField label="Document date (optional)" type="date" InputLabelProps={{ shrink: true }} value={documentDate} onChange={e => setDocumentDate(e.target.value)} />
         {editing ? <Stack direction="row"><Button disabled={busy} onClick={saveEdit}>Save reference</Button><Button disabled={busy} onClick={() => setEditing(null)}>Cancel edit</Button></Stack> : <>
           <TextField label="Invoice IDs (comma separated)" value={invoiceIds} onChange={e => setInvoiceIds(e.target.value)} helperText="Use the same document for several invoices without uploading it again." />
-          {pending ? <Alert severity="info">Uploaded: <a href={pending.webUrl} target="_blank" rel="noopener noreferrer">{pending.filename}</a>. Ready to link; upload metadata is retained in this browser tab for retry.</Alert> : <>
+          {pending ? <Alert severity="info">Uploaded: <a href={safeHref(pending.webUrl)} target="_blank" rel="noopener noreferrer">{pending.filename}</a>. Ready to link; upload metadata is retained in this browser tab for retry.</Alert> : <>
             <TextField label="Existing document ID (from another invoice's Documents)" value={documentId} onChange={e => setDocumentId(e.target.value)} />
             {!documentId && <><TextField label="Existing HTTPS file URL" value={webUrl} onChange={e => setWebUrl(e.target.value)} /><TextField label="Filename" value={filename} onChange={e => setFilename(e.target.value)} />
               <Button component="label" disabled={busy || !canWrite(type)}>Upload PDF / image<input aria-label="Upload invoice evidence" type="file" hidden accept=".pdf,.png,.jpg,.jpeg,.tiff,.tif,.bmp" onChange={e => { const file = e.target.files?.[0]; e.target.value = ''; if (file) void upload(file); }} /></Button></>}

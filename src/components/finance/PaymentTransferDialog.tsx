@@ -9,6 +9,7 @@ import { PROOF_ACCEPT, ProofRef, uploadPaymentProof } from '../../utils/receipts
 import {
   PaymentTransfer, PaymentTransferInput, TransferAllocationType, deletePaymentTransfer, savePaymentTransfer,
 } from '../../services/paymentTransferService';
+import { safeHref } from '../../utils/safeUrl';
 
 interface DocOption { type: TransferAllocationType; id: string; label: string; docNo: string | null; amount: number; payee: string }
 interface AllocationDraft { uid: string; type: TransferAllocationType; id: string; amount: string; rowIds?: string[] | null }
@@ -194,7 +195,7 @@ const PaymentTransferDialog: React.FC<Props> = ({ open, onClose, onSaved, transf
             <Typography variant="caption" sx={{ overflowWrap: 'anywhere' }}>{proofFile.name}</Typography>
           ) : proofRef ? (
             <>
-              <a href={proofRef.webUrl} target="_blank" rel="noopener noreferrer" style={{ fontSize: '0.75rem' }}>{proofRef.filename}</a>
+              <a href={safeHref(proofRef.webUrl)} target="_blank" rel="noopener noreferrer" style={{ fontSize: '0.75rem' }}>{proofRef.filename}</a>
               <Button size="small" color="error" onClick={() => setProofRef(null)} disabled={saving}>Remove</Button>
             </>
           ) : (

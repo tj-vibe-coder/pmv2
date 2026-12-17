@@ -79,6 +79,7 @@ import ComponentTimingDialog, {
 } from './ComponentTimingDialog';
 import { hasInvalidPurchaseTiming } from './purchaseTiming';
 import { subheaderBefore } from '../../utils/calcsheet/subheaders';
+import { safeHref } from '../../utils/safeUrl';
 
 const id = () => nanoid(6);
 
@@ -2105,8 +2106,8 @@ export default function QuotationEditor() {
                                   {a.fileName}{a.size ? ` · ${a.size < 1024 * 1024 ? `${Math.max(1, Math.round(a.size / 1024))} KB` : `${(a.size / 1024 / 1024).toFixed(1)} MB`}` : ''}
                                 </Typography>
                                 <Box sx={{ ml: 'auto', display: 'flex' }}>
-                                  {a.webUrl && (
-                                    <Tooltip title="Open in OneDrive"><IconButton size="small" component="a" href={a.webUrl} target="_blank" rel="noopener noreferrer" aria-label={`Open ${a.fileName} in OneDrive`}><OpenInNewIcon fontSize="small" /></IconButton></Tooltip>
+                                  {safeHref(a.webUrl) && (
+                                    <Tooltip title="Open in OneDrive"><IconButton size="small" component="a" href={safeHref(a.webUrl)} target="_blank" rel="noopener noreferrer" aria-label={`Open ${a.fileName} in OneDrive`}><OpenInNewIcon fontSize="small" /></IconButton></Tooltip>
                                   )}
                                   <Tooltip title="Move up"><span><IconButton size="small" aria-label="Move annex up" disabled={inputsLocked || i === 0} onClick={() => move(i, -1)}><ArrowUpwardIcon fontSize="small" /></IconButton></span></Tooltip>
                                   <Tooltip title="Move down"><span><IconButton size="small" aria-label="Move annex down" disabled={inputsLocked || i === annexes.length - 1} onClick={() => move(i, 1)}><ArrowDownwardIcon fontSize="small" /></IconButton></span></Tooltip>

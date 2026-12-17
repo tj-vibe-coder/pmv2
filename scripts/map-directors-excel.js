@@ -155,7 +155,12 @@ function mapDataByDirectors(excelFilePath) {
 
 // Main execution
 if (require.main === module) {
-  const excelFilePath = process.argv[2] || '/Users/tjc/Downloads/NETPAC_AI_Consolidated_efa.xlsx';
+  const excelFilePath = process.argv[2];
+
+  if (!excelFilePath) {
+    console.error('Usage: node scripts/map-directors-excel.js "<path to workbook.xlsx>"');
+    process.exit(1);
+  }
   
   if (!fs.existsSync(excelFilePath)) {
     console.error('Excel file not found:', excelFilePath);

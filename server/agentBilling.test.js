@@ -22,7 +22,13 @@ function fakeDb(seed) {
       return { get: async () => ({ docs: [...store.keys()].filter((p) => p.startsWith(name + '/') && store.get(p)[field] === value).map((p) => ({ id: p.split('/').pop(), ref: docRef(p), data: () => ({ ...store.get(p) }) })) }) };
     },
   });
-  return { collection: coll, store };
+  // Writes are applied as they are made: enough for handlers that read, then write.
+  const runTransaction = async (fn) => fn({
+    get: (ref) => ref.get(),
+    update: (ref, patch) => { ref.update(patch); },
+    set: (ref, data) => { store.set(`${[...store.keys()].find((k) => k.endsWith('/' + ref.id)) || ref.id}`, { ...data }); },
+  });
+  return { collection: coll, store, runTransaction };
 }
 
 async function run(fn) {

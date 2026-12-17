@@ -25,6 +25,7 @@ import {
 import dataService from '../services/dataService';
 import { financeFocusToken } from '../utils/financeTraceFocus';
 import type { ProjectSpendMonitor, UntaggedExpense, UntaggedKind } from '../types/ProjectSpendMonitor';
+import { safeHref } from '../utils/safeUrl';
 
 const PRIMARY = '#2c5aa0';
 const PREVIEW_ROWS = 10;
@@ -208,8 +209,8 @@ const UntaggedExpensesPanel = forwardRef<HTMLDivElement, Props>(({ monitor, year
                           {dataService.formatCurrency(item.amount)}
                         </TableCell>
                         <TableCell sx={{ whiteSpace: 'nowrap' }}>
-                          {item.receiptUrl && (
-                            <Link href={item.receiptUrl} target="_blank" rel="noopener noreferrer" variant="caption" sx={{ mr: 1.5 }}>
+                          {safeHref(item.receiptUrl) && (
+                            <Link href={safeHref(item.receiptUrl)} target="_blank" rel="noopener noreferrer" variant="caption" sx={{ mr: 1.5 }}>
                               Receipt
                             </Link>
                           )}

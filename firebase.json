@@ -81,7 +81,7 @@
           },
           {
             "key": "Content-Security-Policy-Report-Only",
-            "value": "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; font-src 'self' data: https://fonts.gstatic.com; img-src 'self' data: blob: https:; media-src 'self' blob:; frame-src 'self' blob:; worker-src 'self' blob:; connect-src 'self' https://*.googleapis.com wss://*.googleapis.com https://graph.microsoft.com https://*.sharepoint.com; frame-ancestors 'none'; object-src 'none'; base-uri 'self'; form-action 'self'"
+            "value": "default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; font-src 'self' data: https://fonts.gstatic.com; img-src 'self' data: blob: https://*.sharepoint.com https://*.svc.ms; media-src 'self' blob:; frame-src 'self' blob:; worker-src 'self' blob:; connect-src 'self' https://date.nager.at https://generativelanguage.googleapis.com wss://generativelanguage.googleapis.com; frame-ancestors 'none'; object-src 'none'; base-uri 'self'; form-action 'self'"
           }
         ]
       },

@@ -24,6 +24,7 @@ import { generateRunningSoaPdfBlob } from '../../../utils/bls/runningSoaPdfExpor
 import RunningSoaEditorDialog from './RunningSoaEditorDialog';
 import { getOrCreateChildFolderById, listChildrenById, uploadFileToFolderById } from '../../../services/onedriveFolderService';
 import { useAuth } from '../../../contexts/AuthContext';
+import { safeHref } from '../../../utils/safeUrl';
 
 const NET_PACIFIC_COLORS = {
   primary: '#2c5aa0',
@@ -646,7 +647,7 @@ export default function BlsPage() {
                     <TableCell align="right">{r.totalNet != null ? NUM(r.totalNet) : '—'}</TableCell>
                     <TableCell>
                       {r.file
-                        ? <Link href={r.file.onedrive_web_url} target="_blank" rel="noopener noreferrer" underline="hover" sx={{ display: 'inline-flex', alignItems: 'center', gap: 0.5 }}>Open <OpenInNewIcon sx={{ fontSize: 14 }} /></Link>
+                        ? <Link href={safeHref(r.file.onedrive_web_url)} target="_blank" rel="noopener noreferrer" underline="hover" sx={{ display: 'inline-flex', alignItems: 'center', gap: 0.5 }}>Open <OpenInNewIcon sx={{ fontSize: 14 }} /></Link>
                         : <Chip size="small" label="Not filed" />}
                     </TableCell>
                     <TableCell align="right" sx={{ whiteSpace: 'nowrap' }}>

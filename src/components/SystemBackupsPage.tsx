@@ -55,6 +55,7 @@ import type {
   BackupRecord,
   CreateBackupResponse,
 } from '../types/Backup';
+import { safeHref } from '../utils/safeUrl';
 
 const NET_PACIFIC_PRIMARY = '#2c5aa0';
 const NET_PACIFIC_SECONDARY = '#1e4a72';
@@ -566,7 +567,9 @@ export default function SystemBackupsPage(): React.ReactElement {
                           size="small"
                           variant="text"
                           startIcon={<OpenInNewIcon sx={{ fontSize: 16 }} />}
-                          href={row.oneDrive.folderWebUrl || row.oneDrive.snapshotWebUrl}
+                          component="a"
+                          href={safeHref(row.oneDrive.folderWebUrl || row.oneDrive.snapshotWebUrl)}
+                          disabled={!safeHref(row.oneDrive.folderWebUrl || row.oneDrive.snapshotWebUrl)}
                           target="_blank"
                           rel="noopener noreferrer"
                           sx={{ textTransform: 'none', color: NET_PACIFIC_PRIMARY, fontWeight: 600 }}
@@ -626,7 +629,9 @@ export default function SystemBackupsPage(): React.ReactElement {
                 size="small"
                 variant="contained"
                 startIcon={<OpenInNewIcon />}
-                href={selectedRecord.oneDrive.folderWebUrl || selectedRecord.oneDrive.snapshotWebUrl}
+                component="a"
+                href={safeHref(selectedRecord.oneDrive.folderWebUrl || selectedRecord.oneDrive.snapshotWebUrl)}
+                disabled={!safeHref(selectedRecord.oneDrive.folderWebUrl || selectedRecord.oneDrive.snapshotWebUrl)}
                 target="_blank"
                 rel="noopener noreferrer"
                 sx={{ bgcolor: NET_PACIFIC_PRIMARY }}

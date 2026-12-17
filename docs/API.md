@@ -601,11 +601,14 @@ Authorization: Bearer <token>
 Content-Type: application/json
 
 {
-  "status": "approved"
+  "status": "approved",
+  "expected_amount": 15000
 }
 ```
 
 **Valid status values:** `"approved"` | `"rejected"`
+
+`expected_amount` is required when approving: the amount the approver saw. If the request was edited in the meantime the answer is `409` and nothing changes. Nobody but a superadmin approves their own advance (`403`).
 
 **Response:** `{ "success": true, "message": "Cash advance approved" }`
 
@@ -976,6 +979,8 @@ The project's schedule tasks (`calcsheet_schedule_tasks` where `projectId` = `:i
 `{ success, invoices }`, newest first: `id, project_id, invoice_no, type, pb_number, invoice_date, due_date, amount, amount_collected, collection_date, status (paid|partial|overdue|unpaid, computed), notes`.
 
 ### POST /api/agent/projects/:id/billing
+Callable with an agent key, or by an admin or superadmin login. Staff logins get `403` (invoices are admin-only everywhere else too). The same applies to `/payments` below.
+
 Records an invoice in `invoices` (what Collections & AR reads). Body: `{ invoice_no (required, max 60), type (required: down payment|progress|final|retention), amount (required, > 0), date? (YYYY-MM-DD, default today), payment_terms_days? (0-365, default 30), due_date? (default date + terms), pb_number?, notes? (max 500), amount_collected?, collection_date? }`. Posting an `invoice_no` that already exists on the project (case-insensitive) updates that invoice instead of adding another, so retries are safe. The project's `contract_billed` and `amount_contract_billed_net` move by the change in invoice amount (hand-entered billing is preserved), and the billed percents and balance fields follow. Returns 201 (`created: true`) or 200 (`created: false`) with `{ invoice, project: { contract_billed, amount_contract_billed_net, updated_contract_balance_net } }`. 400 for bad input, 404 for an unknown project.
 
 ### POST /api/agent/projects/:id/payments
@@ -1038,7 +1043,7 @@ The Project Activity page's data (`/projects/activity`, `server/projectActivity.
 The page ticks action items through `PUT /api/agent/action-items/:id`, which staff sessions may also call.
 
 ### POST /api/agent-keys · GET /api/agent-keys · DELETE /api/agent-keys/:id
-Superadmin login session only (never an agent key). POST `{ name }` returns the plain key once, plus a 12-character `id`. GET lists keys without the key itself. DELETE `:id` (that 12-character id) revokes the key; it stops working at once.
+Superadmin login session only (never an agent key). POST `{ name }` returns the plain key once, plus a 12-character `id`. GET lists keys without the key itself. DELETE `:id` (that 12-character id) revokes the key; it stops working at once. A key expires after 365 days unless POST sends `expires_in_days` (1 to 730); `expiresAt` is returned and listed. A key also stops working once the superadmin who issued it is deleted or demoted (checked about once an hour as the key is used).
 
 ## Authorization Matrix
 

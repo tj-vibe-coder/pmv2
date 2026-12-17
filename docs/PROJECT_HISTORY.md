@@ -1304,7 +1304,7 @@ Fixes for the December 2026 read-only security audit (report kept outside the re
   - A 401 from the API carrying the current token clears the session and returns to login (`apiAuthFetch.ts` → `AuthContext`).
   - `public/auth-callback.html` was removed.
 
-### 2026-12-16 — Second security audit fixes (same branch, PR #184; not yet merged or deployed)
+### 2026-12-16 — Second security audit fixes (branch `security/audit-fixes`, commit `a99d75a`; NOT in PR #184, which was merged before this was pushed)
 - **Who may change what.** Enforced in the access gate (`server/apiAccess.js`), so it holds whatever a handler does.
   - Invoice and SOA writes are admin/superadmin only (`ADMIN_ONLY_WRITES`); so is deleting a client. Staff still create and edit clients. The project page's "Create invoice" button now gets a 403 for staff.
   - `tax_filer` writes only: its own logout and password change, the deductible flag on expense rows (`PATCH /api/project-expenses|overhead-expenses/:id`, which accepts no other field from that role), `/api/finance-evidence/*`, and OneDrive uploads of BIR 2307 evidence (`TAX_FILER_WRITES`).
@@ -1372,3 +1372,75 @@ Fixes for the December 2026 read-only security audit (report kept outside the re
   - `xlsx` 0.18.5 has known advisories. The fix is SheetJS 0.20.3 from `cdn.sheetjs.com`; it was not installed without approval.
   - `CI=true npm run build` fails on an existing lint warning in `DeliveryPage.tsx`.
   - Server tests: 449 pass, and the same 6 fail as on `main`.
+
+### 2026-12-17 — Third security audit fixes (branch `security/audit-fixes`; not yet merged or deployed)
+Fixes for the third audit (2 high, 13 medium, 10 regressions from the second round, about 35 low). Each rule below changes what someone can do; the ones marked **RJ** were chosen in the audit and need his yes or no.
+- **Agent billing routes.** `POST /api/agent/projects/:id/billing` and `/payments` accepted any staff login, which let staff create invoices and post payments. Now an agent key, an admin or a superadmin only. Project totals and payment posting run in transactions.
+- **Timesheets (DTR).** One entry per person per day is now guaranteed by a fixed document id (`{employeeId}_{entryDate}`), so two requests at once can't both create one. Ids and dates must be plain text. A holiday day type needs the matching calendar entry: a regular holiday can't be claimed on a special day, nor a double on a single holiday.
+- **Reading costs (RJ).** New read rules in the gate (`VIEWER_NO_READ`, `TAX_FILER_NO_READ` in `server/apiAccess.js`):
+  - Viewers can't read calcsheet, pricelists, suppliers, invoices, SOA, BLS or agent keys, unless they are ticked Project Monitoring.
+  - The tax filer can't read calcsheet, pricelists, suppliers, BLS or agent keys. Invoices stay readable (BIR 2307 evidence).
+  - The `00 Proposal` OneDrive tree follows the same rule, and is closed to phone-scanner sessions.
+- **Project edits (RJ).** Linking a project to a proposal (`calcsheet_project_id`, `calcsheet_code`, `source_module`) is admin-only. Staff without Project Monitoring can save only the execution folder link and site progress. `sync-main` with `force` is admin-only.
+- **Awards (RJ).** A staff award must agree with the saved quotation (within 0.5% or one peso); an admin can still override the figures.
+- **Own money (RJ).** Unless superadmin, an admin can't close or delete their own cash advance, and can't record the payment of their own reimbursement claim.
+- **Approvals name what was reviewed.** Approving a cash advance needs `expected_amount`; approving a liquidation edit needs `proposed_at`. If the request changed after the approver opened it, the answer is 409 and the page reloads it. A browser tab opened before the deploy gets that 409 once, then works after a reload.
+- **Liquidations.**
+  - A new form submitted twice at once is stopped by a claim (`liquidation_submit_claims`); the form, the CA balance and the reimbursement claim are written in one transaction.
+  - A failed submit releases its lock at once (it used to hold the form for 2 minutes).
+  - Receipts are not relabelled when the folder already belongs to another submitted form.
+  - A line above ₱1 billion is refused.
+  - A form already marked reimbursed with no claim record keeps its amount and status through an edit.
+  - An admin delete also removes the Investment Tracker rows of its synced expenses.
+- **Expenses.** "Sync from Liquidation" works again for rows already recorded (the second round blocked the whole batch). Batches are de-duplicated inside the batch and against both ledgers. Staff can't delete synced rows.
+- **Reports and certificates.** Viewers can file service reports again (a second-round mistake). A service report, progress report or completion certificate is edited or deleted by whoever filed it, or an admin. A record re-saved from an older browser copy keeps its real date.
+- **OneDrive.**
+  - The app now notes who uploaded each file (`onedrive_uploads`). Staff replace, rename, move or delete only their own uploads; admins anything.
+  - Staff can't change the top folder levels, delete a folder that still has files, or change payment proofs or the receipts of someone else's submitted liquidation.
+  - An upload with the same name as someone else's file is saved under a new name instead of replacing it.
+  - A `.url` shortcut may only point at the company's own tenant, and can only be created by an upload (never a rename). More dangerous file types are refused.
+  - Saving a rotated receipt accepts image bytes onto an existing image file only.
+  - The tax filer uploads only BIR 2307 evidence against an invoice.
+- **Login.**
+  - A browser that has signed in to an account before keeps its own attempt budget (`login_devices`, `src/utils/loginDevice.ts`), so someone guessing a username's password elsewhere can't lock the owner out of their usual devices.
+  - A successful login no longer resets the address budget.
+  - Logout also ends a phone-scanner session. A password change removes unused phone pairings.
+  - A superadmin changes their own password only through Change Password (which asks for the current one).
+- **Agent keys.** Expire after 365 days by default (`expires_in_days`, 1 to 730). A key stops working when the superadmin who issued it is deleted or demoted.
+- **Smaller server items.**
+  - API responses carry `Cache-Control: no-store`.
+  - A stored `id` field can no longer override a user's real id.
+  - Receipt crop detection takes images only and returns a generic error. If the AI rate limit can't be checked, the call is refused instead of allowed.
+  - Whiteboard text and due dates are validated on the server.
+  - A schedule version is deleted by whoever saved it, or an admin; the baseline by an admin only.
+  - Blanking the names of several suppliers at once is admin-only, like removing several.
+  - `POST /api/calcsheet/seq/increment` is limited to 60 per person per hour.
+  - Payslip reads hide rates inside the employee snapshot too, and find payslips by employee record as well as login id.
+- **Browser.**
+  - Opening a clock link no longer punches by itself: it asks "Clock in now?" first, and `scan=1` is never remembered as the last page.
+  - The clock QR code is drawn locally (no third-party service).
+  - Logout and an expired session reload the page, so the previous person's data leaves memory.
+  - Saved ID cards survive logout.
+  - An offline punch the server refuses moves to a "Needs attention" list on the DTR page instead of being dropped; another person's queued punches wait for them.
+  - Stored links are opened only when they are http(s) (`safeHref` in `src/utils/safeUrl.ts`).
+  - One malformed Whiteboard item no longer breaks the board.
+  - "Create invoice" and the tax filer's "save rotation" are hidden where the server would refuse them.
+- **Deploy.**
+  - The workflow runs only on `main`, in a `production` environment, with actions pinned to commit ids and every secret passed through `env:`. It fails early if `GEMINI_API_KEY`, `ONEDRIVE_CLIENT_SECRET` or `FIREBASE_SERVICE_ACCOUNT` is empty.
+  - `scripts/extract-pos-to-suppliers.js` and `scripts/extract-pdf-items.js` were deleted (they held supplier data). They remain in git history.
+  - The legacy import scripts take their source folder from `--root` or `IOCT_PROPOSAL_ROOT` instead of a path on one person's machine.
+  - The Report-Only content security policy is narrower. It is still not enforced: HEIC conversion would break under it.
+- **Not done, for RJ or the repo owner.**
+  - Payroll still lets one person create and approve a run.
+  - The staff phone numbers and emails in `src/data/quotationClients.ts` stay in the bundle: quotations print from them. Removing them needs signing email and ACTI title fields on user records first.
+  - A phone-scanner session still carries its owner's full role, and the pairing code still travels in the link.
+  - SOA collections and payment transfers still read then write without a transaction.
+  - A superadmin is let in whatever the `approved` flag says.
+  - In GitHub: limit the `production` environment to `main` with a required reviewer, and move the deploy secrets into it.
+  - Purge the deleted scripts from git history, or treat that data as disclosed.
+  - Still open from earlier rounds: `CLIENT_IP_HOPS`, the `xlsx` upgrade, rotating the old default passwords.
+- **Checks.**
+  - Server tests: 467 pass; the same 6 fail as on `main`.
+  - `npx tsc --noEmit`: clean.
+  - Client tests: 886 of 887; the one failure is the known `WhiteboardDialog.test.tsx` 5-second timeout, which passes when the file runs alone.
+  - `CI=false` build compiles with warnings. Not run against real data or the emulator.

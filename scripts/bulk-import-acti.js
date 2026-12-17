@@ -3,7 +3,8 @@
  * assigning fresh PCS codes that preserve the original YYMM.
  *
  * Usage:
- *   node scripts/bulk-import-acti.js              # dry-run
+ *   node scripts/bulk-import-acti.js --root "<IO Proposal folder>"   # dry-run
+ *   (--root is always needed; or set IOCT_PROPOSAL_ROOT instead)
  *   node scripts/bulk-import-acti.js --apply      # writes to Firestore
  *
  * Behavior:
@@ -33,7 +34,16 @@ if (process.env.FIREBASE_SERVICE_ACCOUNT) {
 admin.initializeApp({ credential });
 const db = admin.firestore();
 
-const ROOT = '/Users/reuelrivera/Documents/Projects/IOCT Calcsheet/IO Proposal';
+// Folder that holds the legacy "IO Proposal" archive. It is passed in when the
+// script is run — a path on one person's machine does not belong in the repo.
+const rootIdx = process.argv.indexOf('--root');
+const ROOT = (rootIdx > 0 ? process.argv[rootIdx + 1] : '') || process.env.IOCT_PROPOSAL_ROOT || '';
+if (!ROOT || !fs.existsSync(ROOT)) {
+  console.error('IO Proposal folder not given or not found.');
+  console.error('Usage: node scripts/bulk-import-acti.js --root "<path to IO Proposal>" [--apply]');
+  console.error('   or: set IOCT_PROPOSAL_ROOT to that path.');
+  process.exit(1);
+}
 const PARSER = path.join(__dirname, 'parse-legacy-calcsheet.js');
 const apply = process.argv.includes('--apply');
 

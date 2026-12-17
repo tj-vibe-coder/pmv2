@@ -87,9 +87,10 @@ const Header: React.FC<HeaderProps> = ({ onMenuClick }) => {
   };
 
   const handleLogout = () => {
-    logout();
     handleUserMenuClose();
-    navigate('/login');
+    // logout() clears the session and then loads /login as a fresh page, so
+    // nothing this person had open stays in memory for the next sign-in.
+    logout();
   };
 
   const getRoleColor = (role: string) => {

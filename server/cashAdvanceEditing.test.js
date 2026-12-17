@@ -86,9 +86,24 @@ for (const file of ['server.js', 'functions/server.js']) {
   test(`${file}: approval uses edited total and still requires admin`, async () => {
     const ca = base();
     await invoke({ id: 'owner' }, ca, body());
-    const result = await invoke({ id: 'admin', role: 'admin' }, ca, { status: 'approved' }, 'approval');
+    const result = await invoke({ id: 'admin', role: 'admin' }, ca, { status: 'approved', expected_amount: 150 }, 'approval');
     assert.equal(result.code, 200);
     assert.equal(ca.balance_remaining, 150);
     assert.equal((await invoke({ id: 'owner', role: 'user' }, base(), { status: 'approved' }, 'approval')).code, 403);
   });
+  if (file === 'server.js') {
+    test('server.js: an approval names the amount that was reviewed; an admin cannot approve their own', async () => {
+      // The requester raised the amount after the approver opened the request.
+      const changed = { ...base(), amount: 9000 };
+      const stale = await invoke({ id: 'admin', role: 'admin' }, changed, { status: 'approved', expected_amount: 100 }, 'approval');
+      assert.equal(stale.code, 409); assert.equal(stale.writes.length, 0); assert.equal(changed.status, 'pending');
+      const blind = await invoke({ id: 'admin', role: 'admin' }, base(), { status: 'approved' }, 'approval');
+      assert.equal(blind.code, 409, 'an approval that does not say what it saw is refused');
+      // A rejection needs no amount.
+      assert.equal((await invoke({ id: 'admin', role: 'admin' }, base(), { status: 'rejected' }, 'approval')).code, 200);
+      const own = await invoke({ id: 'owner', role: 'admin' }, base(), { status: 'approved', expected_amount: 100 }, 'approval');
+      assert.equal(own.code, 403);
+      assert.equal((await invoke({ id: 'owner', role: 'superadmin' }, base(), { status: 'approved', expected_amount: 100 }, 'approval')).code, 200);
+    });
+  }
 }

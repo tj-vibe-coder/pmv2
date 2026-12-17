@@ -1,5 +1,6 @@
 import { create } from 'zustand';
 import type { WhiteboardCategory, WhiteboardItem, WhiteboardKind, WhiteboardLink, WhiteboardPerson, WhiteboardRecurrence, WhiteboardSubtask, WhiteboardUpdate, WhiteboardVisibility } from '../types/Whiteboard';
+import { sanitizeWhiteboardItem, sanitizeWhiteboardItems, sanitizeWhiteboardSubtasks, sanitizeWhiteboardUpdates } from '../types/Whiteboard';
 import { API_BASE } from '../config/api';
 
 // App-wide (not calcsheet-scoped) — talks to /api/whiteboard directly, same
@@ -74,9 +75,10 @@ async function changeDetail(method: string, id: string, path: string, body?: unk
     items: state.items.map((i) => {
       if (i.id !== id) return i;
       const next: WhiteboardItem = { ...i, updatedAt: res.updatedAt ?? i.updatedAt };
-      if (res.subtasks) next.subtasks = res.subtasks;
-      if (res.updates) next.updates = res.updates;
-      if ('progress' in res) next.progress = res.progress ?? undefined;
+      // Same defensive read as fetchItems: nothing malformed reaches the board.
+      if (res.subtasks) next.subtasks = sanitizeWhiteboardSubtasks(res.subtasks) ?? i.subtasks;
+      if (res.updates) next.updates = sanitizeWhiteboardUpdates(res.updates) ?? i.updates;
+      if ('progress' in res) next.progress = typeof res.progress === 'number' && Number.isFinite(res.progress) ? res.progress : undefined;
       return next;
     }),
   }));
@@ -96,7 +98,8 @@ export const useWhiteboardStore = create<WhiteboardState & WhiteboardActions>()(
     set({ loading: true });
     try {
       const res = await api<{ items: WhiteboardItem[] }>('GET', '');
-      set({ items: res.items ?? [], loaded: true });
+      // One bad stored item must not break the board for everyone (see sanitizeWhiteboardItem).
+      set({ items: sanitizeWhiteboardItems(res?.items), loaded: true });
     } finally {
       set({ loading: false });
     }
@@ -143,15 +146,16 @@ export const useWhiteboardStore = create<WhiteboardState & WhiteboardActions>()(
 
   addItem: async (item) => {
     const res = await api<{ item: WhiteboardItem }>('POST', '', item);
-    const saved = res.item;
-    if (!saved || !saved.id) throw new Error('Server did not return the saved item');
+    const saved = sanitizeWhiteboardItem(res?.item);
+    if (!saved) throw new Error('Server did not return the saved item');
     set({ items: [saved, ...get().items] });
     return saved;
   },
 
   updateItem: async (id, patch) => {
     // The server fills in who ticked it (doneBy…) and, for a repeating to-do, creates the next one.
-    const res = await api<{ doneBy?: string; doneByName?: string; doneAt?: string; dueDate?: string; spawned?: WhiteboardItem }>('PUT', `/${id}`, patch);
+    const raw = await api<{ doneBy?: string; doneByName?: string; doneAt?: string; dueDate?: string; spawned?: WhiteboardItem }>('PUT', `/${id}`, patch);
+    const res = raw ? { ...raw, spawned: sanitizeWhiteboardItem(raw.spawned) ?? undefined } : raw;
     const updatedAt = new Date().toISOString();
     set({
       items: get().items.map((i) => {

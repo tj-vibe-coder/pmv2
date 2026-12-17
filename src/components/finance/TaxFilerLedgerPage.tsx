@@ -754,7 +754,10 @@ const TaxFilerLedgerPage: React.FC = () => {
           isPdf={/\.pdf$/i.test(viewer.row.receiptRef?.filename || '')}
           onClose={() => setViewer(null)}
           headerColor={NET_PACIFIC_COLORS.primary}
-          onSaveRotation={viewer.row.receiptRef?.oneDriveId
+          // Saving a rotation overwrites the stored receipt file, which the
+          // server does not allow for the read-only tax filer role — so the
+          // button is not offered to it (rotating the view still works).
+          onSaveRotation={!isTaxFiler && viewer.row.receiptRef?.oneDriveId
             ? async (blob) => {
                 await replaceDriveItemContent(viewer.row.receiptRef!.oneDriveId as string, blob);
                 setToast({ msg: 'Receipt rotated and saved.', sev: 'success' });

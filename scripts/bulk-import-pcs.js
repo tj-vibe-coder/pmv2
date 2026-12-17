@@ -2,7 +2,8 @@
  * Phase 2 driver: bulk-import the 31 PCS workbooks as legacy quotations.
  *
  * Usage:
- *   node scripts/bulk-import-pcs.js              # dry-run: lists what would happen
+ *   node scripts/bulk-import-pcs.js --root "<IO Proposal folder>"   # dry-run: lists what would happen
+ *   (--root is always needed; or set IOCT_PROPOSAL_ROOT instead)
  *   node scripts/bulk-import-pcs.js --apply      # writes to Firestore
  *
  * What it does:
@@ -33,7 +34,16 @@ if (process.env.FIREBASE_SERVICE_ACCOUNT) {
 admin.initializeApp({ credential });
 const db = admin.firestore();
 
-const ROOT = '/Users/reuelrivera/Documents/Projects/IOCT Calcsheet/IO Proposal';
+// Folder that holds the legacy "IO Proposal" archive. It is passed in when the
+// script is run — a path on one person's machine does not belong in the repo.
+const rootIdx = process.argv.indexOf('--root');
+const ROOT = (rootIdx > 0 ? process.argv[rootIdx + 1] : '') || process.env.IOCT_PROPOSAL_ROOT || '';
+if (!ROOT || !fs.existsSync(ROOT)) {
+  console.error('IO Proposal folder not given or not found.');
+  console.error('Usage: node scripts/bulk-import-pcs.js --root "<path to IO Proposal>" [--apply]');
+  console.error('   or: set IOCT_PROPOSAL_ROOT to that path.');
+  process.exit(1);
+}
 const PARSER = path.join(__dirname, 'parse-legacy-calcsheet.js');
 const apply = process.argv.includes('--apply');
 

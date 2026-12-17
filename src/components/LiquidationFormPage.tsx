@@ -1451,7 +1451,9 @@ export default function LiquidationFormPage() {
       const res = await fetch(`${API_BASE}/api/liquidations/${revisionTargetId}/revision/${action}`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` },
-        body: JSON.stringify({}),
+        // Names the proposal that was reviewed: if the owner replaced it in the
+        // meantime, the server refuses instead of applying an edit nobody read.
+        body: JSON.stringify(action === 'approve' ? { proposed_at: pendingRevision?.proposedAt } : {}),
       });
       const data = await res.json().catch(() => ({}));
       if (data.success) {
@@ -1460,6 +1462,9 @@ export default function LiquidationFormPage() {
         refreshCashAdvances();
         setSubmitSuccess(action === 'approve' ? 'Edit approved and applied.' : 'Edit rejected.');
       } else {
+        // 409: the proposal changed; load the one that is pending now (loading
+        // clears the message, so the reason is shown after it).
+        if (res.status === 409) await loadDraft(revisionTargetId, true);
         setSubmitSuccess(data.error || `Failed to ${action} edit`);
       }
     } catch (e) {

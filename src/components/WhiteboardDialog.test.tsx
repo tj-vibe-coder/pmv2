@@ -175,6 +175,7 @@ describe('phone layout', () => {
     fireEvent.click(within(screen.getByTestId('wb-item-mine')).getByRole('button', { name: /item actions/i }));
     fireEvent.click(screen.getByRole('menuitem', { name: /^Edit$/ }));
     expect(screen.queryByRole('combobox', { name: /link to project/i })).not.toBeInTheDocument();
+    // eslint-disable-next-line testing-library/no-node-access -- the edit dialog is found from its title
     const editDialog = screen.getByText('Edit item').closest('[role="dialog"]') as HTMLElement;
     fireEvent.click(within(editDialog).getByRole('button', { name: /link to a project, invoice, liquidation/i }));
     expect(screen.getByTestId('wb-link-picker')).toBeInTheDocument();
@@ -443,5 +444,81 @@ describe('subtasks, status notes and progress', () => {
     fireEvent.click(within(detail).getByRole('button', { name: /post note/i }));
     expect(await within(detail).findByText('Could not save that.')).toBeInTheDocument();
     expect(within(detail).getByLabelText('Status note')).toHaveValue('x'); // draft kept, form still open
+  });
+});
+
+describe('one bad stored item cannot take the board down', () => {
+  // Values the types say are impossible, but that a bad write could leave in the database.
+  const bad = (p: Record<string, unknown>) => item(p as Partial<WhiteboardItem>);
+
+  it('shows an item with an invalid due date as having no due date', () => {
+    useWhiteboardStore.setState({
+      items: [
+        bad({ id: 'bad-due', text: 'Broken deadline', dueDate: 'not-a-date' }),
+        bad({ id: 'bad-due-2', text: 'Out of range', dueDate: '2026-13-45' }),
+        bad({ id: 'bad-due-3', text: 'Object deadline', dueDate: { seconds: 1 } }),
+        item({ id: 'ok', text: 'Still here' }),
+      ],
+    });
+    renderBoard();
+    const list = within(screen.getByTestId('wb-list-general'));
+    expect(list.getByTestId('wb-item-bad-due')).toHaveTextContent('Broken deadline');
+    expect(list.getByTestId('wb-item-bad-due')).not.toHaveTextContent(/due|overdue/i);
+    expect(list.getByTestId('wb-item-bad-due-2')).not.toHaveTextContent(/due|overdue/i);
+    expect(list.getByTestId('wb-item-bad-due-3')).toHaveTextContent('Object deadline');
+    expect(list.getByTestId('wb-item-ok')).toHaveTextContent('Still here');
+    expect(screen.queryByTestId('wb-due-summary')).not.toBeInTheDocument();
+  });
+
+  it('shows text that is not a string as empty instead of crashing', () => {
+    useWhiteboardStore.setState({
+      items: [
+        bad({ id: 'obj', text: { $ne: null } }),
+        bad({ id: 'arr', text: ['a', 'b'] }),
+        bad({ id: 'nul', text: null }),
+        bad({ id: 'num', text: 42 }),
+        item({ id: 'ok', text: 'Still here' }),
+      ],
+    });
+    renderBoard();
+    const list = within(screen.getByTestId('wb-list-general'));
+    ['obj', 'arr', 'nul'].forEach((id) => {
+      const row = list.getByTestId(`wb-item-${id}`);
+      expect(row).toBeInTheDocument();
+      expect(row).not.toHaveTextContent(/object|\$ne/i);
+    });
+    expect(list.getByTestId('wb-item-num')).toHaveTextContent('42');
+    expect(list.getByTestId('wb-item-ok')).toHaveTextContent('Still here');
+  });
+
+  it('survives bad dates, names, subtasks, notes and links on an item, done or not', () => {
+    useWhiteboardStore.setState({
+      items: [
+        bad({
+          id: 'mess', text: 'Messy item', createdAt: 'never', createdByName: { name: 'x' }, updatedAt: 7,
+          subtasks: [null, 'x', { id: 's1', text: { a: 1 }, done: 'yes' }, { text: 'no id' }],
+          updates: [{ id: 'n1', text: ['x'], byName: 5, at: 'whenever', progress: 'half' }, 3],
+          link: { type: 'project', id: { a: 1 }, label: 9 }, progress: 'lots', recurrence: 'hourly', recurrenceDay: 99,
+        }),
+        bad({ id: 'done-mess', text: 'Done but odd', done: true, doneByName: 12, doneAt: 'yesterday-ish', createdAt: null }),
+        bad({ id: 'weekly-bad-day', text: 'Bad repeat day', recurrence: 'weekly', recurrenceDay: 9 }),
+        null as unknown as WhiteboardItem,
+        'junk' as unknown as WhiteboardItem,
+        bad({ id: '', text: 'No id' }),
+        item({ id: 'ok', text: 'Still here' }),
+      ],
+    });
+    renderBoard();
+    const list = within(screen.getByTestId('wb-list-general'));
+    const row = list.getByTestId('wb-item-mess');
+    expect(row).toHaveTextContent('Messy item');
+    expect(row).not.toHaveTextContent(/invalid date/i);
+    // The detail panel opens too (one usable subtask and one note survive, with empty text).
+    fireEvent.click(within(row).getByRole('button', { name: /show subtasks and notes/i }));
+    expect(list.getByTestId('wb-item-weekly-bad-day')).toHaveTextContent('Weekly');
+    expect(list.getByTestId('wb-item-ok')).toHaveTextContent('Still here');
+    expect(screen.queryByText('No id')).not.toBeInTheDocument();
+    fireEvent.click(list.getByRole('button', { name: /show done/i }));
+    expect(list.getByTestId('wb-item-done-mess')).toHaveTextContent('Done but odd');
   });
 });

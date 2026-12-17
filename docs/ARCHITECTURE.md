@@ -168,14 +168,12 @@ pmv2/
 │   ├── map-directors-excel.js
 │   ├── import-directors-to-db.js / import-directors-to-db-simple.js
 │   ├── fix-director-summaries.js
-│   ├── extract-pos-to-suppliers.js
 │   ├── parse-excel.js              # Excel file parser
 │   ├── examine-excel.js / examineExcel.js
 │   ├── countColumns.js
 │   ├── exportData.js               # Data export
 │   ├── reload-project-data.js
 │   ├── validate-data-accuracy.js   # Data validation
-│   ├── extract-pdf-items.js        # PDF text extraction
 │   ├── embed-arial-narrow-font.js  # Font embedding
 │   └── update-frontend-data.js
 │

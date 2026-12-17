@@ -102,6 +102,18 @@ function createAgentBillingRouter({ db, getCurrentUser, isActiveUser }) {
     return user;
   };
 
+  // Posting an invoice or a payment changes what the company says it is owed:
+  // agent keys and admins only. Other staff keep the read routes above.
+  const requireAgentOrAdmin = async (req, res) => {
+    const user = await requireAgentOrStaff(req, res);
+    if (!user) return null;
+    if (!user.agentScope && !['superadmin', 'admin'].includes(user.role)) {
+      res.status(403).json({ success: false, error: 'Only an admin can post billing or payments' });
+      return null;
+    }
+    return user;
+  };
+
   const actorName = (user) => user.name || user.username || String(user.id);
   const bad = (res, error) => res.status(400).json({ success: false, error });
 
@@ -129,7 +141,7 @@ function createAgentBillingRouter({ db, getCurrentUser, isActiveUser }) {
 
   router.post('/api/agent/projects/:id/billing', async (req, res) => {
     try {
-      const user = await requireAgentOrStaff(req, res);
+      const user = await requireAgentOrAdmin(req, res);
       if (!user) return;
       const id = String(req.params.id);
       const body = req.body || {};
@@ -214,8 +226,13 @@ function createAgentBillingRouter({ db, getCurrentUser, isActiveUser }) {
 
       let projectTotals = null;
       if (delta !== 0) {
-        const patch = projectBillingPatch(project, delta, now);
-        await projectRef.update(patch);
+        // Re-read inside a transaction so two postings at once both count.
+        const patch = await db.runTransaction(async (tx) => {
+          const fresh = await tx.get(projectRef);
+          const p = projectBillingPatch(fresh.exists ? (fresh.data() || {}) : project, delta, now);
+          tx.update(projectRef, p);
+          return p;
+        });
         projectTotals = { contract_billed: patch.contract_billed, amount_contract_billed_net: patch.amount_contract_billed_net, updated_contract_balance_net: patch.updated_contract_balance_net };
       }
       res.status(created ? 201 : 200).json({
@@ -232,7 +249,7 @@ function createAgentBillingRouter({ db, getCurrentUser, isActiveUser }) {
 
   router.post('/api/agent/projects/:id/payments', async (req, res) => {
     try {
-      const user = await requireAgentOrStaff(req, res);
+      const user = await requireAgentOrAdmin(req, res);
       if (!user) return;
       const id = String(req.params.id);
       const body = req.body || {};
@@ -251,24 +268,31 @@ function createAgentBillingRouter({ db, getCurrentUser, isActiveUser }) {
       const doc = (await projectInvoices(id)).find((d) => String((d.data() || {}).invoice_no || '').toLowerCase() === invoiceNo.toLowerCase());
       if (!doc) return res.status(404).json({ success: false, error: 'Invoice not found for this project; post it to /billing first' });
 
-      const inv = doc.data() || {};
-      const payments = Array.isArray(inv.payments) ? inv.payments : [];
-      if (ref && payments.some((p) => p.ref === ref)) {
-        return res.json({ success: true, duplicate: true, invoice: invoiceView(doc.id, inv, today) });
-      }
-      const collected = money((Number(inv.amount_collected) || 0) + amount);
-      if (collected > (Number(inv.amount) || 0) + 0.005) {
-        return bad(res, `payment exceeds the unpaid balance (${money((Number(inv.amount) || 0) - (Number(inv.amount_collected) || 0))})`);
-      }
+      // One transaction per payment: two postings at once can't both pass the
+      // balance check or both skip the duplicate-reference check.
       const now = new Date().toISOString();
-      const patch = {
-        amount_collected: collected,
-        collection_date: date,
-        payments: [...payments, { ref: ref || null, amount, date, posted_by: actorName(user), posted_at: now }],
-        updated_at: now,
-      };
-      await doc.ref.update(patch);
-      res.status(201).json({ success: true, duplicate: false, invoice: invoiceView(doc.id, { ...inv, ...patch }, today) });
+      const out = await db.runTransaction(async (tx) => {
+        const fresh = await tx.get(doc.ref);
+        if (!fresh.exists) return { status: 404, error: 'Invoice not found for this project; post it to /billing first' };
+        const inv = fresh.data() || {};
+        const payments = Array.isArray(inv.payments) ? inv.payments : [];
+        if (ref && payments.some((p) => p.ref === ref)) return { duplicate: true, inv };
+        const collected = money((Number(inv.amount_collected) || 0) + amount);
+        if (collected > (Number(inv.amount) || 0) + 0.005) {
+          return { status: 400, error: `payment exceeds the unpaid balance (${money((Number(inv.amount) || 0) - (Number(inv.amount_collected) || 0))})` };
+        }
+        const patch = {
+          amount_collected: collected,
+          collection_date: date,
+          payments: [...payments, { ref: ref || null, amount, date, posted_by: actorName(user), posted_at: now }],
+          updated_at: now,
+        };
+        tx.update(doc.ref, patch);
+        return { inv: { ...inv, ...patch } };
+      });
+      if (out.error) return res.status(out.status).json({ success: false, error: out.error });
+      if (out.duplicate) return res.json({ success: true, duplicate: true, invoice: invoiceView(doc.id, out.inv, today) });
+      res.status(201).json({ success: true, duplicate: false, invoice: invoiceView(doc.id, out.inv, today) });
     } catch (err) {
       console.error('[agent] post payment failed:', err);
       res.status(500).json({ success: false, error: 'Database error' });

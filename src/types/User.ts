@@ -22,5 +22,7 @@ export interface AuthResponse {
   success: boolean;
   user?: User;
   token?: string;
+  /** Marks this browser as one that has signed in to the account (not a credential). */
+  device_token?: string;
   error?: string;
 }

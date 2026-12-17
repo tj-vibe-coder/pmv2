@@ -9,7 +9,8 @@
  * for every legacy quotation. After this script: real margin numbers.
  *
  * Usage:
- *   node scripts/backfill-legacy-costs.js                       # dry-run, prints diff
+ *   node scripts/backfill-legacy-costs.js --root "<IO Proposal folder>"   # dry-run, prints diff
+ *   (--root is always needed; or set IOCT_PROPOSAL_ROOT instead)
  *   node scripts/backfill-legacy-costs.js --apply               # writes to Firestore
  *   node scripts/backfill-legacy-costs.js --only PCS2602001     # filter by code prefix
  *
@@ -44,7 +45,16 @@ const APPLY = process.argv.includes('--apply');
 const onlyIdx = process.argv.indexOf('--only');
 const ONLY = onlyIdx > 0 ? process.argv[onlyIdx + 1] : null;
 
-const PROPOSAL_ROOT = '/Users/reuelrivera/Documents/Projects/IOCT Calcsheet/IO Proposal';
+// Folder that holds the legacy "IO Proposal" archive. It is passed in when the
+// script is run — a path on one person's machine does not belong in the repo.
+const rootIdx = process.argv.indexOf('--root');
+const PROPOSAL_ROOT = (rootIdx > 0 ? process.argv[rootIdx + 1] : '') || process.env.IOCT_PROPOSAL_ROOT || '';
+if (!PROPOSAL_ROOT || !fs.existsSync(PROPOSAL_ROOT)) {
+  console.error('IO Proposal folder not given or not found.');
+  console.error('Usage: node scripts/backfill-legacy-costs.js --root "<path to IO Proposal>" [--apply] [--only <code>]');
+  console.error('   or: set IOCT_PROPOSAL_ROOT to that path.');
+  process.exit(1);
+}
 
 // Build a basename → absolute path index lazily, used when importedFrom.sourceFile
 // is only a filename (in-app uploads carry no path).

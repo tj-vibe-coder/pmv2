@@ -4,12 +4,16 @@
 // Kept on purpose:
 // - pure UI preferences (Gantt/S-curve view, column widths, list filters,
 //   widget position) — not sensitive;
-// - the DTR offline queue (`dtr_offline_queue`) — each punch is tagged with
-//   the user who queued it and only ever replays for that user;
+// - the DTR offline queue (`dtr_offline_queue`) and its "needs attention"
+//   list of punches the server refused (`dtr_offline_rejected`) — each punch
+//   belongs to the user who queued it, is only ever sent or shown for that
+//   user, and simply waits in place while someone else is signed in. They are
+//   the only copy of a day's punch until it reaches the server;
 // - records that live ONLY in this browser (POs, MRFs, delivery receipts,
 //   order tracker, safety certificates, direct labor, estimates, legacy
-//   local expenses/WBS/reports). Wiping those would destroy the only copy;
-//   they need a move to the server, not a logout wipe;
+//   local expenses/WBS/reports, and the ID generator's saved cards
+//   `savedIdCards`). Wiping those would destroy the only copy; they need a
+//   move to the server, not a logout wipe;
 // - the supplier list (`suppliersList`): company data, and the PO/MRF pages
 //   read suppliers only from it;
 // - ID-number sequence counters (`idGenerator_lastSeq_*`, EHS doc counters):
@@ -20,8 +24,6 @@ export const USER_DATA_KEYS: readonly string[] = [
   // Session
   'netpacific_token',
   'netpacific_user',
-  // ID generator: saved cards hold staff photos and signatures
-  'savedIdCards',
   // Per-user report defaults and selections
   'reportPreparedBy',
   'reportCompany',

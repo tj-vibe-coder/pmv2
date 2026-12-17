@@ -12,6 +12,7 @@ import KeyboardArrowUpIcon from '@mui/icons-material/KeyboardArrowUp';
 import AttachFileIcon from '@mui/icons-material/AttachFile';
 import { useNavigate } from 'react-router-dom';
 import { API_BASE } from '../config/api';
+import { safeHref } from '../utils/safeUrl';
 
 // Project Activity — one page for everything logged against projects: the
 // action items on the Whiteboard (Project list), project updates and the
@@ -128,9 +129,9 @@ function EmailRowView({ e, onProject }: { e: EmailRow; onProject: (id: string) =
         <TableCell sx={cellSx}>{e.from || '—'}</TableCell>
         <TableCell sx={cellSx}>{e.category || '—'}</TableCell>
         <TableCell sx={{ ...cellSx, width: 48 }}>
-          {e.link && (
+          {safeHref(e.link) && (
             <Tooltip title="Open email" arrow>
-              <IconButton size="small" href={e.link} target="_blank" rel="noopener noreferrer">
+              <IconButton size="small" component="a" href={safeHref(e.link)} target="_blank" rel="noopener noreferrer">
                 <OpenInNewIcon fontSize="small" />
               </IconButton>
             </Tooltip>
@@ -146,7 +147,7 @@ function EmailRowView({ e, onProject }: { e: EmailRow; onProject: (id: string) =
               {e.attachments.length > 0 && (
                 <Typography variant="caption" color="text.secondary" component="div">
                   Attachments: {e.attachments.map((a, i) => (
-                    <span key={i}>{i > 0 && ', '}{a.link ? <Link href={a.link} target="_blank" rel="noopener noreferrer">{a.name}</Link> : a.name}</span>
+                    <span key={i}>{i > 0 && ', '}{safeHref(a.link) ? <Link href={safeHref(a.link)} target="_blank" rel="noopener noreferrer">{a.name}</Link> : a.name}</span>
                   ))}
                 </Typography>
               )}
@@ -254,7 +255,7 @@ function UpdateCard({ u, onProject }: { u: UpdateRow; onProject: (id: string) =>
           Next: {u.next_step}{u.next_date ? ` (${fmtDate(u.next_date)})` : ''}
         </Typography>
       )}
-      {u.link && <Link href={u.link} target="_blank" rel="noopener noreferrer" sx={{ fontSize: '0.8rem', display: 'block' }}>Open link</Link>}
+      {safeHref(u.link) && <Link href={safeHref(u.link)} target="_blank" rel="noopener noreferrer" sx={{ fontSize: '0.8rem', display: 'block' }}>Open link</Link>}
       <Typography variant="caption" color="text.secondary" component="div" sx={{ mt: 0.25 }}><ViaBadge via={u.via} by={u.posted_by} /></Typography>
     </Paper>
   );
@@ -282,8 +283,8 @@ function EmailCard({ e, onProject }: { e: EmailRow; onProject: (id: string) => v
           {open ? 'Hide summary' : 'Show summary'}
         </Button>
         <Box sx={{ flex: 1 }} />
-        {e.link && (
-          <IconButton href={e.link} target="_blank" rel="noopener noreferrer" aria-label="Open email"><OpenInNewIcon fontSize="small" /></IconButton>
+        {safeHref(e.link) && (
+          <IconButton component="a" href={safeHref(e.link)} target="_blank" rel="noopener noreferrer" aria-label="Open email"><OpenInNewIcon fontSize="small" /></IconButton>
         )}
       </Box>
       <Collapse in={open} unmountOnExit>
@@ -293,7 +294,7 @@ function EmailCard({ e, onProject }: { e: EmailRow; onProject: (id: string) => v
           {e.attachments.length > 0 && (
             <Typography variant="caption" color="text.secondary" component="div" sx={{ overflowWrap: 'anywhere' }}>
               Attachments: {e.attachments.map((a, i) => (
-                <span key={i}>{i > 0 && ', '}{a.link ? <Link href={a.link} target="_blank" rel="noopener noreferrer">{a.name}</Link> : a.name}</span>
+                <span key={i}>{i > 0 && ', '}{safeHref(a.link) ? <Link href={safeHref(a.link)} target="_blank" rel="noopener noreferrer">{a.name}</Link> : a.name}</span>
               ))}
             </Typography>
           )}
@@ -677,7 +678,7 @@ export default function ProjectActivityPage() {
                           {[u.status, u.progress !== null ? `${u.progress}% site progress` : null].filter(Boolean).join(' · ')}
                         </Typography>
                       )}
-                      {u.link && <Link href={u.link} target="_blank" rel="noopener noreferrer" sx={{ fontSize: '0.75rem', display: 'block' }}>Open link</Link>}
+                      {safeHref(u.link) && <Link href={safeHref(u.link)} target="_blank" rel="noopener noreferrer" sx={{ fontSize: '0.75rem', display: 'block' }}>Open link</Link>}
                     </TableCell>
                     <TableCell sx={{ ...cellSx, maxWidth: 240 }}>{u.next_step ? `${u.next_step}${u.next_date ? ` (${fmtDate(u.next_date)})` : ''}` : '—'}</TableCell>
                     <TableCell sx={{ ...cellSx, whiteSpace: 'nowrap' }}><ViaBadge via={u.via} by={u.posted_by} /></TableCell>

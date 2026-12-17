@@ -245,7 +245,7 @@ const EmployeeHoursDashboard: React.FC<Props> = ({ employeeId, employeeName, onB
                       </TableCell>
                       <TableCell sx={{ whiteSpace: 'nowrap' }}>
                         {site.loc ? (
-                          <Link href={`https://www.google.com/maps?q=${site.loc.lat},${site.loc.lng}`} target="_blank" rel="noopener" sx={{ fontSize: '0.8rem' }}>
+                          <Link href={`https://www.google.com/maps?q=${encodeURIComponent(String(site.loc.lat))},${encodeURIComponent(String(site.loc.lng))}`} target="_blank" rel="noopener noreferrer" sx={{ fontSize: '0.8rem' }}>
                             {site.label} 📍
                           </Link>
                         ) : <Typography component="span" variant="body2" color="text.disabled">{site.label}</Typography>}

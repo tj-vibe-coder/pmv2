@@ -6,12 +6,14 @@ import DeleteOutlineIcon from '@mui/icons-material/DeleteOutline';
 import { format } from 'date-fns';
 import { useAuth } from '../contexts/AuthContext';
 import { useWhiteboardStore } from '../store/whiteboardStore';
-import { whiteboardTag } from '../types/Whiteboard';
+import { whiteboardDate, whiteboardTag } from '../types/Whiteboard';
 import type { WhiteboardItem } from '../types/Whiteboard';
 
 // "Oct 22, 3:10 PM" — with the year only when it isn't this year.
+// A stored time that is not a real date shows as nothing (`format` would throw and take the board down).
 export const formatNoteTime = (iso: string): string => {
-  const d = new Date(iso);
+  const d = whiteboardDate(iso);
+  if (!d) return '';
   return format(d, d.getFullYear() === new Date().getFullYear() ? 'MMM d, h:mm a' : 'MMM d yyyy, h:mm a');
 };
 

@@ -70,7 +70,8 @@ const VIEWER_READ_ONLY = [
   /^\/api\/agent-keys(\/|$)/,
   /^\/api\/onedrive\/(move|rename|share)$/,
   /^\/api\/onedrive\/item\/[^/]+(\/content)?$/, // DELETE item, PUT content
-  /^\/api\/(service|progress)-reports(\/|$)/,
+  // Service reports stay open to viewers: the Employee Portal has them file their own.
+  /^\/api\/progress-reports(\/|$)/,
   /^\/api\/completion-certificates(\/|$)/,
   /^\/api\/schedule-branding(\/|$)/,
 ];
@@ -83,6 +84,9 @@ const ADMIN_ONLY_WRITES = [
   [null, /^\/api\/invoices(\/|$)/],
   [null, /^\/api\/soa(\/|$)/],
   ['DELETE', /^\/api\/clients\/[^/]+$/],
+  // The same receivables, reached through the agent routes (an agent key is
+  // not a role and is checked by those routes; this stops ordinary staff).
+  ['POST', /^\/api\/agent\/projects\/[^/]+\/(billing|payments)$/],
 ];
 
 // tax_filer accounts (the outside bookkeeper) read the finance ledger and only
@@ -96,6 +100,44 @@ const TAX_FILER_WRITES = [
   [null, /^\/api\/finance-evidence(\/|$)/],
 ];
 
+// What some roles may not even read. The app already keeps these pages away
+// from them (viewers work in the Employee Portal, the tax filer in the tax
+// ledger); without a rule here the API would still hand the data to anyone who
+// asked for it directly. Costs and markup live in the calcsheet, pricelists
+// and supplier records; invoices, SOAs and billing statements are receivables.
+// A viewer ticked for "Project Monitoring" opens project pages, which show
+// the quotation and invoices of a project, so that tick lifts the rule.
+const COST_READS = [
+  /^\/api\/calcsheet(\/|$)/,
+  /^\/api\/pricelists(\/|$)/,
+  /^\/api\/suppliers(\/|$)/,
+  /^\/api\/supplier-products(\/|$)/,
+];
+const VIEWER_NO_READ = [
+  ...COST_READS,
+  /^\/api\/invoices(\/|$)/,
+  /^\/api\/soa(\/|$)/,
+  /^\/api\/bls(\/|$)/,
+  /^\/api\/agent-keys(\/|$)/,
+];
+const TAX_FILER_NO_READ = [
+  ...COST_READS,
+  /^\/api\/bls(\/|$)/,
+  /^\/api\/agent-keys(\/|$)/,
+];
+
+// Resolves to an error message when this user's role may not read this path.
+function roleReadBlock(user, method, path) {
+  if (!user || !['GET', 'HEAD'].includes(method)) return null;
+  if (user.role === 'viewer' && !user.project_monitoring && VIEWER_NO_READ.some((p) => p.test(path))) {
+    return 'Viewer accounts cannot open this';
+  }
+  if (user.role === 'tax_filer' && TAX_FILER_NO_READ.some((p) => p.test(path))) {
+    return 'Tax filer accounts cannot open this';
+  }
+  return null;
+}
+
 const isWrite = (method) => !['GET', 'HEAD', 'OPTIONS'].includes(method);
 const matchesAny = (rules, method, path) => rules.some(([verb, pattern]) => (verb === null || verb === method) && pattern.test(path));
 
@@ -103,7 +145,7 @@ const matchesAny = (rules, method, path) => rules.some(([verb, pattern]) => (ver
 function roleWriteBlock(user, method, path) {
   if (!user || !isWrite(method)) return null;
   const admin = user.role === 'superadmin' || user.role === 'admin';
-  if (!admin && matchesAny(ADMIN_ONLY_WRITES, method, path)) return 'Only an admin can change this';
+  if (!admin && !user.agentScope && matchesAny(ADMIN_ONLY_WRITES, method, path)) return 'Only an admin can change this';
   if (user.role === 'tax_filer' && !matchesAny(TAX_FILER_WRITES, method, path)) return 'Tax filer accounts cannot change this';
   return null;
 }
@@ -133,6 +175,8 @@ function createApiAccessGate({ getCurrentUser, isActiveUser }) {
   return async function apiAccessGate(req, res, next) {
     const path = normalizeApiPath(req.path);
     if (!isApiPath(path) || req.method === 'OPTIONS') return next();
+    // API answers hold company and personal data: no browser or shared cache may keep them.
+    res.set('Cache-Control', 'no-store');
     if (routeMatches(PUBLIC_ROUTES, req.method, path)) return next();
     let user = null;
     try {
@@ -153,7 +197,7 @@ function createApiAccessGate({ getCurrentUser, isActiveUser }) {
     if (isViewerWriteBlocked(user, req.method, path)) {
       return res.status(403).json({ success: false, error: 'Viewer accounts cannot change this' });
     }
-    const roleBlock = roleWriteBlock(user, req.method, path);
+    const roleBlock = roleWriteBlock(user, req.method, path) || roleReadBlock(user, req.method, path);
     if (roleBlock) return res.status(403).json({ success: false, error: roleBlock });
     return next();
   };
@@ -166,6 +210,9 @@ module.exports = {
   VIEWER_READ_ONLY,
   isViewerWriteBlocked,
   roleWriteBlock,
+  roleReadBlock,
+  VIEWER_NO_READ,
+  TAX_FILER_NO_READ,
   ADMIN_ONLY_WRITES,
   TAX_FILER_WRITES,
   normalizeApiPath,

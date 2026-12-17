@@ -137,9 +137,21 @@ export function defaultRecurrenceDay(rule: WhiteboardRecurrence | '', dueDate?: 
   return rule === 'weekly' ? d.getDay() : d.getDate();
 }
 
+/** Whether `day` is a day a repeat can fall on: weekly 0–6, monthly 0 (last day) – 31; null / undefined = none chosen. */
+export function validRecurrenceDay(rule: WhiteboardRecurrence | '' | undefined, day: unknown): boolean {
+  if (day === null || day === undefined) return true;
+  if (typeof day !== 'number' || !Number.isInteger(day)) return false;
+  if (rule === 'weekly') return day >= 0 && day <= 6;
+  if (rule === 'monthly') return day >= 0 && day <= 31;
+  return true;
+}
+
 /** First due date of a new repeating item with no due date (mirrors the server): the next time its chosen day comes round. */
 export function whiteboardFirstDueDate(rule: WhiteboardRecurrence, day: number | null | undefined, today: string = whiteboardToday()): string {
   const t = new Date(`${today}T00:00:00`);
+  // A day outside its range (a bad stored value) would make the weekly search
+  // below never end and freeze the tab — treat it as "no specific day".
+  if (Number.isNaN(t.getTime()) || !validRecurrenceDay(rule, day)) return today;
   if (rule === 'weekly' && day != null) {
     while (t.getDay() !== day) t.setDate(t.getDate() + 1);
     return whiteboardToday(t);
@@ -252,4 +264,116 @@ export interface WhiteboardItem {
   createdByName: string;
   createdAt: string;
   updatedAt: string;
+}
+
+// ── Reading items defensively ─────────────────────────────────────────────────
+// The board is shared: one stored item with a bad value (a due date that is not
+// a date, a `text` that is not text) must never stop the board from opening for
+// everyone. Everything that comes from the server passes through here first.
+
+const isRecord = (v: unknown): v is Record<string, unknown> => !!v && typeof v === 'object' && !Array.isArray(v);
+// Text as text; a plain number is kept as its digits; anything else (object, array, null…) becomes ''.
+const asText = (v: unknown): string => (typeof v === 'string' ? v : typeof v === 'number' && Number.isFinite(v) ? String(v) : '');
+const asOptionalText = (v: unknown): string | undefined => (typeof v === 'string' ? v : undefined);
+
+/** A due date as stored (YYYY-MM-DD) when it is a real date, otherwise undefined — an invalid one counts as "no due date". */
+export function whiteboardValidDueDate(value: unknown): string | undefined {
+  if (typeof value !== 'string' || !/^\d{4}-\d{2}-\d{2}$/.test(value)) return undefined;
+  return Number.isNaN(new Date(`${value}T00:00:00`).getTime()) ? undefined : value;
+}
+
+/** A stored timestamp (or YYYY-MM-DD due date) as a Date, or null when it is missing or not a real date. */
+export function whiteboardDate(value: unknown): Date | null {
+  if (typeof value !== 'string' && typeof value !== 'number') return null;
+  if (value === '') return null;
+  const d = new Date(typeof value === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(value) ? `${value}T00:00:00` : value);
+  return Number.isNaN(d.getTime()) ? null : d;
+}
+
+const LINK_TYPES: WhiteboardLinkType[] = ['project', 'calcsheet', 'invoice', 'liquidation'];
+
+// Returns `raw` itself when nothing had to change, so untouched items keep their identity.
+function patched<T>(raw: Record<string, unknown>, wanted: Record<string, unknown>): T {
+  const fix: Record<string, unknown> = {};
+  Object.keys(wanted).forEach((key) => { if (raw[key] !== wanted[key]) fix[key] = wanted[key]; });
+  return (Object.keys(fix).length === 0 ? raw : { ...raw, ...fix }) as T;
+}
+
+function sanitizeList<T>(value: unknown, one: (raw: unknown) => T | null): T[] | undefined {
+  if (!Array.isArray(value)) return undefined;
+  const out = value.map(one).filter((x): x is T => x !== null);
+  return out.length === value.length && out.every((x, i) => x === value[i]) ? (value as T[]) : out;
+}
+
+function sanitizeSubtask(raw: unknown): WhiteboardSubtask | null {
+  if (!isRecord(raw)) return null;
+  const id = asText(raw.id);
+  if (!id) return null;
+  return patched<WhiteboardSubtask>(raw, {
+    id, text: asText(raw.text), done: raw.done === true, createdAt: asText(raw.createdAt),
+    createdBy: asOptionalText(raw.createdBy), createdByName: asOptionalText(raw.createdByName),
+    doneBy: asOptionalText(raw.doneBy), doneByName: asOptionalText(raw.doneByName), doneAt: asOptionalText(raw.doneAt),
+  });
+}
+
+function sanitizeProgress(value: unknown): number | undefined {
+  return typeof value === 'number' && Number.isFinite(value) ? Math.min(100, Math.max(0, value)) : undefined;
+}
+
+function sanitizeUpdate(raw: unknown): WhiteboardUpdate | null {
+  if (!isRecord(raw)) return null;
+  const id = asText(raw.id);
+  if (!id) return null;
+  return patched<WhiteboardUpdate>(raw, {
+    id, text: asText(raw.text), by: asText(raw.by), byName: asText(raw.byName), at: asText(raw.at),
+    progress: sanitizeProgress(raw.progress),
+  });
+}
+
+function sanitizeLink(raw: unknown): WhiteboardLink | undefined {
+  if (!isRecord(raw)) return undefined;
+  const id = asText(raw.id);
+  if (!id || !LINK_TYPES.includes(raw.type as WhiteboardLinkType)) return undefined;
+  return patched<WhiteboardLink>(raw, { id, label: asText(raw.label) });
+}
+
+/** Subtasks as received from the server, safe to render (undefined when it is not a list). */
+export const sanitizeWhiteboardSubtasks = (value: unknown): WhiteboardSubtask[] | undefined => sanitizeList(value, sanitizeSubtask);
+/** Status notes as received from the server, safe to render (undefined when it is not a list). */
+export const sanitizeWhiteboardUpdates = (value: unknown): WhiteboardUpdate[] | undefined => sanitizeList(value, sanitizeUpdate);
+
+/**
+ * One item as received from the server, made safe to render: text that is not
+ * text shows as empty, a due date that is not a date counts as none, and
+ * malformed subtasks / notes / links are dropped. Null when it is not an item
+ * at all (no id). Returns the same object when nothing needed fixing.
+ */
+export function sanitizeWhiteboardItem(raw: unknown): WhiteboardItem | null {
+  if (!isRecord(raw)) return null;
+  const id = asText(raw.id);
+  if (!id) return null;
+  const recurrence = WHITEBOARD_RECURRENCES.some((r) => r.key === raw.recurrence) ? (raw.recurrence as WhiteboardRecurrence) : undefined;
+  return patched<WhiteboardItem>(raw, {
+    id,
+    text: asText(raw.text),
+    dueDate: whiteboardValidDueDate(raw.dueDate),
+    recurrence,
+    recurrenceDay: recurrence && typeof raw.recurrenceDay === 'number' && validRecurrenceDay(recurrence, raw.recurrenceDay) ? raw.recurrenceDay : undefined,
+    link: sanitizeLink(raw.link),
+    subtasks: raw.subtasks === undefined ? undefined : sanitizeWhiteboardSubtasks(raw.subtasks),
+    updates: raw.updates === undefined ? undefined : sanitizeWhiteboardUpdates(raw.updates),
+    progress: sanitizeProgress(raw.progress),
+    doneBy: asOptionalText(raw.doneBy),
+    doneByName: asOptionalText(raw.doneByName),
+    doneAt: asOptionalText(raw.doneAt),
+    createdBy: asText(raw.createdBy),
+    createdByName: asText(raw.createdByName),
+    createdAt: asText(raw.createdAt),
+    updatedAt: asText(raw.updatedAt),
+  });
+}
+
+/** A list of items as received from the server, safe to render. Returns the same array when nothing needed fixing. */
+export function sanitizeWhiteboardItems(raw: unknown): WhiteboardItem[] {
+  return sanitizeList(raw, sanitizeWhiteboardItem) ?? [];
 }

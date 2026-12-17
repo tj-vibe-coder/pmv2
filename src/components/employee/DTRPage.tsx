@@ -35,7 +35,14 @@ import {
 import { useAuth } from '../../contexts/AuthContext';
 import type { DTREntry, DayType } from '../../types/Payroll';
 import { isPaidDate, type PaidPeriod } from '../../utils/dtr';
-import { enqueuePunch, flushQueue, queueCount } from '../../utils/offlineQueue';
+import {
+  discardRejected,
+  enqueuePunch,
+  flushQueue,
+  queueCount,
+  rejectedForCurrentUser,
+  type RejectedPunch,
+} from '../../utils/offlineQueue';
 
 const NET_PACIFIC_COLORS = { primary: '#2c5aa0' };
 
@@ -51,6 +58,29 @@ const DAY_ABBR = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'];
 const MONTH_NAMES = ['January', 'February', 'March', 'April', 'May', 'June', 'July', 'August', 'September', 'October', 'November', 'December'];
 
 const API_BASE = '';
+
+/** A refused punch's date, readable ("Tue, Dec 1, 2026"); the raw value if it is not a date. */
+function describeRejectedDate(entryDate: unknown): string {
+  if (typeof entryDate !== 'string' || !entryDate) return 'Unknown date';
+  const d = new Date(`${entryDate}T00:00:00`);
+  if (Number.isNaN(d.getTime())) return entryDate;
+  return d.toLocaleDateString('en-US', { weekday: 'short', month: 'short', day: 'numeric', year: 'numeric' });
+}
+
+/** What a refused punch tried to record, in a few words. */
+function describeRejectedPunch(body: unknown): string {
+  const b = body && typeof body === 'object' ? (body as Record<string, unknown>) : {};
+  if (b.isAbsent === true) return 'Marked absent';
+  const text = (v: unknown) => (typeof v === 'string' && v.trim() ? v.trim() : '');
+  const num = (v: unknown) => (typeof v === 'number' && Number.isFinite(v) ? v : 0);
+  const parts: string[] = [];
+  if (text(b.timeIn)) parts.push(`In ${text(b.timeIn)}`);
+  if (text(b.timeOut)) parts.push(`Out ${text(b.timeOut)}`);
+  if (num(b.regularHours) > 0) parts.push(`${num(b.regularHours)} hrs`);
+  if (num(b.overtimeHours) > 0) parts.push(`${num(b.overtimeHours)} OT`);
+  if (text(b.projectName)) parts.push(text(b.projectName));
+  return parts.length ? parts.join(' · ') : 'No times entered';
+}
 
 /** Get all dates in a given month. */
 function getMonthDates(year: number, month: number): Date[] {
@@ -121,14 +151,15 @@ function getLocation(): Promise<GeoLoc | null> {
   });
 }
 
-const mapsHref = (loc: GeoLoc) => `https://www.google.com/maps?q=${loc.lat},${loc.lng}`;
+// Coordinates come from stored punches: encode them so they stay inside the query value.
+const mapsHref = (loc: GeoLoc) => `https://www.google.com/maps?q=${encodeURIComponent(String(loc.lat))},${encodeURIComponent(String(loc.lng))}`;
 
 /** Small pin next to a punch: green Maps link when located, grey "off" when not. */
 const LocIndicator: React.FC<{ loc?: GeoLoc; hasTime: boolean }> = ({ loc, hasTime }) => {
   if (loc) {
     return (
       <Tooltip title={`Location captured · ±${Math.round(loc.accuracy)}m — open in Maps`}>
-        <Link href={mapsHref(loc)} target="_blank" rel="noopener" sx={{ display: 'inline-flex', ml: 0.25 }}>
+        <Link href={mapsHref(loc)} target="_blank" rel="noopener noreferrer" sx={{ display: 'inline-flex', ml: 0.25 }}>
           <LocationOnIcon sx={{ fontSize: 15 }} color="success" />
         </Link>
       </Tooltip>
@@ -197,6 +228,8 @@ const DTRPage: React.FC<DTRPageProps> = ({ employeeId: propEmployeeId, employeeN
   const [saving, setSaving] = useState(false);
   const [feedback, setFeedback] = useState<{ severity: 'success' | 'warning' | 'error'; message: string } | null>(null);
   const [pendingSync, setPendingSync] = useState(0);
+  // Offline punches the server refused: kept on this device until discarded.
+  const [rejectedPunches, setRejectedPunches] = useState<RejectedPunch[]>([]);
 
   // Fetch all entries for this employee
   const fetchEntries = useCallback(async () => {
@@ -221,22 +254,30 @@ const DTRPage: React.FC<DTRPageProps> = ({ employeeId: propEmployeeId, employeeN
 
   // Flush offline-queued punches, then reflect what's left.
   const syncNow = useCallback(async () => {
+    setRejectedPunches(rejectedForCurrentUser());
     if (queueCount() === 0) { setPendingSync(0); return; }
-    const { synced, failed, dropped } = await flushQueue(API_BASE);
+    const { synced, failed, rejected } = await flushQueue(API_BASE);
     setPendingSync(queueCount());
-    if (synced > 0 || dropped > 0) {
+    setRejectedPunches(rejectedForCurrentUser());
+    if (synced > 0 || rejected > 0) {
       const parts: string[] = [];
       if (synced > 0) parts.push(`Synced ${synced} offline punch${synced === 1 ? '' : 'es'}`);
-      if (dropped > 0) parts.push(`${dropped} offline punch${dropped === 1 ? '' : 'es'} removed (rejected by the server or queued by another account)`);
+      if (rejected > 0) parts.push(`${rejected} offline punch${rejected === 1 ? ' was' : 'es were'} refused by the server — see "Needs attention" below`);
       if (failed > 0) parts.push(`${failed} still pending`);
-      setFeedback({ severity: failed || dropped ? 'warning' : 'success', message: `${parts.join(' · ')}.` });
+      setFeedback({ severity: failed || rejected ? 'warning' : 'success', message: `${parts.join(' · ')}.` });
       if (synced > 0) await fetchEntries();
     }
   }, [fetchEntries]);
 
+  const handleDiscardRejected = (id: string) => {
+    discardRejected(id);
+    setRejectedPunches(rejectedForCurrentUser());
+  };
+
   // On load and whenever the connection returns, push anything queued offline.
   useEffect(() => {
     setPendingSync(queueCount());
+    setRejectedPunches(rejectedForCurrentUser());
     if (navigator.onLine) syncNow();
     const onOnline = () => syncNow();
     window.addEventListener('online', onOnline);
@@ -661,6 +702,48 @@ const DTRPage: React.FC<DTRPageProps> = ({ employeeId: propEmployeeId, employeeN
       {feedback && (
         <Alert severity={feedback.severity} onClose={() => setFeedback(null)} sx={{ mb: 1.5 }}>
           {feedback.message}
+        </Alert>
+      )}
+
+      {/* Offline punches the server refused. Nothing here is removed until the person discards it. */}
+      {rejectedPunches.length > 0 && (
+        <Alert severity="warning" sx={{ mb: 1.5, '& .MuiAlert-message': { width: '100%', minWidth: 0 } }}>
+          <Typography sx={{ fontWeight: 600, fontSize: '0.875rem' }}>
+            Needs attention — {rejectedPunches.length} offline punch{rejectedPunches.length === 1 ? '' : 'es'} not saved
+          </Typography>
+          <Typography variant="body2" sx={{ mb: 0.5 }}>
+            The server refused {rejectedPunches.length === 1 ? 'this punch' : 'these punches'} when the phone came back online.
+            Enter the day again if it is still needed, then discard the entry.
+          </Typography>
+          <Box sx={{ display: 'flex', flexDirection: 'column', gap: 0.75 }}>
+            {rejectedPunches.map((p) => (
+              <Box
+                key={p.id}
+                data-testid="rejected-punch"
+                sx={{ display: 'flex', alignItems: 'center', columnGap: 1, rowGap: 0.5, flexWrap: 'wrap', pt: 0.75, borderTop: '1px solid rgba(0,0,0,0.12)' }}
+              >
+                <Box sx={{ flex: '1 1 200px', minWidth: 0, overflowWrap: 'anywhere' }}>
+                  <Typography sx={{ fontWeight: 600, fontSize: '0.8125rem' }}>
+                    {describeRejectedDate(p.entryDate)}
+                    {employeeId && String(p.employeeId ?? '') !== '' && String(p.employeeId) !== employeeId ? ` · employee ${String(p.employeeId)}` : ''}
+                  </Typography>
+                  <Typography variant="body2" sx={{ fontSize: '0.8125rem' }}>{describeRejectedPunch(p.body)}</Typography>
+                  <Typography variant="body2" color="error" sx={{ fontSize: '0.8125rem' }}>
+                    Reason: {typeof p.reason === 'string' && p.reason ? p.reason : 'Refused by the server.'}
+                  </Typography>
+                </Box>
+                <Button
+                  size="small"
+                  color="inherit"
+                  variant="outlined"
+                  onClick={() => handleDiscardRejected(p.id)}
+                  sx={{ textTransform: 'none', flexShrink: 0 }}
+                >
+                  Discard
+                </Button>
+              </Box>
+            ))}
+          </Box>
         </Alert>
       )}
 

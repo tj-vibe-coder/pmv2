@@ -37,7 +37,7 @@ import WhiteboardItemDetail, { ProgressBar } from './WhiteboardItemDetail';
 import {
   WHITEBOARD_CATEGORIES, WHITEBOARD_LINK_GROUPS, WHITEBOARD_RECURRENCES, WHITEBOARD_WEEKDAYS, defaultRecurrenceDay,
   sortWhiteboardPending, whiteboardCategoryOf, whiteboardDueState, whiteboardFirstDueDate, whiteboardLinkHref,
-  whiteboardMonthDayLabel, whiteboardRecurrenceLabel, whiteboardTag,
+  whiteboardMonthDayLabel, whiteboardRecurrenceLabel, whiteboardTag, sanitizeWhiteboardItems, whiteboardDate,
 } from '../types/Whiteboard';
 import type { WhiteboardCategory, WhiteboardItem, WhiteboardKind, WhiteboardLink, WhiteboardRecurrence } from '../types/Whiteboard';
 
@@ -244,7 +244,7 @@ function RepeatFields({ dueDate, recurrence, day, onChange }: {
         <TextField
           select size="small" label="On" value={day ?? 1} onChange={(e) => onChange(recurrence, Number(e.target.value))}
           InputLabelProps={{ shrink: true }} sx={{ minWidth: 0, bgcolor: 'white' }}
-          helperText={firstDue ? `First due: ${format(new Date(`${firstDue}T00:00:00`), 'EEE, MMM d')}` : undefined}
+          helperText={formatDay(firstDue, 'EEE, MMM d') ? `First due: ${formatDay(firstDue, 'EEE, MMM d')}` : undefined}
         >
           {WHITEBOARD_WEEKDAYS.map((name, i) => <MenuItem key={name} value={i}>{name}</MenuItem>)}
         </TextField>
@@ -253,7 +253,7 @@ function RepeatFields({ dueDate, recurrence, day, onChange }: {
         <TextField
           select size="small" label="On day" value={day ?? 1} onChange={(e) => onChange(recurrence, Number(e.target.value))}
           InputLabelProps={{ shrink: true }} sx={{ minWidth: 0, bgcolor: 'white' }}
-          helperText={firstDue ? `First due: ${format(new Date(`${firstDue}T00:00:00`), 'EEE, MMM d')}` : undefined}
+          helperText={formatDay(firstDue, 'EEE, MMM d') ? `First due: ${formatDay(firstDue, 'EEE, MMM d')}` : undefined}
           SelectProps={{ MenuProps: { PaperProps: { sx: { maxHeight: 300 } } } }}
         >
           {Array.from({ length: 31 }, (_, i) => i + 1).map((n) => <MenuItem key={n} value={n}>{whiteboardMonthDayLabel(n)}</MenuItem>)}
@@ -290,19 +290,30 @@ function AddOptionsFields({ dueDate, recurrence, day, link, linkOptions, onDueDa
 
 type DueInfo = { label: string; color: 'error' | 'warning' | 'text.secondary' } | null;
 
+// date-fns `format` throws on an invalid date, and one throw while rendering
+// takes the whole board down for everyone. A stored value that is not a real
+// date simply shows nothing.
+function formatDay(value: unknown, pattern = 'MMM d'): string {
+  const d = whiteboardDate(value);
+  if (!d) return '';
+  try { return format(d, pattern); } catch { return ''; }
+}
+
 // Deadline urgency — null if it has no due date. Once done, the date is just
 // informational (no overdue/soon coloring).
 function dueInfo(item: WhiteboardItem): DueInfo {
   if (!item.dueDate) return null;
-  const due = new Date(`${item.dueDate}T00:00:00`);
-  if (item.done) return { label: `Due ${format(due, 'MMM d')}`, color: 'text.secondary' };
+  const due = whiteboardDate(item.dueDate);
+  if (!due) return null; // not a real date: show it as having no due date
+  const dueDay = formatDay(item.dueDate);
+  if (item.done) return { label: `Due ${dueDay}`, color: 'text.secondary' };
   const today = new Date();
   today.setHours(0, 0, 0, 0);
   const diffDays = Math.round((due.getTime() - today.getTime()) / 86400000);
-  const label = diffDays < 0 ? `Overdue · was due ${format(due, 'MMM d')}`
+  const label = diffDays < 0 ? `Overdue · was due ${dueDay}`
     : diffDays === 0 ? 'Due today'
     : diffDays === 1 ? 'Due tomorrow'
-    : `Due ${format(due, 'MMM d')}`;
+    : `Due ${dueDay}`;
   const color = diffDays < 0 ? 'error' : diffDays <= 1 ? 'warning' : 'text.secondary';
   return { label, color };
 }
@@ -369,7 +380,7 @@ function ItemRow({ item, canEdit, onToggleDone, onEdit, onDelete, onOpenLink, on
       <Checkbox size="small" checked={!!item.done} onChange={() => onToggleDone(item)} sx={{ p: isPhone ? 0.75 : 0, mt: isPhone ? -0.25 : 0.25, ml: isPhone ? -0.5 : 0 }} title={item.done ? 'Mark as pending' : 'Mark as done'} />
       <Box sx={{ flex: 1, minWidth: 0 }}>
         <Typography variant="body2" sx={{ whiteSpace: 'pre-wrap', textDecoration: item.done ? 'line-through' : undefined, color: item.done ? 'text.secondary' : 'text.primary' }}>
-          {item.text}
+          {typeof item.text === 'string' ? item.text : ''}
         </Typography>
         <Stack direction="row" spacing={0.75} alignItems="center" flexWrap="wrap" useFlexGap sx={{ mt: 0.25 }}>
           {kind && (
@@ -400,11 +411,11 @@ function ItemRow({ item, canEdit, onToggleDone, onEdit, onDelete, onOpenLink, on
               sx={{ height: 18, fontSize: 11, '& .MuiChip-label': { px: 0.5 } }} />
           )}
           <Typography variant="caption" color="text.disabled" title={item.createdByName}>
-            {whiteboardTag(item.createdByName)} · {format(new Date(item.createdAt), 'MMM d')}
+            {whiteboardTag(item.createdByName)}{formatDay(item.createdAt) ? ` · ${formatDay(item.createdAt)}` : ''}
           </Typography>
           {item.done && item.doneByName && (
             <Typography variant="caption" color="success.main" data-testid="wb-done-by" title={item.doneByName}>
-              ✓ {whiteboardTag(item.doneByName)}{item.doneAt ? ` · ${format(new Date(item.doneAt), 'MMM d')}` : ''}
+              ✓ {whiteboardTag(item.doneByName)}{formatDay(item.doneAt) ? ` · ${formatDay(item.doneAt)}` : ''}
             </Typography>
           )}
         </Stack>
@@ -414,7 +425,7 @@ function ItemRow({ item, canEdit, onToggleDone, onEdit, onDelete, onOpenLink, on
             variant="caption" color="text.secondary" noWrap onClick={() => setExpanded(true)} data-testid="wb-latest-note"
             sx={{ display: 'block', mt: 0.25, cursor: 'pointer' }} title={`${latestNote.byName}: ${latestNote.text}`}
           >
-            {whiteboardTag(latestNote.byName)}: {latestNote.text} · {format(new Date(latestNote.at), 'MMM d')}
+            {whiteboardTag(latestNote.byName)}: {latestNote.text}{formatDay(latestNote.at) ? ` · ${formatDay(latestNote.at)}` : ''}
           </Typography>
         )}
       </Box>
@@ -556,7 +567,10 @@ interface WhiteboardDialogProps {
 
 export default function WhiteboardDialog({ open, onClose }: WhiteboardDialogProps) {
   const { user } = useAuth();
-  const items = useWhiteboardStore((s) => s.items);
+  // Read defensively: whatever is in the store, an item with a bad value
+  // (non-text `text`, a due date that is not a date) must not crash the board.
+  const storedItems = useWhiteboardStore((s) => s.items);
+  const items = useMemo(() => sanitizeWhiteboardItems(storedItems), [storedItems]);
   const loading = useWhiteboardStore((s) => s.loading);
   const fetchItems = useWhiteboardStore((s) => s.fetchItems);
   const addItem = useWhiteboardStore((s) => s.addItem);
@@ -649,8 +663,9 @@ export default function WhiteboardDialog({ open, onClose }: WhiteboardDialogProp
   const toggleDone = async (item: WhiteboardItem) => {
     try {
       const res = await updateItem(item.id, { done: !item.done });
-      if (res && res.spawned?.dueDate) {
-        setNotice({ severity: 'info', message: `Done — the next one is due ${format(new Date(`${res.spawned.dueDate}T00:00:00`), 'MMM d')}.` });
+      const nextDue = res && res.spawned ? formatDay(res.spawned.dueDate) : '';
+      if (nextDue) {
+        setNotice({ severity: 'info', message: `Done — the next one is due ${nextDue}.` });
       }
     } catch {
       setError('Could not update that item.');

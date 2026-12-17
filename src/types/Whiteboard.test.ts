@@ -1,5 +1,6 @@
 import { defaultRecurrenceDay, sortWhiteboardPending, whiteboardDueState, whiteboardFirstDueDate, whiteboardLinkHref,
-  whiteboardMonthDayLabel, whiteboardRecurrenceLabel, whiteboardToday, whiteboardTag } from './Whiteboard';
+  whiteboardMonthDayLabel, whiteboardRecurrenceLabel, whiteboardToday, whiteboardTag,
+  sanitizeWhiteboardItem, sanitizeWhiteboardItems, validRecurrenceDay, whiteboardDate, whiteboardValidDueDate } from './Whiteboard';
 
 const TODAY = '2026-10-22';
 
@@ -105,5 +106,73 @@ describe('whiteboardTag', () => {
     expect(whiteboardTag('   ')).toBe('?');
     expect(whiteboardTag(undefined)).toBe('?');
     expect(whiteboardTag(null)).toBe('?');
+  });
+});
+
+describe('reading stored items defensively', () => {
+  const base = { id: 'a', kind: 'todo', visibility: 'general', text: 'Order trays', createdBy: 'u1', createdByName: 'RJ', createdAt: '2026-09-01T00:00:00.000Z', updatedAt: '2026-09-01T00:00:00.000Z' };
+
+  it('returns a clean item, and a clean list, untouched (same objects)', () => {
+    const clean = { ...base, dueDate: '2026-12-24', recurrence: 'weekly', recurrenceDay: 3, link: { type: 'project', id: 'p1', label: 'P-1' }, subtasks: [{ id: 's', text: 't', done: false, createdAt: 'x' }], progress: 40 };
+    expect(sanitizeWhiteboardItem(clean)).toBe(clean);
+    const list = [clean, base];
+    expect(sanitizeWhiteboardItems(list)).toBe(list);
+  });
+
+  it('turns text that is not text into an empty string', () => {
+    expect(sanitizeWhiteboardItem({ ...base, text: { a: 1 } })!.text).toBe('');
+    expect(sanitizeWhiteboardItem({ ...base, text: null })!.text).toBe('');
+    expect(sanitizeWhiteboardItem({ ...base, text: ['x'] })!.text).toBe('');
+    expect(sanitizeWhiteboardItem({ ...base, text: 7 })!.text).toBe('7');
+  });
+
+  it('treats a due date that is not a real date as no due date', () => {
+    ['not-a-date', '2026-13-45', '12/24/2026', '', 20261224, { seconds: 1 }, null].forEach((dueDate) => {
+      expect(sanitizeWhiteboardItem({ ...base, dueDate })!.dueDate).toBeUndefined();
+    });
+    expect(sanitizeWhiteboardItem({ ...base, dueDate: '2026-12-24' })!.dueDate).toBe('2026-12-24');
+    expect(whiteboardValidDueDate('2026-12-24')).toBe('2026-12-24');
+    expect(whiteboardValidDueDate('2026-12-24T10:00:00Z')).toBeUndefined();
+  });
+
+  it('drops what is not an item at all, and malformed parts of one', () => {
+    expect(sanitizeWhiteboardItems([null, 'x', 3, { text: 'no id' }, { ...base, id: '' }, base])).toEqual([base]);
+    expect(sanitizeWhiteboardItems(undefined)).toEqual([]);
+    expect(sanitizeWhiteboardItems({ items: [] })).toEqual([]);
+    const fixed = sanitizeWhiteboardItem({
+      ...base, createdAt: 5, createdByName: { x: 1 }, doneByName: 9, progress: 'half', recurrence: 'hourly', recurrenceDay: 2,
+      link: { type: 'nowhere', id: 'x', label: 'x' }, subtasks: 'none',
+      updates: [null, { id: 'n1', text: { a: 1 }, by: 'u', byName: 4, at: 'x', progress: 250 }],
+    })!;
+    expect(fixed).toMatchObject({ createdAt: '5', createdByName: '' });
+    expect(fixed.doneByName).toBeUndefined();
+    expect(fixed.progress).toBeUndefined();
+    expect(fixed.recurrence).toBeUndefined();
+    expect(fixed.recurrenceDay).toBeUndefined();
+    expect(fixed.link).toBeUndefined();
+    expect(fixed.subtasks).toBeUndefined();
+    expect(fixed.updates).toEqual([{ id: 'n1', text: '', by: 'u', byName: '4', at: 'x', progress: 100 }]);
+  });
+
+  it('whiteboardDate gives null instead of an invalid date', () => {
+    expect(whiteboardDate('nope')).toBeNull();
+    expect(whiteboardDate('')).toBeNull();
+    expect(whiteboardDate(undefined)).toBeNull();
+    expect(whiteboardDate({ seconds: 1 })).toBeNull();
+    expect(whiteboardDate('2026-12-24')!.getDate()).toBe(24);
+    expect(whiteboardDate('2026-10-20T03:00:00.000Z')!.toISOString()).toBe('2026-10-20T03:00:00.000Z');
+  });
+
+  it('a repeat day outside its range never hangs the first-due search', () => {
+    expect(sanitizeWhiteboardItem({ ...base, recurrence: 'weekly', recurrenceDay: 9 })!.recurrenceDay).toBeUndefined();
+    expect(sanitizeWhiteboardItem({ ...base, recurrence: 'monthly', recurrenceDay: 0 })!.recurrenceDay).toBe(0);
+    expect(validRecurrenceDay('weekly', 6)).toBe(true);
+    expect(validRecurrenceDay('weekly', 7)).toBe(false);
+    expect(validRecurrenceDay('weekly', 1.5)).toBe(false);
+    expect(validRecurrenceDay('monthly', 32)).toBe(false);
+    expect(whiteboardFirstDueDate('weekly', 9, '2026-12-17')).toBe('2026-12-17');
+    expect(whiteboardFirstDueDate('weekly', NaN, '2026-12-17')).toBe('2026-12-17');
+    expect(whiteboardFirstDueDate('weekly', 4, 'garbage')).toBe('garbage');
+    expect(whiteboardFirstDueDate('weekly', 5, '2026-12-17')).toBe('2026-12-18');
   });
 });

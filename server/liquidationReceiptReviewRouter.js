@@ -107,7 +107,9 @@ function createLiquidationReceiptReviewRouter({ db, requireActiveUser }) {
       const note = text(body.note, 2000); const returning = body.action === 'return';
       if (body.action !== 'submit' && !returning) fail('Invalid physical receipt action');
       // A recorded review stays until RJ withdraws it; a new handover can't quietly undo it.
-      if (!returning && before?.active) fail('These receipts are already reviewed; ask RJ to withdraw the review first', 409);
+      // Only a review of the form AS IT IS NOW counts: after an approved edit the
+      // old review no longer matches, and a new handover is what's needed.
+      if (!returning && before?.active && reviewStatus(liq, before) === 'reviewed') fail('These receipts are already reviewed; ask RJ to withdraw the review first', 409);
       if (returning && (!isRj(user) || !before?.physicalSubmission?.active || !note)) fail('RJ must provide a reason to return submitted receipts', 403);
       const submittedDate = returning ? before.physicalSubmission.submittedDate : date(body.submittedDate);
       const today = new Intl.DateTimeFormat('en-CA', { timeZone: 'Asia/Manila', year: 'numeric', month: '2-digit', day: '2-digit' }).format(new Date());
