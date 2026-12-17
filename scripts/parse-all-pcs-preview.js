@@ -3,16 +3,21 @@
  * one-line-per-file summary highlighting warnings.
  *
  * Usage:
- *   node scripts/parse-all-pcs-preview.js [root]
- *   (default root: ../IOCT Calcsheet/IO Proposal)
+ *   node scripts/parse-all-pcs-preview.js "<IO Proposal folder>"
+ *   (the folder is always needed; or set IOCT_PROPOSAL_ROOT instead)
  */
 
 const { execSync, spawnSync } = require('child_process');
 const fs = require('fs');
 const path = require('path');
 
-const root = process.argv[2] ||
-  '/Users/reuelrivera/Documents/Projects/IOCT Calcsheet/IO Proposal';
+const root = process.argv[2] || process.env.IOCT_PROPOSAL_ROOT || '';
+if (!root || !fs.existsSync(root)) {
+  console.error('IO Proposal folder not given or not found.');
+  console.error('Usage: node scripts/parse-all-pcs-preview.js "<path to IO Proposal>"');
+  console.error('   or: set IOCT_PROPOSAL_ROOT to that path.');
+  process.exit(1);
+}
 const SCRIPT = path.join(__dirname, 'parse-legacy-calcsheet.js');
 
 // Find every Calsheet/*.xlsx under PCS folders. Skip lock files and the literal template folder.

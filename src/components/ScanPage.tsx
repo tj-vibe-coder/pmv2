@@ -42,6 +42,12 @@ const storedToken = (): string => {
   try { return localStorage.getItem(TOKEN_KEY) || ''; } catch { return ''; }
 };
 
+// A normal (non-scanner) login is stored on this browser.
+const hasNormalLogin = (): boolean => {
+  const t = storedToken();
+  return !!t && !t.startsWith('scan_');
+};
+
 const displayName = (u: ScanUser | null | undefined): string => u?.full_name || u?.username || '';
 
 const storedUserName = (): string => {
@@ -67,6 +73,7 @@ const ScanPage: React.FC = () => {
   const [customerIssues, setCustomerIssues] = useState<string[]>([]);
   const [pendingSession, setPendingSession] = useState<PendingScanSession | null>(null);
   const [swapCancelled, setSwapCancelled] = useState(false);
+  const [cancelledWithLogin, setCancelledWithLogin] = useState(false);
 
   const [mode, setMode] = useState<ScanMode>('project');
   const [projects, setProjects] = useState<ScanProject[]>([]);
@@ -116,8 +123,8 @@ const ScanPage: React.FC = () => {
     setAuthed(true);
   }, []);
 
-  // The user agreed to swap their normal login for this scanner session:
-  // sign the old session out (as logout does) and store the scanner token.
+  // The user confirmed this scanner session. If a normal login was stored,
+  // sign it out (as logout does); then store the scanner token.
   const confirmSessionSwap = () => {
     if (!pendingSession) return;
     const oldToken = storedToken();
@@ -129,9 +136,10 @@ const ScanPage: React.FC = () => {
     setPendingSession(null);
   };
 
-  // Keep the existing login; the scanner token is simply dropped (the pairing
+  // Keep whatever was stored; the scanner token is simply dropped (the pairing
   // code was already used up, so a new QR is needed to try again).
   const cancelSessionSwap = () => {
+    setCancelledWithLogin(hasNormalLogin());
     setPendingSession(null);
     setPairingToken(null);
     setSwapCancelled(true);
@@ -155,15 +163,11 @@ const ScanPage: React.FC = () => {
           });
           const data = await res.json().catch(() => ({ ok: false }));
           if (res.ok && data.ok && typeof data.token === 'string' && data.token) {
-            const session: PendingScanSession = { token: data.token, user: data.user || null, context: data.context || null };
-            const existing = storedToken();
-            if (existing && !existing.startsWith('scan_')) {
-              // Someone is logged in normally on this browser. A crafted
-              // /scan?token= link must not silently replace their session.
-              setPendingSession(session);
-            } else {
-              startScanSession(session);
-            }
+            // Always ask first, naming the account the scanner session
+            // belongs to: a crafted /scan?token= link must never silently
+            // pair this phone to someone else's scanner session (nor replace
+            // a normal login or an earlier scanner session).
+            setPendingSession({ token: data.token, user: data.user || null, context: data.context || null });
           } else if (storedToken().startsWith('scan_')) {
             setAuthed(true);
           } else {
@@ -180,7 +184,7 @@ const ScanPage: React.FC = () => {
       setExchanging(false);
     };
     void run();
-  }, [startScanSession]);
+  }, []);
 
   useEffect(() => {
     if (!authed) return;
@@ -399,23 +403,31 @@ const ScanPage: React.FC = () => {
     return (<Shell><Box sx={{ display: 'flex', flexDirection: 'column', alignItems: 'center', justifyContent: 'center', minHeight: '60vh', gap: 2 }}><CircularProgress /><Typography variant="body2" color="text.secondary">Connecting…</Typography></Box></Shell>);
   }
   if (pendingSession) {
-    const scannerName = displayName(pendingSession.user) || 'another account';
-    const currentName = storedUserName();
+    const scannerName = displayName(pendingSession.user);
+    const replacingLogin = hasNormalLogin();
+    const currentName = replacingLogin ? storedUserName() : '';
     return (
       <Shell>
         <Dialog open fullWidth maxWidth="xs" aria-labelledby="scan-swap-title">
-          <DialogTitle id="scan-swap-title">Switch to the phone scanner?</DialogTitle>
+          <DialogTitle id="scan-swap-title">{replacingLogin ? 'Switch to the phone scanner?' : 'Start the phone scanner?'}</DialogTitle>
           <DialogContent>
-            <DialogContentText sx={{ mb: 1.5 }}>
-              This QR code signs this browser in as a receipt scanner for <strong>{scannerName}</strong>.
+            <DialogContentText sx={{ mb: 1.5, overflowWrap: 'anywhere' }}>
+              This QR code signs this phone in as a receipt scanner for{' '}
+              <strong>{scannerName || 'an account with no name'}</strong>. Receipts you scan will be saved under that account.
             </DialogContentText>
-            <DialogContentText>
-              You are currently signed in{currentName ? <> as <strong>{currentName}</strong></> : ''}. Continuing will sign
-              you out of that account on this browser. Only continue if you scanned this code yourself.
-            </DialogContentText>
+            {replacingLogin ? (
+              <DialogContentText sx={{ overflowWrap: 'anywhere' }}>
+                You are currently signed in{currentName ? <> as <strong>{currentName}</strong></> : ''}. Continuing will sign
+                you out of that account on this browser. Only continue if you scanned this code yourself.
+              </DialogContentText>
+            ) : (
+              <DialogContentText>
+                Only continue if this is your account and you scanned this code yourself from the desktop app.
+              </DialogContentText>
+            )}
           </DialogContent>
           <DialogActions sx={{ px: 3, pb: 2, gap: 1, flexWrap: 'wrap' }}>
-            <Button onClick={cancelSessionSwap} variant="outlined">Stay signed in</Button>
+            <Button onClick={cancelSessionSwap} variant="outlined">{replacingLogin ? 'Stay signed in' : 'Cancel'}</Button>
             <Button onClick={confirmSessionSwap} variant="contained" color="warning">Use scanner</Button>
           </DialogActions>
         </Dialog>
@@ -423,7 +435,18 @@ const ScanPage: React.FC = () => {
     );
   }
   if (swapCancelled) {
-    return (<Shell><Box sx={{ minHeight: '60vh', display: 'flex', flexDirection: 'column', alignItems: 'center', justifyContent: 'center', gap: 2 }}><Alert severity="info" sx={{ width: '100%' }}>Scanner not started — you are still signed in. Scan a new QR code from the desktop app to use the phone scanner.</Alert><Button variant="contained" href="/" fullWidth sx={{ maxWidth: 320 }}>Back to the app</Button></Box></Shell>);
+    return (
+      <Shell>
+        <Box sx={{ minHeight: '60vh', display: 'flex', flexDirection: 'column', alignItems: 'center', justifyContent: 'center', gap: 2 }}>
+          <Alert severity="info" sx={{ width: '100%' }}>
+            {cancelledWithLogin
+              ? 'Scanner not started — you are still signed in. Scan a new QR code from the desktop app to use the phone scanner.'
+              : 'Scanner not started. Scan a new QR code from the desktop app to use the phone scanner.'}
+          </Alert>
+          {cancelledWithLogin && <Button variant="contained" href="/" fullWidth sx={{ maxWidth: 320 }}>Back to the app</Button>}
+        </Box>
+      </Shell>
+    );
   }
   if (needsQr) {
     return (<Shell><Box sx={{ display: 'flex', alignItems: 'center', justifyContent: 'center', minHeight: '70vh', textAlign: 'center' }}><Typography variant="body1" color="text.secondary">Open this page by scanning the QR code in the desktop app (Expense Monitoring → Scan with phone).</Typography></Box></Shell>);

@@ -8,6 +8,7 @@ import {
   RotateRight as RotateRightIcon,
   Save as SaveIcon,
 } from '@mui/icons-material';
+import { safeHref } from '../utils/safeUrl';
 
 interface ReceiptViewerProps {
   title: React.ReactNode;
@@ -227,9 +228,9 @@ export default function ReceiptViewer({ title, url, webUrl, isPdf, onClose, head
           {saveError}
         </Box>
       )}
-      {webUrl && (
+      {safeHref(webUrl) && (
         <Box sx={{ px: 1.5, py: 1, borderTop: '1px solid #e2e8f0', textAlign: 'right' }}>
-          <Link href={webUrl} target="_blank" rel="noopener" sx={{ display: 'inline-flex', alignItems: 'center', gap: 0.5 }}>
+          <Link href={safeHref(webUrl)} target="_blank" rel="noopener noreferrer" sx={{ display: 'inline-flex', alignItems: 'center', gap: 0.5 }}>
             <OpenInNewIcon fontSize="inherit" /> Open in OneDrive
           </Link>
         </Box>

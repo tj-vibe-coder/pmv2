@@ -53,6 +53,7 @@ import ScopeLibraryDialog from './ScopeLibraryDialog';
 import LibraryAddIcon from '@mui/icons-material/LibraryAdd';
 import BookmarksIcon from '@mui/icons-material/Bookmarks';
 import { exportQuotationPdf, findSalesContact } from '../../utils/calcsheet/pdfExport';
+import { withCurrentUserContact } from '../../utils/calcsheet/currentUserContact';
 import { compactLayoutAvailability, type QuotationPdfLayout } from '../../utils/calcsheet/quotationPdfLayout';
 import { exportQuotationXlsx } from '../../utils/calcsheet/xlsxExport';
 import { findInternalLookingText } from '../../utils/calcsheet/internalText';
@@ -79,6 +80,7 @@ import ComponentTimingDialog, {
 } from './ComponentTimingDialog';
 import { hasInvalidPurchaseTiming } from './purchaseTiming';
 import { subheaderBefore } from '../../utils/calcsheet/subheaders';
+import { safeHref } from '../../utils/safeUrl';
 
 const id = () => nanoid(6);
 
@@ -183,13 +185,6 @@ export function HistoricalSourceChip({ source }: { source: HistoricalPriceSource
     </Tooltip>
   );
 }
-
-const normalizeName = (value: string | undefined | null) => (value || '').trim().toLowerCase();
-const firstLastKey = (value: string | undefined | null) => {
-  const parts = normalizeName(value).split(/\s+/).filter(Boolean);
-  if (parts.length === 0) return '';
-  return `${parts[0]} ${parts[parts.length - 1]}`;
-};
 
 // Number input that doesn't force a leading 0 — empty when value is 0, select-all on focus.
 // Keeps its own text buffer instead of deriving the display string from `value` on every
@@ -591,42 +586,11 @@ export default function QuotationEditor() {
   // Cover-letter annex upload (handlers further down, after the loading guard).
   const annexInputRef = useRef<HTMLInputElement | null>(null);
   const [annexUploading, setAnnexUploading] = useState(false);
-  const effectiveSalesContacts = useMemo<SalesContact[]>(() => {
-    const userName = (currentUser?.full_name?.trim() || currentUser?.username || currentUser?.email || '').trim();
-    const userPosition = (currentUser?.designation || '').trim();
-    if (!userName && !userPosition) return salesContacts;
-    const userEmail = (currentUser?.email || '').trim();
-    const userNameKey = normalizeName(userName);
-    const userFirstLast = firstLastKey(userName);
-    const currentUserContact: SalesContact = {
-      id: String(currentUser?.id || 'current-user'),
-      name: userName,
-      position: userPosition,
-      email: userEmail,
-      phone: (currentUser?.contact_number || '').trim(),
-    };
-    const merged = salesContacts.map((contact) => {
-      const contactNameKey = normalizeName(contact.name);
-      const contactFirstLast = firstLastKey(contact.name);
-      const isCurrentUser =
-        (!!userNameKey && contactNameKey === userNameKey) ||
-        (!!userFirstLast && contactFirstLast === userFirstLast) ||
-        (!!userEmail && normalizeName(contact.email) === normalizeName(userEmail));
-      return isCurrentUser
-        ? { ...contact, position: userPosition || contact.position, email: userEmail || contact.email }
-        : contact;
-    });
-    const alreadyListed = merged.some((contact) => {
-      const contactNameKey = normalizeName(contact.name);
-      const contactFirstLast = firstLastKey(contact.name);
-      return (
-        (!!userNameKey && contactNameKey === userNameKey) ||
-        (!!userFirstLast && contactFirstLast === userFirstLast) ||
-        (!!userEmail && normalizeName(contact.email) === normalizeName(userEmail))
-      );
-    });
-    return alreadyListed || !userName ? merged : [currentUserContact, ...merged];
-  }, [currentUser?.contact_number, currentUser?.designation, currentUser?.email, currentUser?.full_name, currentUser?.id, currentUser?.username, salesContacts]);
+  // Seed signing emails win over login emails (see withCurrentUserContact).
+  const effectiveSalesContacts = useMemo<SalesContact[]>(
+    () => withCurrentUserContact(salesContacts, currentUser),
+    [currentUser, salesContacts],
+  );
 
   if (!saved || !draft || !project || !totals) {
     return <Typography>Quotation not found. <Link to="/sales/calcsheet/projects">Back</Link></Typography>;
@@ -2105,8 +2069,8 @@ export default function QuotationEditor() {
                                   {a.fileName}{a.size ? ` · ${a.size < 1024 * 1024 ? `${Math.max(1, Math.round(a.size / 1024))} KB` : `${(a.size / 1024 / 1024).toFixed(1)} MB`}` : ''}
                                 </Typography>
                                 <Box sx={{ ml: 'auto', display: 'flex' }}>
-                                  {a.webUrl && (
-                                    <Tooltip title="Open in OneDrive"><IconButton size="small" component="a" href={a.webUrl} target="_blank" rel="noopener noreferrer" aria-label={`Open ${a.fileName} in OneDrive`}><OpenInNewIcon fontSize="small" /></IconButton></Tooltip>
+                                  {safeHref(a.webUrl) && (
+                                    <Tooltip title="Open in OneDrive"><IconButton size="small" component="a" href={safeHref(a.webUrl)} target="_blank" rel="noopener noreferrer" aria-label={`Open ${a.fileName} in OneDrive`}><OpenInNewIcon fontSize="small" /></IconButton></Tooltip>
                                   )}
                                   <Tooltip title="Move up"><span><IconButton size="small" aria-label="Move annex up" disabled={inputsLocked || i === 0} onClick={() => move(i, -1)}><ArrowUpwardIcon fontSize="small" /></IconButton></span></Tooltip>
                                   <Tooltip title="Move down"><span><IconButton size="small" aria-label="Move annex down" disabled={inputsLocked || i === annexes.length - 1} onClick={() => move(i, 1)}><ArrowDownwardIcon fontSize="small" /></IconButton></span></Tooltip>

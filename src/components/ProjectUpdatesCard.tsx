@@ -31,6 +31,7 @@ import {
   listProjectUpdates,
   postProjectUpdate,
 } from '../services/projectUpdatesService';
+import { safeHref } from '../utils/safeUrl';
 
 const NET_PACIFIC_COLORS = {
   primary: '#2c5aa0',
@@ -265,8 +266,8 @@ export default function ProjectUpdatesCard({
                       Next: {u.next_step || '—'}{u.next_date ? ` (by ${formatDate(u.next_date)})` : ''}
                     </Typography>
                   )}
-                  {u.link && (
-                    <Link href={u.link} target="_blank" rel="noopener noreferrer" variant="caption">
+                  {safeHref(u.link) && (
+                    <Link href={safeHref(u.link)} target="_blank" rel="noopener noreferrer" variant="caption">
                       Open link
                     </Link>
                   )}

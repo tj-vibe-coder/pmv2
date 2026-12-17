@@ -29,13 +29,30 @@ jobs:
   deploy:
     name: Build & Deploy
     runs-on: ubuntu-latest
+    # Production is deployed from main only. A manual run started on any other
+    # branch is skipped before a single step (or secret) is touched.
+    #
+    # This check lives in the workflow file, and a manual run uses the file
+    # from the branch it is started on — so it stops mistakes, not someone who
+    # edits the workflow on their own branch. The real lock is the
+    # `production` environment below: in GitHub → Settings → Environments,
+    # limit it to the `main` branch, add a required reviewer, and keep the
+    # deploy secrets as environment secrets (not repository secrets).
+    if: github.ref == 'refs/heads/main'
+    environment: production
 
     steps:
+      # Actions are pinned to a full commit SHA (a tag can be moved to other
+      # code; a SHA cannot). The comment is the release the SHA belongs to —
+      # update both together.
       - name: Checkout code
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          # Later steps never push or fetch, so don't leave the token in .git/config.
+          persist-credentials: false
 
       - name: Set up Node.js
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         with:
           node-version: '22'
           cache: 'npm'
@@ -58,30 +75,57 @@ jobs:
           REACT_APP_ONEDRIVE_PROPOSAL_ROOT: ${{ secrets.REACT_APP_ONEDRIVE_PROPOSAL_ROOT }}
           REACT_APP_ONEDRIVE_EXECUTION_ROOT: ${{ secrets.REACT_APP_ONEDRIVE_EXECUTION_ROOT }}
 
+      # Every secret reaches the shell as an environment variable and is used
+      # as "$NAME". Never write ${{ secrets.X }} inside a `run:` script: GitHub
+      # pastes the value into the script text before the shell reads it, so a
+      # quote or a `$(...)` in the value would run as a command. Nothing here
+      # prints a value (no echo, no `set -x`).
       - name: Write functions/.env
+        env:
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+          ONEDRIVE_CLIENT_ID: ${{ secrets.REACT_APP_ONEDRIVE_CLIENT_ID }}
+          ONEDRIVE_TENANT_ID: ${{ secrets.REACT_APP_ONEDRIVE_TENANT_ID }}
+          ONEDRIVE_CLIENT_SECRET: ${{ secrets.ONEDRIVE_CLIENT_SECRET }}
+          ONEDRIVE_DRIVE_OWNER: ${{ secrets.REACT_APP_ONEDRIVE_DRIVE_OWNER }}
         run: |
-          cat > functions/.env <<'EOF'
-          GEMINI_API_KEY=${{ secrets.GEMINI_API_KEY }}
-          GEMINI_MODEL=gemini-3.1-flash-lite
-          GEMINI_CHAT_MODEL=gemini-3.5-flash-lite
-          GEMINI_LIVE_MODEL=gemini-3.1-flash-live-preview
-          AI_ASSIST_ENABLED=true
-          AI_ASSIST_ALLOWED_USERS=RJR,TJC
-          AI_ASSIST_CHAT_PROVIDER=gemini
-          ONEDRIVE_CLIENT_ID=${{ secrets.REACT_APP_ONEDRIVE_CLIENT_ID }}
-          ONEDRIVE_TENANT_ID=${{ secrets.REACT_APP_ONEDRIVE_TENANT_ID }}
-          ONEDRIVE_CLIENT_SECRET=${{ secrets.ONEDRIVE_CLIENT_SECRET }}
-          ONEDRIVE_DRIVE_OWNER=${{ secrets.REACT_APP_ONEDRIVE_DRIVE_OWNER }}
-          ONEDRIVE_OVERHEAD_ROOT=02 Overhead/Receipts
-          ONEDRIVE_INBOX_ROOT=02 Overhead/_Inbox
-          EOF
+          set -euo pipefail
+          # Fail here, naming only the variable, rather than deploy the API
+          # with a blank key (e.g. a secret not yet copied to the environment).
+          missing=0
+          for name in GEMINI_API_KEY ONEDRIVE_CLIENT_SECRET; do
+            if [ -z "${!name}" ]; then
+              echo "::error::Secret $name is empty or not available to this run."
+              missing=1
+            fi
+          done
+          [ "$missing" -eq 0 ] || exit 1
+          {
+            printf 'GEMINI_API_KEY=%s\n' "$GEMINI_API_KEY"
+            printf '%s\n' \
+              'GEMINI_MODEL=gemini-3.1-flash-lite' \
+              'GEMINI_CHAT_MODEL=gemini-3.5-flash-lite' \
+              'GEMINI_LIVE_MODEL=gemini-3.1-flash-live-preview' \
+              'AI_ASSIST_ENABLED=true' \
+              'AI_ASSIST_ALLOWED_USERS=RJR,TJC' \
+              'AI_ASSIST_CHAT_PROVIDER=gemini'
+            printf 'ONEDRIVE_CLIENT_ID=%s\n' "$ONEDRIVE_CLIENT_ID"
+            printf 'ONEDRIVE_TENANT_ID=%s\n' "$ONEDRIVE_TENANT_ID"
+            printf 'ONEDRIVE_CLIENT_SECRET=%s\n' "$ONEDRIVE_CLIENT_SECRET"
+            printf 'ONEDRIVE_DRIVE_OWNER=%s\n' "$ONEDRIVE_DRIVE_OWNER"
+            printf '%s\n' \
+              'ONEDRIVE_OVERHEAD_ROOT=02 Overhead/Receipts' \
+              'ONEDRIVE_INBOX_ROOT=02 Overhead/_Inbox'
+          } > functions/.env
 
-      # Passed through an env var (not pasted into the script), so quotes in the
-      # key can't break or inject into the shell command.
       - name: Write Firebase service account key
         env:
           FIREBASE_SA: ${{ secrets.FIREBASE_SERVICE_ACCOUNT }}
         run: |
+          set -euo pipefail
+          if [ -z "$FIREBASE_SA" ]; then
+            echo "::error::Secret FIREBASE_SERVICE_ACCOUNT is empty or not available to this run."
+            exit 1
+          fi
           umask 077
           printf '%s' "$FIREBASE_SA" > "$RUNNER_TEMP/firebase-sa.json"
 
@@ -103,6 +147,7 @@ jobs:
         env:
           GOOGLE_APPLICATION_CREDENTIALS: ${{ runner.temp }}/firebase-sa.json
 
+      # Runs even when an earlier step failed or the run was cancelled.
       - name: Remove credentials
         if: always()
         run: rm -f "$RUNNER_TEMP/firebase-sa.json" functions/.env

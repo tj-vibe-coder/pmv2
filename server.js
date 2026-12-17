@@ -19,7 +19,7 @@ const { createBlsRouter } = require('./server/bls/blsRouter');
 const { createApiAccessGate, PUBLIC_ROUTES, routeMatches, normalizeApiPath } = require('./server/apiAccess');
 const { createUnsafeUrlGuard, stripDottedKeys } = require('./server/requestSafety');
 const agentAccess = require('./server/agentAccess');
-const { hashPassword, verifyPassword } = require('./server/passwords');
+const { hashPassword, verifyPassword, isHashed } = require('./server/passwords');
 const { createLoginThrottle, clientAddress, retryMinutes } = require('./server/loginThrottle');
 const { createChangePasswordHandler } = require('./server/changePassword');
 
@@ -61,8 +61,18 @@ const largeJson = express.json({ limit: '50mb' });
 const smallForm = express.urlencoded({ extended: true, limit: '64kb' });
 const largeForm = express.urlencoded({ extended: true, limit: '50mb' });
 const isPublicApiRequest = (req) => routeMatches(PUBLIC_ROUTES, req.method, normalizeApiPath(req.path));
-app.use((req, res, next) => (isPublicApiRequest(req) ? smallJson : largeJson)(req, res, next));
-app.use((req, res, next) => (isPublicApiRequest(req) ? smallForm : largeForm)(req, res, next));
+// Only /api requests have bodies worth reading (the gate above has already
+// vetted those); anything else is never parsed, so a large anonymous POST to
+// some other path costs nothing. (On Cloud Functions the platform itself reads
+// the request body first, up to its own ~32 MB limit — that part can't be
+// changed from here.)
+const isApiPath = (req) => /^\/api(\/|$)/i.test(req.path);
+const pickParser = (small, large) => (req, res, next) => {
+  if (!isApiPath(req)) return next();
+  return (isPublicApiRequest(req) ? small : large)(req, res, next);
+};
+app.use(pickParser(smallJson, largeJson));
+app.use(pickParser(smallForm, largeForm));
 // Links stored in any record must be http(s) (see server/requestSafety.js).
 app.use(createUnsafeUrlGuard());
 
@@ -85,10 +95,19 @@ const loginThrottle = createLoginThrottle({
   db,
   policies: {
     login: { max: 5, windowMs: 15 * 60 * 1000, lockMs: 15 * 60 * 1000 },
+    // A browser that has signed in to this account before (see knownLoginDevice).
+    'login-device': { max: 5, windowMs: 15 * 60 * 1000, lockMs: 15 * 60 * 1000 },
     'login-ip': { max: 30, windowMs: 15 * 60 * 1000, lockMs: 15 * 60 * 1000 },
     // max counts the attempt that gets refused, so these allow 5 per hour.
     register: { max: 6, windowMs: 60 * 60 * 1000, lockMs: 60 * 60 * 1000 },
     forgot: { max: 6, windowMs: 60 * 60 * 1000, lockMs: 60 * 60 * 1000 },
+    // Company-wide backstops, keyed on 'all': they hold even when the address
+    // is spoofed (see clientAddress / CLIENT_IP_HOPS). A real team of five never
+    // comes near them; hitting one only delays sign-ups / reset requests.
+    'register-all': { max: 30, windowMs: 60 * 60 * 1000, lockMs: 30 * 60 * 1000 },
+    'forgot-all': { max: 30, windowMs: 60 * 60 * 1000, lockMs: 30 * 60 * 1000 },
+    // Project numbers taken from the shared counter, per signed-in user.
+    counter: { max: 60, windowMs: 60 * 60 * 1000, lockMs: 15 * 60 * 1000 },
     // Paid Gemini calls (receipt parse / crop detect), per signed-in user.
     'ai-receipt': { max: 300, windowMs: 60 * 60 * 1000, lockMs: 30 * 60 * 1000 },
   },
@@ -184,6 +203,13 @@ async function revokeUserSessions(userId, keepToken) {
       await batch.commit();
     }
   }
+  // A phone-pairing code not yet used would still mint a scanner session.
+  try {
+    const pairings = await db.collection('qr_pairings').where('userId', '==', String(userId)).get();
+    await Promise.all(pairings.docs.map((d) => d.ref.delete()));
+  } catch (e) {
+    console.error('Could not clear phone pairings:', e.message);
+  }
 }
 
 function bearerToken(req) {
@@ -214,7 +240,10 @@ async function lookupCurrentUser(req) {
       if (!sess || Date.now() > sess.expiresAt) return null;
       const su = await db.collection('users').doc(sess.userId).get();
       if (!su.exists) return null;
-      return { id: su.id, ...su.data(), scannerScope: true };
+      // The document's own id always wins over a stored `id` field.
+      const scanner = { ...su.data(), id: su.id, scannerScope: true };
+      delete scanner.agentScope; // set only by lookupAgentKey, never from a stored field
+      return scanner;
     }
     const sessSnap = await db.collection('auth_sessions').doc(sessionDocId(token)).get();
     if (!sessSnap.exists) return null;
@@ -222,7 +251,11 @@ async function lookupCurrentUser(req) {
     if (!sess || Date.now() > sess.expiresAt || (sess.v || 1) < AUTH_SESSION_VERSION) return null;
     const userDoc = await db.collection('users').doc(sess.userId).get();
     if (!userDoc.exists) return null;
-    return { id: userDoc.id, ...userDoc.data() };
+    // The document's own id always wins over a stored `id` field, and the
+    // scope flags are set only by the token type, never from stored fields.
+    const found = { ...userDoc.data(), id: userDoc.id };
+    delete found.agentScope; delete found.scannerScope;
+    return found;
   } catch (e) {
     return null;
   }
@@ -294,6 +327,16 @@ async function relabelLiquidationReceipts(receipts, provisionalNo, formNo) {
   }
 }
 
+// The folder key a browser sends with a submit is only a preview. If it is the
+// real number of another submitted liquidation, moving "its" receipts would
+// move that form's files — so the move is skipped for such a key.
+async function isOtherLiquidationFormNo(provisionalNo, ownId) {
+  const no = String(provisionalNo || '').trim();
+  if (!no) return false;
+  const snap = await db.collection('liquidations').where('form_no', '==', no).limit(2).get();
+  return snap.docs.some((d) => d.id !== ownId && (d.data() || {}).status === 'submitted');
+}
+
 function isActiveUser(user) {
   if (!user) return false;
   return user.role === 'superadmin' || user.approved === 1 || user.approved === true;
@@ -360,8 +403,11 @@ async function resolveCorporateDriveId(token) {
     throw new Error(text);
   }
   const body = await resp.json();
+  // Remember the drive's own web host: a stored shortcut may only point there.
+  try { if (body.webUrl) corporateDriveHost = new URL(body.webUrl).hostname.toLowerCase(); } catch (_) { /* keep the last known host */ }
   return body.id;
 }
+let corporateDriveHost = '';
 
 // ========== AUTH ROUTES ==========
 
@@ -381,23 +427,60 @@ function userResponse(id, user) {
   };
 }
 
+let dummyHashPromise = null;
+const dummyPasswordHash = () => {
+  if (!dummyHashPromise) {
+    dummyHashPromise = hashPassword(crypto.randomBytes(16).toString('hex'));
+    // A failed hash must not be remembered, or every unknown username would error from then on.
+    dummyHashPromise.catch(() => { dummyHashPromise = null; });
+  }
+  return dummyHashPromise;
+};
+
+// Five wrong passwords lock an account for 15 minutes, which also lets anyone
+// who knows a username keep its owner out. So a browser that has signed in to
+// the account before gets a token and its own attempt budget: guesses made
+// elsewhere lock everyone except the devices the owner actually uses. The
+// token is not a credential — it only picks which budget an attempt uses.
+const loginDeviceId = (token) => crypto.createHash('sha256').update(String(token)).digest('hex');
+async function knownLoginDevice(token, username) {
+  if (typeof token !== 'string' || !/^[a-f0-9]{48}$/.test(token)) return null;
+  const id = loginDeviceId(token);
+  const snap = await db.collection('login_devices').doc(id).get();
+  return snap.exists && String((snap.data() || {}).username || '') === String(username).trim().toLowerCase() ? id : null;
+}
+
 app.post('/api/auth/login', async (req, res) => {
   const { username, password } = req.body || {};
   if (!username || !password) return res.json({ success: false, error: 'Username and password are required' });
+  if (typeof username !== 'string' || typeof password !== 'string' || username.length > 200 || password.length > 1000) {
+    return res.json({ success: false, error: 'Invalid credentials' });
+  }
   const address = clientAddress(req);
   try {
-    // Locked accounts/addresses don't get a password check at all.
+    const deviceId = await knownLoginDevice(req.body.device_token, username);
+    const userBudget = deviceId ? ['login-device', deviceId] : ['login', username];
+    // Every attempt is counted BEFORE the password is checked, in a transaction
+    // (loginThrottle.reserve), so a burst of parallel requests gets at most the
+    // allowed number of guesses. Locked accounts/addresses get no check at all.
     const [byUser, byAddress] = await Promise.all([
-      loginThrottle.check('login', username),
-      loginThrottle.check('login-ip', address),
+      loginThrottle.reserve(userBudget[0], userBudget[1]),
+      loginThrottle.reserve('login-ip', address),
     ]);
-    const lock = byUser.locked ? byUser : byAddress.locked ? byAddress : null;
-    if (lock) return res.status(429).json({ success: false, error: tooManyAttempts(lock.retryAfterMs) });
+    const refused = !byUser.allowed ? byUser : !byAddress.allowed ? byAddress : null;
+    if (refused) return res.status(429).json({ success: false, error: tooManyAttempts(refused.retryAfterMs) });
 
     const snap = await db.collection('users').where('username', '==', String(username)).get();
+    // An unknown username still costs one password hash, so response time
+    // doesn't reveal which usernames exist.
+    if (snap.empty) await verifyPassword(String(password), await dummyPasswordHash());
     const checked = await Promise.all(snap.docs.map(async (doc) => {
       const data = doc.data();
-      return { doc, data, ...(await verifyPassword(String(password), data.password_hash)) };
+      const result = await verifyPassword(String(password), data.password_hash);
+      // An old-format record is compared without the slow hash: spend the same
+      // time on a miss, so the reply's speed doesn't single those accounts out.
+      if (!result.ok && !isHashed(data.password_hash)) await verifyPassword(String(password), await dummyPasswordHash());
+      return { doc, data, ...result };
     }));
     const candidates = checked
       .filter((entry) => entry.ok)
@@ -410,10 +493,9 @@ app.post('/api/auth/login', async (req, res) => {
         return bUpdated - aUpdated;
       });
     if (candidates.length === 0) {
-      // Unknown username and wrong password count the same, so the reply can't
-      // be used to tell which usernames exist.
-      const [u, a] = await Promise.all([loginThrottle.hit('login', username), loginThrottle.hit('login-ip', address)]);
-      const hitLock = u.locked ? u : a.locked ? a : null;
+      // Unknown username and wrong password count the same (already counted
+      // above), so the reply can't be used to tell which usernames exist.
+      const hitLock = byUser.locked ? byUser : byAddress.locked ? byAddress : null;
       if (hitLock) return res.status(429).json({ success: false, error: tooManyAttempts(hitLock.retryAfterMs) });
       return res.json({ success: false, error: 'Invalid credentials' });
     }
@@ -430,9 +512,18 @@ app.post('/api/auth/login', async (req, res) => {
         console.error(`Password hash upgrade failed for ${user.username}:`, e.message);
       }
     }
-    await Promise.all([loginThrottle.clear('login', username), loginThrottle.clear('login-ip', address)]);
+    // Only this account's (or device's) count is cleared: the address budget
+    // stays, so one valid login can't be used to reset it for guessing others.
+    await loginThrottle.clear(userBudget[0], userBudget[1]);
     const token = await mintAuthSession(userDoc.id, user.username);
-    res.json({ success: true, user: userResponse(userDoc.id, user), token });
+    let deviceToken;
+    if (!deviceId) {
+      deviceToken = crypto.randomBytes(24).toString('hex');
+      await db.collection('login_devices').doc(loginDeviceId(deviceToken))
+        .set({ username: String(user.username || username).trim().toLowerCase(), user_id: userDoc.id, created_at: Date.now() })
+        .catch(() => { deviceToken = undefined; });
+    }
+    res.json({ success: true, user: userResponse(userDoc.id, user), token, ...(deviceToken ? { device_token: deviceToken } : {}) });
   } catch (err) {
     console.error('Database error during login:', err);
     res.json({ success: false, error: 'Database error' });
@@ -443,12 +534,12 @@ app.post('/api/auth/logout', async (req, res) => {
   const authHeader = req.headers.authorization;
   if (authHeader && authHeader.startsWith('Bearer ')) {
     const token = authHeader.substring(7);
-    // Best-effort revocation: not scanner-scoped (those expire on their own
-    // short TTL), never let a delete failure block the client from logging
-    // out locally.
-    if (!token.startsWith('scan_')) {
+    // Best-effort revocation of the login or phone-scanner session; never let
+    // a delete failure block the client from logging out locally. (Agent keys
+    // are revoked from their own page.)
+    if (!agentAccess.isAgentKey(token)) {
       try {
-        await db.collection('auth_sessions').doc(sessionDocId(token)).delete();
+        await db.collection(token.startsWith('scan_') ? 'scanner_sessions' : 'auth_sessions').doc(sessionDocId(token)).delete();
       } catch (e) {
         console.error('Error revoking session on logout:', e.message);
       }
@@ -491,8 +582,10 @@ app.post('/api/auth/register', async (req, res) => {
   if (!emailRegex.test(email)) return res.json({ success: false, error: 'Please enter a valid email address' });
   if (!['user', 'viewer'].includes(role)) return res.json({ success: false, error: 'Invalid role specified' });
   try {
-    const budget = await loginThrottle.hit('register', clientAddress(req));
-    if (budget.locked) return res.status(429).json({ success: false, error: tooManyAttempts(budget.retryAfterMs) });
+    for (const [kind, key] of [['register', clientAddress(req)], ['register-all', 'all']]) {
+      const budget = await loginThrottle.hit(kind, key);
+      if (budget.locked) return res.status(429).json({ success: false, error: tooManyAttempts(budget.retryAfterMs) });
+    }
     if (await findUserConflict({ username, email })) return res.json({ success: false, error: 'Username or email already exists' });
     const passwordHash = await hashPassword(String(password));
     const createdAt = Math.floor(Date.now() / 1000);
@@ -520,8 +613,10 @@ app.post('/api/auth/forgot-password', async (req, res) => {
   const generic = { success: true, message: 'If that account exists, an administrator has been notified to reset your password.' };
   if (!identifier) return res.status(400).json({ success: false, error: 'Enter your username or email.' });
   try {
-    const budget = await loginThrottle.hit('forgot', clientAddress(req));
-    if (budget.locked) return res.status(429).json({ success: false, error: tooManyAttempts(budget.retryAfterMs) });
+    for (const [kind, key] of [['forgot', clientAddress(req)], ['forgot-all', 'all']]) {
+      const budget = await loginThrottle.hit(kind, key);
+      if (budget.locked) return res.status(429).json({ success: false, error: tooManyAttempts(budget.retryAfterMs) });
+    }
     let snap = await db.collection('users').where('username', '==', identifier).limit(1).get();
     if (snap.empty) snap = await db.collection('users').where('email', '==', identifier).limit(1).get();
     if (snap.empty) return res.json(generic); // unknown account — say nothing
@@ -632,7 +727,10 @@ usersRouter.get('/staff-contacts', async (req, res) => {
           contact_number: d.contact_number || '',
         };
       })
-      .filter((u) => u.full_name);
+      .filter((u) => u.full_name)
+      // The outside bookkeeper and viewer accounts get names and titles, not
+      // staff phone numbers and emails.
+      .map((c) => (['tax_filer', 'viewer'].includes(user.role) ? { ...c, email: '', contact_number: '' } : c));
     res.json({ success: true, contacts });
   } catch (err) {
     console.error('Error fetching staff contacts:', err);
@@ -725,6 +823,9 @@ usersRouter.patch('/:id', async (req, res) => {
   }
   if (password !== undefined && String(password).length > 0) {
     const nextPassword = String(password);
+    // Your own password is changed where the current one is asked for, so a
+    // session left open (or stolen) can't quietly take the account over.
+    if (String(targetId) === String(user.id)) return res.status(400).json({ success: false, error: 'Use Change Password to change your own password' });
     if (nextPassword.length < MIN_PASSWORD_LENGTH) return res.status(400).json({ success: false, error: PASSWORD_TOO_SHORT });
     updates.password_hash = await hashPassword(nextPassword);
   }
@@ -947,6 +1048,14 @@ app.post('/api/projects', async (req, res) => {
 
 // Admin/superadmin only (bulk import and bulk delete replace or wipe the whole
 // project list; staff edit projects one at a time).
+const isAdminRole = (user) => !!user && (user.role === 'superadmin' || user.role === 'admin');
+
+// Calcsheet project fields only the server sets: the award lock (/award,
+// /unaward) and the Project List link (sync-main / link-existing). A forged
+// `awarded` or `mainProjectId` would push a made-up price into a real project.
+const CALCSHEET_SERVER_FIELDS = ['awarded', 'createdBy', 'createdByName'];
+const isMainProjectField = (key) => /^mainProject/.test(key);
+
 async function requireAdminUser(req, res) {
   const user = await requireActiveUser(req, res);
   if (!user) return null;
@@ -1011,10 +1120,39 @@ app.post('/api/projects/bulk', async (req, res) => {
   }
 });
 
+// What a non-admin may change on a Project List record. The link to its
+// Calcsheet project is set only by the link/sync routes. Staff without the
+// "Project Monitoring" tick never see the project pages; the report tabs they
+// do use save just the project's OneDrive folder and its site progress.
+const PROJECT_LINK_FIELDS = ['calcsheet_project_id', 'calcsheet_code', 'source_module'];
+const PROJECT_FIELDS_FOR_ANY_STAFF = ['executionFolderId', 'executionFolderUrl', 'actual_site_progress_percent'];
+function projectUpdateForUser(user, body) {
+  const data = stripDottedKeys({ ...(body || {}) });
+  delete data.id;
+  if (isAdminRole(user)) return { data };
+  for (const key of PROJECT_LINK_FIELDS) delete data[key];
+  if (!user.project_monitoring) {
+    for (const key of Object.keys(data)) if (!PROJECT_FIELDS_FOR_ANY_STAFF.includes(key)) delete data[key];
+    if (!Object.keys(data).length) return { error: 'Editing a project needs Project Monitoring access; ask a superadmin.' };
+  }
+  if (data.executionFolderId !== undefined && data.executionFolderId !== null && !/^[A-Za-z0-9!_-]{1,200}$/.test(String(data.executionFolderId))) {
+    return { error: 'Invalid folder id' };
+  }
+  if (data.executionFolderUrl && !/^https:\/\//i.test(String(data.executionFolderUrl))) return { error: 'Invalid folder link' };
+  if (data.actual_site_progress_percent !== undefined) {
+    const pct = Number(data.actual_site_progress_percent);
+    if (!Number.isFinite(pct) || pct < 0 || pct > 100) return { error: 'Progress must be between 0 and 100' };
+  }
+  return { data };
+}
+
 app.put('/api/projects/:id', async (req, res) => {
   const { id } = req.params;
-  const projectData = stripDottedKeys({ ...req.body });
-  delete projectData.id;
+  const user = await getCurrentUser(req);
+  if (!user) return res.status(401).json({ error: 'Unauthorized' });
+  const allowed = projectUpdateForUser(user, req.body);
+  if (allowed.error) return res.status(403).json({ error: allowed.error });
+  const projectData = allowed.data;
   try {
     if (projectData.client_id) {
       const clientDoc = await db.collection('clients').doc(String(projectData.client_id)).get();
@@ -1178,7 +1316,10 @@ app.post('/api/whiteboard', async (req, res) => {
     if (!['public', 'private', 'general'].includes(visibility)) return res.status(400).json({ error: 'Invalid visibility' });
     const category = (req.body || {}).category || 'general';
     if (!WHITEBOARD_CATEGORIES.includes(category)) return res.status(400).json({ error: 'Invalid category' });
-    if (!text || !String(text).trim()) return res.status(400).json({ error: 'Text is required' });
+    if (typeof text !== 'string' || !text.trim() || text.length > 5000) return res.status(400).json({ error: 'Text is required (5,000 characters at most)' });
+    if (dueDate !== undefined && dueDate !== null && dueDate !== '' && !(typeof dueDate === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(dueDate))) {
+      return res.status(400).json({ error: 'Due date must be YYYY-MM-DD' });
+    }
     // A repeating to-do needs a due date to repeat from — default to today (Philippine time).
     if (recurrence && (kind !== 'todo' || !WHITEBOARD_RECURRENCES.includes(recurrence))) return res.status(400).json({ error: 'Invalid recurrence' });
     // Specific day of a repeat: a weekday (weekly) or a day of the month / last day (monthly).
@@ -1240,6 +1381,15 @@ app.put('/api/whiteboard/:id', async (req, res) => {
       : { ...req.body };
     // Who-did-it / bookkeeping fields are server-only — never taken from the client.
     for (const f of SERVER_ONLY_FIELDS) delete patch[f];
+    for (const key of Object.keys(patch)) if (key.includes('.') || key.includes('/')) delete patch[key];
+    // One item with a non-text body or a made-up date breaks the board for
+    // everyone who opens it, so both are checked like a new post.
+    if ('text' in patch && (typeof patch.text !== 'string' || !patch.text.trim() || patch.text.length > 5000)) {
+      return res.status(400).json({ error: 'Text is required (5,000 characters at most)' });
+    }
+    if ('dueDate' in patch && patch.dueDate !== null && patch.dueDate !== '' && !(typeof patch.dueDate === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(patch.dueDate))) {
+      return res.status(400).json({ error: 'Due date must be YYYY-MM-DD' });
+    }
     if ('category' in patch && !WHITEBOARD_CATEGORIES.includes(patch.category)) return res.status(400).json({ error: 'Invalid category' });
     let defaultedDueDate = null;
     if ('recurrence' in patch || 'recurrenceDay' in patch) {
@@ -1758,12 +1908,23 @@ async function syncExpenseFundingInvestment(id, collection, doc) {
 // sync's dedup). Mutates the body; resolves to an error message or null.
 const STAFF_EXPENSE_SOURCE_TYPES = new Set(['manual', 'receipt_scan', 'liquidation_sync']);
 async function vetExpenseWriteForStaff(user, body) {
-  if (user.role === 'superadmin' || user.role === 'admin') return null;
   const items = Array.isArray(body && body.expenses) ? body.expenses : [body];
+  // Every role: an amount must be a real number. Non-admins: above zero (admins
+  // may record a credit or correction).
+  for (const e of items) {
+    if (!e || typeof e !== 'object' || e.amount === undefined) continue;
+    const n = Number(e.amount);
+    if (!Number.isFinite(n) || Math.abs(n) > 1e12) return 'Amount must be a number';
+    if (n <= 0 && !isAdminRole(user)) return 'Amount must be above zero';
+  }
+  if (user.role === 'superadmin' || user.role === 'admin') return null;
+  const isBatch = Array.isArray(body && body.expenses);
   const liquidations = new Map();
   for (const e of items) {
     if (!e || typeof e !== 'object') continue;
     delete e.createdAt;
+    // Marking a cost as an owner's capital creates an investment record: admins only.
+    if (isEquityFunding(normalizeFundingSource(e.fundingSource))) return 'Only an admin can record an expense as an owner\'s capital';
     if (e.fundingSource && typeof e.fundingSource === 'object') delete e.fundingSource.linkedInvestmentId;
     const type = e.sourceType || 'manual';
     if (!STAFF_EXPENSE_SOURCE_TYPES.has(type)) return 'Only an admin can record synced expenses';
@@ -1779,9 +1940,77 @@ async function vetExpenseWriteForStaff(user, body) {
     }
     const liq = liquidations.get(liqId);
     if (!liq || liq.user_id !== user.id) return 'That liquidation is not yours';
+    if (liq.status !== 'submitted') return 'Only a submitted liquidation can be synced to expenses';
     const row = parseLiqRows(liq.rows_json).find((r) => r && String(r.id) === String(e.sourceLiquidationRowId));
     if (!row || Math.abs((Number(row.amount) || 0) - (Number(e.amount) || 0)) > 0.005) {
       return 'A liquidation expense must match a row of that liquidation';
+    }
+    // The row names its project; the expense can't be filed under another one.
+    const rowProject = row.projectId != null && row.projectId !== '' ? String(row.projectId) : '';
+    if (rowProject && e.projectId != null && e.projectId !== '' && String(e.projectId) !== rowProject) {
+      return 'A liquidation expense must go to the project on its row';
+    }
+    // One expense row per liquidation row, in either ledger. A batch ("Sync
+    // from Liquidation") skips rows already recorded instead of failing — the
+    // route does that itself — so this refusal is for a single POST only.
+    if (isBatch) continue;
+    for (const collection of ['project_expenses', 'overhead_expenses']) {
+      const already = await db.collection(collection).where('sourceLiquidationId', '==', liqId).get();
+      if (already.docs.some((d) => String(d.data().sourceLiquidationRowId) === String(e.sourceLiquidationRowId))) {
+        return 'That liquidation row is already recorded as an expense';
+      }
+    }
+  }
+  return null;
+}
+
+// Reports, certificates and attachments are changed or removed by whoever
+// filed them, or an admin. Records made before the owner was stored have none:
+// regular staff (not viewers) can still manage those, as they always could.
+function canManageFiledRecord(user, ownerId) {
+  if (isAdminRole(user)) return true;
+  if (ownerId === undefined || ownerId === null || ownerId === '') return user.role === 'user';
+  return String(ownerId) === String(user.id);
+}
+// When a record was filed: now, unless the browser is re-saving an older record
+// (reports moved over from browser storage keep their real date). Never the future.
+function filedAt(sent) {
+  const now = new Date();
+  if (typeof sent !== 'string' || !/^\d{4}-\d{2}-\d{2}T/.test(sent)) return now.toISOString();
+  const at = new Date(sent);
+  return Number.isNaN(at.getTime()) || at > now ? now.toISOString() : at.toISOString();
+}
+
+// A row copied in from a liquidation or a PO, as opposed to one typed or scanned.
+const isSyncedExpense = (e) => !!(e && e.sourceType && !['manual', 'receipt_scan'].includes(e.sourceType));
+
+// Edits to an existing expense row. Returns { status, error } or null.
+function expensePatchProblem(user, existing, body) {
+  if (body.amount !== undefined) {
+    const n = Number(body.amount);
+    if (!Number.isFinite(n) || Math.abs(n) > 1e12) return { status: 400, error: 'Amount must be a number' };
+    if (n <= 0 && !isAdminRole(user)) return { status: 400, error: 'Amount must be above zero' };
+  }
+  if (isAdminRole(user)) return null;
+  if (user.role === 'tax_filer') {
+    // The tax ledger sets only the deductible flag, on any row.
+    const other = Object.keys(body).filter((k) => body[k] !== undefined && k !== 'deductible' && k !== 'deductibleReason');
+    return other.length ? { status: 403, error: 'Tax filer accounts can only change the deductible flag' } : null;
+  }
+  if (existing.createdBy !== user.id) return { status: 403, error: 'Forbidden' };
+  const synced = existing.sourceType && !['manual', 'receipt_scan'].includes(existing.sourceType);
+  if (synced && body.amount !== undefined && Math.abs(Number(body.amount) - (Number(existing.amount) || 0)) > 0.005) {
+    return { status: 403, error: 'This expense came from a liquidation or PO; change the amount there' };
+  }
+  if (body.fundingSource !== undefined && isEquityFunding(normalizeFundingSource(body.fundingSource)) && !isEquityFunding(existing.fundingSource)) {
+    return { status: 403, error: 'Only an admin can record an expense as an owner\'s capital' };
+  }
+  // Once an admin has recorded the row as an owner's capital it feeds the
+  // investments ledger, so its money fields are the admin's to change.
+  if (isEquityFunding(existing.fundingSource)) {
+    const moneyKeys = ['amount', 'date', 'fundingSource', 'projectId', 'description'];
+    if (moneyKeys.some((k) => body[k] !== undefined && JSON.stringify(body[k]) !== JSON.stringify(existing[k]))) {
+      return { status: 403, error: 'This expense is recorded as an owner\'s capital; ask an admin to change it' };
     }
   }
   return null;
@@ -1808,9 +2037,28 @@ app.post('/api/project-expenses', async (req, res) => {
       };
       const hasPoRows = toInsert.some(e => e.sourcePoId);
       const hasLiqRows = toInsert.some(e => e.sourceLiquidationId);
+      // The same PO item or liquidation row listed twice in one request counts once.
+      const seenKeys = new Set();
+      toInsert = toInsert.filter((e) => {
+        const k = syncKey(e);
+        if (!k) return true;
+        if (seenKeys.has(k)) return false;
+        seenKeys.add(k);
+        return true;
+      });
       if (hasPoRows || hasLiqRows) {
         const existingKeys = new Set();
         const fetchPromises = [];
+        // A liquidation row already recorded anywhere — another project, or the
+        // overhead ledger — is skipped too.
+        for (const liqId of [...new Set(toInsert.filter(e => e.sourceLiquidationId).map(e => String(e.sourceLiquidationId)))]) {
+          for (const collection of ['project_expenses', 'overhead_expenses']) {
+            fetchPromises.push(
+              db.collection(collection).where('sourceLiquidationId', '==', liqId).get()
+                .then(snap => snap.docs.forEach(d => { const k = syncKey(d.data()); if (k) existingKeys.add(k); }))
+            );
+          }
+        }
         // Scope dedup scans to only the projectId(s) in this batch — a duplicate
         // of a PO item / liquidation row always carries the same projectId as the
         // original, so this is exact, and avoids an unbounded full-collection scan.
@@ -1950,6 +2198,9 @@ app.delete('/api/project-expenses/:id', async (req, res) => {
     if (!isAdmin && doc.data().createdBy !== user.id) {
       return res.status(403).json({ success: false, error: 'Forbidden' });
     }
+    if (!isAdmin && isSyncedExpense(doc.data())) {
+      return res.status(403).json({ success: false, error: 'This expense came from a liquidation or PO; ask an admin to remove it' });
+    }
     await ref.delete();
     await syncExpenseFundingInvestment(req.params.id, 'project_expenses', {});
     res.json({ success: true });
@@ -1967,9 +2218,8 @@ app.patch('/api/project-expenses/:id', async (req, res) => {
     const ref = db.collection('project_expenses').doc(req.params.id);
     const snap = await ref.get();
     if (!snap.exists) return res.status(404).json({ success: false, error: 'Not found' });
-    if (!isAdmin && snap.data().createdBy !== user.id) {
-      return res.status(403).json({ success: false, error: 'Forbidden' });
-    }
+    const patchProblem = expensePatchProblem(user, snap.data(), req.body || {});
+    if (patchProblem) return res.status(patchProblem.status).json({ success: false, error: patchProblem.error });
     const allowed = {};
     const { description, remarks, amount, date, category, receiptRef, supplier, invoiceNo, invoiceType, vat, tin, imageHash, deductible, deductibleReason, fundingSource } = req.body;
     if (description !== undefined) allowed.description = String(description);
@@ -2015,6 +2265,7 @@ app.patch('/api/project-expenses/:id', async (req, res) => {
 app.post('/api/project-expenses/backfill-liquidation-receipts', async (req, res) => {
   const user = await getCurrentUser(req);
   if (!user) return res.status(401).json({ success: false, error: 'Unauthorized' });
+  if (!['superadmin', 'admin', 'user'].includes(user.role) || user.scannerScope) return res.status(403).json({ success: false, error: 'Forbidden' });
   try {
     const expSnap = await db.collection('project_expenses')
       .where('sourceType', '==', 'liquidation_sync')
@@ -2275,7 +2526,7 @@ app.post('/api/cash-advances', async (req, res) => {
     const sum = items.reduce((s, r) => s + r.amount, 0);
     if (items.length > 0) { breakdown = items; if (sum > 0) amount = sum; }
   }
-  if (!amount || amount <= 0) return res.status(400).json({ success: false, error: 'Add at least one breakdown line with an amount (total is auto-computed)' });
+  if (!Number.isFinite(amount) || amount <= 0) return res.status(400).json({ success: false, error: 'Add at least one breakdown line with an amount (total is auto-computed)' });
   // CAs may pre-date a project (e.g. prospect work before a quotation) — in
   // that case a purpose/prospect description is required instead.
   const purpose = String(req.body.purpose ?? '').trim() || null;
@@ -2381,6 +2632,18 @@ app.patch('/api/cash-advances/:id', async (req, res) => {
       if (!doc.exists) return { code: 404, error: 'Cash advance not found' };
       const ca = doc.data();
       if (ca.status !== 'pending') return { code: 400, error: 'Already processed' };
+      // Nobody approves their own advance, except a superadmin.
+      if (status === 'approved' && String(ca.user_id) === String(user.id) && user.role !== 'superadmin') {
+        return { code: 403, error: 'Another admin must approve your own cash advance' };
+      }
+      // The requester can still edit a pending request, so the approval names
+      // the amount the approver saw; a different amount has to be looked at again.
+      if (status === 'approved') {
+        const seen = Number(req.body.expected_amount);
+        if (!Number.isFinite(seen) || Math.abs(seen - (Number(ca.amount) || 0)) > 0.005) {
+          return { code: 409, error: 'This request changed after you opened it. Reload the page and review it again.' };
+        }
+      }
       transaction.update(ref, { status, balance_remaining: status === 'approved' ? ca.amount : 0,
         approved_at: status === 'approved' ? now : null, approved_by: status === 'approved' ? user.id : null, updated_at: now });
       return {};
@@ -2455,18 +2718,29 @@ app.post('/api/cash-advances/:id/close', async (req, res) => {
   if (closureType !== 'returned' && closureType !== 'written_off') return res.status(400).json({ success: false, error: "closureType must be 'returned' or 'written_off'" });
   try {
     const ref = db.collection('cash_advances').doc(id);
-    const doc = await ref.get();
-    if (!doc.exists) return res.status(404).json({ success: false, error: 'Cash advance not found' });
-    const ca = doc.data();
-    if (ca.status !== 'approved') return res.status(400).json({ success: false, error: 'Only approved cash advances can be closed' });
-    const balance = parseFloat(ca.balance_remaining) || 0;
-    // A negative balance means the employee over-liquidated against this CA — that's
-    // a reimbursement payable, not an unused-cash closeout. Settle it from the
-    // Reimbursements page (POST /api/reimbursements/:id/pay), which pays the employee
-    // back and restores this CA's balance toward zero as a side effect.
-    if (balance < 0) return res.status(400).json({ success: false, error: 'This CA has a negative balance (company owes the employee) — settle it from the Reimbursements page instead.' });
     const now = Math.floor(Date.now() / 1000);
-    await ref.update({ status: 'closed', closureType, closedAt: now, closedBy: user.id, balance_remaining: 0, updated_at: now });
+    // Read and close in one transaction so two clicks (or a liquidation landing
+    // at the same moment) can't close it twice or close against a stale balance.
+    const closed = await db.runTransaction(async (tx) => {
+      const doc = await tx.get(ref);
+      if (!doc.exists) return { code: 404, error: 'Cash advance not found' };
+      const data = doc.data();
+      if (data.status !== 'approved') return { code: 400, error: 'Only approved cash advances can be closed' };
+      // Closing settles (or writes off) money the holder still has: not their own call.
+      if (String(data.user_id) === String(user.id) && user.role !== 'superadmin') {
+        return { code: 403, error: 'Another admin must close your own cash advance' };
+      }
+      const bal = parseFloat(data.balance_remaining) || 0;
+      // A negative balance means the employee over-liquidated against this CA — that's
+      // a reimbursement payable, not an unused-cash closeout. Settle it from the
+      // Reimbursements page (POST /api/reimbursements/:id/pay), which pays the employee
+      // back and restores this CA's balance toward zero as a side effect.
+      if (bal < 0) return { code: 400, error: 'This CA has a negative balance (company owes the employee) — settle it from the Reimbursements page instead.' };
+      tx.update(ref, { status: 'closed', closureType, closedAt: now, closedBy: user.id, balance_remaining: 0, updated_at: now });
+      return { ca: data, balance: bal };
+    });
+    if (closed.error) return res.status(closed.code).json({ success: false, error: closed.error });
+    const { ca, balance } = closed;
     let syncOk = true;
     if (closureType === 'returned' && balance > 0) {
       // The investment row (if any) currently reflects the FULL original advance as deployed
@@ -2548,6 +2822,10 @@ app.delete('/api/cash-advances/:id', async (req, res) => {
     if (!canDeleteAny) {
       if (ca.status !== 'pending') return res.status(400).json({ success: false, error: 'Only pending requests can be deleted' });
       if (ca.user_id !== user.id) return res.status(403).json({ success: false, error: 'You can only delete your own request' });
+    }
+    // An admin's own advance, once it is no longer just a request, is deleted by someone else.
+    if (ca.status !== 'pending' && String(ca.user_id) === String(user.id) && user.role !== 'superadmin') {
+      return res.status(403).json({ success: false, error: 'Another admin must delete your own cash advance' });
     }
     const liqSnap = await db.collection('liquidations').where('ca_id', '==', id).get();
     // Submitted liquidations have already deducted from this CA's balance —
@@ -2669,6 +2947,9 @@ app.get('/api/liquidations/:id', async (req, res) => {
   }
 });
 
+// How long a started submit holds a draft (a crashed submit frees it after this).
+const LIQ_SUBMIT_LOCK_MS = 2 * 60 * 1000;
+
 app.post('/api/liquidations', async (req, res) => {
   const user = await getCurrentUser(req);
   if (!user) return res.status(401).json({ success: false, error: 'Unauthorized' });
@@ -2676,66 +2957,97 @@ app.post('/api/liquidations', async (req, res) => {
   let { form_no } = req.body;
   const rawRows = rows_json || [];
   let receipts = receipts_json ? (typeof receipts_json === 'string' ? JSON.parse(receipts_json) : receipts_json) : [];
-  const totals = liquidationTotalFromRows(rawRows, total_amount);
+  const totals = liquidationTotalFromRows(rawRows, total_amount, user);
   if (totals.error) return res.status(400).json({ success: false, error: totals.error });
   const total = totals.total;
   const now = Math.floor(Date.now() / 1000);
   const liqStatus = status === 'submitted' ? 'submitted' : 'draft';
   const caId = ca_id ? String(ca_id) : null;
+  let submitClaim = null;
   try {
     const { rows, numbering } = require('./server/liquidationItemNumbers').draftNumberedRows(rawRows, user, status === 'submitted' ? 'date-order-at-submit' : 'draft-date-order');
-    let caCoveredAmount = 0;
-    let reimbursableAmount = 0;
-    if (liqStatus === 'submitted' && caId) {
-      const caDoc = await db.collection('cash_advances').doc(caId).get();
-      if (!caDoc.exists || caDoc.data().user_id !== user.id || caDoc.data().status !== 'approved') return res.status(400).json({ success: false, error: 'Invalid or unauthorized cash advance' });
-      const bal = parseFloat(caDoc.data().balance_remaining) || 0;
-      // An overspend no longer blocks submission — the amount beyond the CA's
-      // balance just splits off into a reimbursement claim instead (see below).
-      caCoveredAmount = Math.min(total, bal);
-      reimbursableAmount = Math.max(0, total - bal);
-    } else if (liqStatus === 'submitted' && !caId) {
-      reimbursableAmount = total;
-    }
+    const invalidCa = () => Object.assign(new Error('Invalid or unauthorized cash advance'), { status: 400 });
+    const caRef = caId ? db.collection('cash_advances').doc(caId) : null;
     if (liqStatus === 'submitted') {
+      if (caRef) {
+        // Fail early on an unusable cash advance; the transaction below re-reads it.
+        const caDoc = await caRef.get();
+        if (!caDoc.exists || caDoc.data().user_id !== user.id || caDoc.data().status !== 'approved') throw invalidCa();
+      }
+      // Submitting moves money, so the same form must never be submitted twice
+      // by a double click or a retry: the first request claims its content.
+      const key = crypto.createHash('sha256').update(JSON.stringify([rawRows, caId, total])).digest('hex').slice(0, 40);
+      const claimRef = db.collection('liquidation_submit_claims').doc(`${user.id}_${key}`);
+      const claimed = await db.runTransaction(async (tx) => {
+        const snap = await tx.get(claimRef);
+        if (snap.exists && Date.now() - (Number((snap.data() || {}).at) || 0) < LIQ_SUBMIT_LOCK_MS) return false;
+        tx.set(claimRef, { at: Date.now(), user_id: user.id });
+        return true;
+      });
+      if (!claimed) return res.status(409).json({ success: false, error: 'This liquidation was just submitted. Reload the page before submitting it again.' });
+      submitClaim = claimRef;
       // The browser's number is only a preview; the server assigns the real one.
       const provisionalNo = form_no;
       form_no = await allocateLiquidationFormNo(user);
-      receipts = await relabelLiquidationReceipts(receipts, provisionalNo, form_no);
+      if (await isOtherLiquidationFormNo(provisionalNo, null)) {
+        console.warn('[liquidation] submit sent another form\'s number as its folder key; receipts left where they are');
+      } else {
+        receipts = await relabelLiquidationReceipts(receipts, provisionalNo, form_no);
+      }
     }
-    // Reimbursable amounts — out-of-pocket claims, or the slice of a liquidation
-    // that exceeds the CA's balance — are tracked so the requester gets paid
-    // back (see /api/reimbursements).
-    const reimbursementStatus = liqStatus === 'submitted' && reimbursableAmount > 0 ? 'pending' : null;
-    const ref = await db.collection('liquidations').add({ user_id: user.id, form_no: liqStatus === 'submitted' ? (form_no || null) : null, ...(liqStatus === 'submitted' ? {} : { draft_key: form_no || null }), date_of_submission: date_of_submission || null, employee_name: employee_name || null, employee_number: employee_number || null, physical_item_numbering: numbering, rows_json: JSON.stringify(rows), receipts_json: JSON.stringify(receipts), total_amount: total, ca_covered_amount: caCoveredAmount, reimbursable_amount: reimbursableAmount, ca_id: caId, status: liqStatus, reimbursement_status: reimbursementStatus, reimbursed_at: null, reimbursed_by: null, created_at: now, updated_at: now });
-    if (liqStatus === 'submitted' && caId) {
-      // Decrement by the FULL total, not just the covered portion — a CA's
-      // balance_remaining going negative IS the "company owes this employee" signal
-      // the existing employee-balances rollup (CAFormPage.tsx) already reads.
-      // ca_covered_amount/reimbursable_amount above are kept as informational splits
-      // for display; they don't change what actually gets written to the CA balance.
-      await db.collection('cash_advances').doc(caId).update({ balance_remaining: FieldValue.increment(-total), updated_at: now });
-    }
-    if (liqStatus === 'submitted' && reimbursableAmount > 0) {
-      await db.collection('reimbursements').doc(ref.id).set({
-        liquidationId: ref.id,
-        formNo: form_no || null,
-        employeeId: user.id,
-        employeeName: employee_name || user.full_name || user.username || null,
-        origin: caId ? 'ca_excess' : 'no_ca',
-        amount: reimbursableAmount,
-        caId: caId || null,
-        status: 'pending',
-        fundingSource: null,
-        paidAt: null,
-        paidBy: null,
-        syncedInvestmentId: null,
-        createdAt: now,
-        updatedAt: now,
-      });
-    }
+    // The form, the cash-advance balance and the claim are written together,
+    // with the balance read inside the same transaction.
+    const ref = db.collection('liquidations').doc();
+    let caCoveredAmount = 0;
+    let reimbursableAmount = 0;
+    await db.runTransaction(async (tx) => {
+      caCoveredAmount = 0;
+      reimbursableAmount = liqStatus === 'submitted' && !caRef ? total : 0;
+      if (liqStatus === 'submitted' && caRef) {
+        const caDoc = await tx.get(caRef);
+        if (!caDoc.exists || caDoc.data().user_id !== user.id || caDoc.data().status !== 'approved') throw invalidCa();
+        const bal = parseFloat(caDoc.data().balance_remaining) || 0;
+        // An overspend doesn't block submission — the amount beyond the CA's
+        // balance splits off into a reimbursement claim instead.
+        caCoveredAmount = Math.min(total, bal);
+        reimbursableAmount = Math.max(0, total - bal);
+      }
+      // Reimbursable amounts — out-of-pocket claims, or the slice of a liquidation
+      // that exceeds the CA's balance — are tracked so the requester gets paid
+      // back (see /api/reimbursements).
+      const reimbursementStatus = liqStatus === 'submitted' && reimbursableAmount > 0 ? 'pending' : null;
+      tx.set(ref, { user_id: user.id, form_no: liqStatus === 'submitted' ? (form_no || null) : null, ...(liqStatus === 'submitted' ? {} : { draft_key: form_no || null }), date_of_submission: date_of_submission || null, employee_name: employee_name || null, employee_number: employee_number || null, physical_item_numbering: numbering, rows_json: JSON.stringify(rows), receipts_json: JSON.stringify(receipts), total_amount: total, ca_covered_amount: caCoveredAmount, reimbursable_amount: reimbursableAmount, ca_id: caId, status: liqStatus, reimbursement_status: reimbursementStatus, reimbursed_at: null, reimbursed_by: null, created_at: now, updated_at: now });
+      if (liqStatus === 'submitted' && caRef) {
+        // Decrement by the FULL total, not just the covered portion — a CA's
+        // balance_remaining going negative IS the "company owes this employee" signal
+        // the existing employee-balances rollup (CAFormPage.tsx) already reads.
+        // ca_covered_amount/reimbursable_amount above are kept as informational splits
+        // for display; they don't change what actually gets written to the CA balance.
+        tx.update(caRef, { balance_remaining: FieldValue.increment(-total), updated_at: now });
+      }
+      if (liqStatus === 'submitted' && reimbursableAmount > 0) {
+        tx.set(db.collection('reimbursements').doc(ref.id), {
+          liquidationId: ref.id,
+          formNo: form_no || null,
+          employeeId: user.id,
+          employeeName: employee_name || user.full_name || user.username || null,
+          origin: caId ? 'ca_excess' : 'no_ca',
+          amount: reimbursableAmount,
+          caId: caId || null,
+          status: 'pending',
+          fundingSource: null,
+          paidAt: null,
+          paidBy: null,
+          syncedInvestmentId: null,
+          createdAt: now,
+          updatedAt: now,
+        });
+      }
+    });
     res.status(201).json({ success: true, id: ref.id, form_no: form_no || null, receipts, message: liqStatus === 'submitted' ? 'Liquidation submitted' : 'Draft saved' });
   } catch (err) {
+    // Nothing was saved: free the claim so the owner can submit again at once.
+    if (submitClaim) await submitClaim.delete().catch(() => {});
     if (err.status === 400) return res.status(400).json({ success: false, error: err.message });
     console.error('Error creating liquidation:', err);
     res.status(500).json({ success: false, error: 'Database error' });
@@ -2746,6 +3058,7 @@ app.put('/api/liquidations/:id', async (req, res) => {
   const user = await getCurrentUser(req);
   if (!user) return res.status(401).json({ success: false, error: 'Unauthorized' });
   const { id } = req.params;
+  let claimedSubmit = false;
   try {
     const ref = db.collection('liquidations').doc(id);
     const doc = await ref.get();
@@ -2755,6 +3068,21 @@ app.put('/api/liquidations/:id', async (req, res) => {
     if (existing.status === 'submitted') return res.status(400).json({ success: false, error: 'Cannot edit submitted liquidation' });
     const { date_of_submission, employee_name, employee_number, rows_json, receipts_json, total_amount, status, ca_id } = req.body;
     let { form_no } = req.body;
+    // Submitting moves money (the CA balance and/or a reimbursement claim), so
+    // two submits of the same draft must never both run: claim the draft in a
+    // transaction first. The final write re-checks it too (see below).
+    if (status === 'submitted') {
+      await db.runTransaction(async (tx) => {
+        const snap = await tx.get(ref);
+        const d = snap.data() || {};
+        if (d.status === 'submitted') throw Object.assign(new Error('Cannot edit submitted liquidation'), { status: 400 });
+        if (d.submit_lock_at && Date.now() - d.submit_lock_at < LIQ_SUBMIT_LOCK_MS) {
+          throw Object.assign(new Error('This liquidation is already being submitted'), { status: 409 });
+        }
+        tx.update(ref, { submit_lock_at: Date.now() });
+      });
+      claimedSubmit = true;
+    }
     // Still a draft (submitted forms are rejected above): number by date; frozen if this save submits.
     const { rows, numbering } = require('./server/liquidationItemNumbers').draftNumberedRows(rows_json || [], user, status === 'submitted' ? 'date-order-at-submit' : 'draft-date-order');
     let receipts = receipts_json ? (typeof receipts_json === 'string' ? JSON.parse(receipts_json) : receipts_json) : [];
@@ -2762,41 +3090,68 @@ app.put('/api/liquidations/:id', async (req, res) => {
     const guarded = require('./server/liquidationReceiptGuard').keepStoredReceipts(existing.receipts_json, receipts, req.body.removed_receipt_ids);
     if (guarded.restored.length) console.warn(`[liquidation] PUT ${id} omitted ${guarded.restored.length} stored receipt(s) without deleting them; kept them`);
     receipts = guarded.receipts;
-    const totals = liquidationTotalFromRows(rows_json || [], total_amount);
-    if (totals.error) return res.status(400).json({ success: false, error: totals.error });
+    // From here on a failure must THROW, not return: the catch below is what
+    // releases the submit claim taken above.
+    const totals = liquidationTotalFromRows(rows_json || [], total_amount, user);
+    if (totals.error) throw Object.assign(new Error(totals.error), { status: 400 });
     const total = totals.total;
     const now = Math.floor(Date.now() / 1000);
     const liqStatus = status === 'submitted' ? 'submitted' : 'draft';
     const caId = ca_id ? String(ca_id) : null;
+    const caRef = caId ? db.collection('cash_advances').doc(caId) : null;
+    const invalidCa = () => Object.assign(new Error('Invalid or unauthorized cash advance'), { status: 400 });
     let caCoveredAmount = 0;
     let reimbursableAmount = 0;
-    if (liqStatus === 'submitted' && caId) {
-      const caDoc = await db.collection('cash_advances').doc(caId).get();
-      if (!caDoc.exists || caDoc.data().user_id !== user.id || caDoc.data().status !== 'approved') return res.status(400).json({ success: false, error: 'Invalid or unauthorized cash advance' });
-      const bal = parseFloat(caDoc.data().balance_remaining) || 0;
-      caCoveredAmount = Math.min(total, bal);
-      reimbursableAmount = Math.max(0, total - bal);
-    } else if (liqStatus === 'submitted' && !caId) {
-      reimbursableAmount = total;
+    let reimbursementStatus = null;
+    if (liqStatus === 'submitted' && caRef) {
+      // Fail early on an unusable cash advance; the transaction below re-reads it.
+      const caDoc = await caRef.get();
+      if (!caDoc.exists || caDoc.data().user_id !== user.id || caDoc.data().status !== 'approved') throw invalidCa();
     }
     if (liqStatus === 'submitted') {
       // A draft's number is only a preview (it may be days old); assign the real one now.
-      const provisionalNo = form_no || existing.draft_key || existing.form_no;
+      // The stored key wins over whatever the browser sends with the submit.
+      const provisionalNo = existing.draft_key || existing.form_no || form_no;
       form_no = await allocateLiquidationFormNo(user);
-      receipts = await relabelLiquidationReceipts(receipts, provisionalNo, form_no);
+      if (await isOtherLiquidationFormNo(provisionalNo, id)) {
+        console.warn(`[liquidation] PUT ${id}: folder key is another form's number; receipts left where they are`);
+      } else {
+        receipts = await relabelLiquidationReceipts(receipts, provisionalNo, form_no);
+      }
     }
-    const reimbursementStatus = liqStatus === 'submitted' && reimbursableAmount > 0 ? 'pending' : null;
     // A draft has NO form number: the browser's value is only a private receipt-folder key (draft_key).
     // The real LQ number exists once submitted (allocated above).
     const draftKey = liqStatus === 'submitted' ? null : (form_no || existing.draft_key || existing.form_no || null);
-    await ref.update({ physical_item_numbering: numbering, form_no: liqStatus === 'submitted' ? (form_no || null) : null, draft_key: draftKey, date_of_submission: date_of_submission || null, employee_name: employee_name || null, employee_number: employee_number || null, rows_json: JSON.stringify(rows), receipts_json: JSON.stringify(receipts), total_amount: total, ca_covered_amount: caCoveredAmount, reimbursable_amount: reimbursableAmount, ca_id: caId, status: liqStatus, reimbursement_status: reimbursementStatus, updated_at: now });
-    if (liqStatus === 'submitted' && caId) {
-      // Full total, matching POST above — the CA's balance_remaining can go
-      // negative, which is the existing "company owes this employee" signal.
-      await db.collection('cash_advances').doc(caId).update({ balance_remaining: FieldValue.increment(-total), updated_at: now });
-    }
-    if (liqStatus === 'submitted' && reimbursableAmount > 0) {
-      await db.collection('reimbursements').doc(id).set({
+    // One transaction for the form, the CA balance and the claim, re-checking
+    // that the form is still a draft: a slow draft save can't undo a submit, and
+    // a submit can't land twice.
+    await db.runTransaction(async (tx) => {
+      const snap = await tx.get(ref);
+      const d = snap.data() || {};
+      if (d.status === 'submitted') throw Object.assign(new Error('Cannot edit submitted liquidation'), { status: 400 });
+      if (liqStatus !== 'submitted' && d.submit_lock_at && Date.now() - d.submit_lock_at < LIQ_SUBMIT_LOCK_MS) {
+        throw Object.assign(new Error('This liquidation is being submitted; reload it'), { status: 409 });
+      }
+      caCoveredAmount = 0;
+      reimbursableAmount = liqStatus === 'submitted' && !caRef ? total : 0;
+      if (liqStatus === 'submitted' && caRef) {
+        // The balance is read here, inside the transaction, so a liquidation
+        // submitted at the same moment against the same advance is counted.
+        const caDoc = await tx.get(caRef);
+        if (!caDoc.exists || caDoc.data().user_id !== user.id || caDoc.data().status !== 'approved') throw invalidCa();
+        const bal = parseFloat(caDoc.data().balance_remaining) || 0;
+        caCoveredAmount = Math.min(total, bal);
+        reimbursableAmount = Math.max(0, total - bal);
+      }
+      reimbursementStatus = liqStatus === 'submitted' && reimbursableAmount > 0 ? 'pending' : null;
+      tx.update(ref, { physical_item_numbering: numbering, form_no: liqStatus === 'submitted' ? (form_no || null) : null, draft_key: draftKey, date_of_submission: date_of_submission || null, employee_name: employee_name || null, employee_number: employee_number || null, rows_json: JSON.stringify(rows), receipts_json: JSON.stringify(receipts), total_amount: total, ca_covered_amount: caCoveredAmount, reimbursable_amount: reimbursableAmount, ca_id: caId, status: liqStatus, reimbursement_status: reimbursementStatus, updated_at: now, submit_lock_at: FieldValue.delete() });
+      if (liqStatus === 'submitted' && caId) {
+        // Full total, matching POST above — the CA's balance_remaining can go
+        // negative, which is the existing "company owes this employee" signal.
+        tx.update(caRef, { balance_remaining: FieldValue.increment(-total), updated_at: now });
+      }
+      if (liqStatus === 'submitted' && reimbursableAmount > 0) {
+        tx.set(db.collection('reimbursements').doc(id), {
         liquidationId: id,
         formNo: form_no || null,
         employeeId: existing.user_id,
@@ -2811,11 +3166,17 @@ app.put('/api/liquidations/:id', async (req, res) => {
         syncedInvestmentId: null,
         createdAt: now,
         updatedAt: now,
-      });
-    }
+        });
+      }
+    });
+    claimedSubmit = false;
     res.json({ success: true, id, form_no: form_no || null, receipts, message: liqStatus === 'submitted' ? 'Liquidation submitted' : 'Draft updated' });
   } catch (err) {
-    if (err.status === 400) return res.status(400).json({ success: false, error: err.message });
+    if (claimedSubmit) {
+      // The submit didn't finish: release the claim so the owner can retry.
+      await db.collection('liquidations').doc(id).update({ submit_lock_at: FieldValue.delete() }).catch(() => {});
+    }
+    if (err.status === 400 || err.status === 409) return res.status(err.status).json({ success: false, error: err.message });
     console.error('Error updating liquidation:', err);
     res.status(500).json({ success: false, error: 'Database error' });
   }
@@ -3022,8 +3383,22 @@ async function runClaimLinePayments(claims, ctx) {
   return { plans, syncOk };
 }
 
+// An admin recording a payment to themselves is the one payment nobody else
+// has looked at: only a superadmin may. Throws a 403 for the routes' catch.
+async function refuseOwnClaims(user, ids) {
+  if (!user || user.role === 'superadmin') return;
+  for (const id of ids) {
+    const snap = await db.collection('reimbursements').doc(String(id)).get();
+    if (snap.exists && String((snap.data() || {}).employeeId) === String(user.id)) {
+      throw Object.assign(new Error('Another admin must record the payment of your own claim'), { status: 403 });
+    }
+  }
+}
+
 function claimPaymentContext(req, user) {
   const body = req.body || {};
+  // (Each pay route calls refuseOwnClaims first: nobody but a superadmin
+  // records a payment to themselves.)
   return {
     user,
     now: Math.floor(Date.now() / 1000),
@@ -3049,6 +3424,7 @@ app.post('/api/reimbursements/:id/pay-lines', async (req, res) => {
   const { rowIds } = req.body || {};
   if (!validRowIdArray(rowIds)) return res.status(400).json({ success: false, error: 'rowIds must be a non-empty array of unique line ids' });
   try {
+    await refuseOwnClaims(user, [id]);
     const ctx = claimPaymentContext(req, user);
     const { plans, syncOk } = await runClaimLinePayments([{ id, rowIds }], ctx);
     const p = plans[0];
@@ -3078,6 +3454,7 @@ app.post('/api/reimbursements/pay-lines-batch', async (req, res) => {
     return res.status(400).json({ success: false, error: 'claims must be a list of unique claims, each with its selected line ids' });
   }
   try {
+    await refuseOwnClaims(user, claims.map((c) => c.id));
     const ctx = claimPaymentContext(req, user);
     ctx.transferId = db.collection('reimbursement_payments').doc().id;
     const { plans, syncOk } = await runClaimLinePayments(claims, ctx);
@@ -3102,6 +3479,7 @@ app.post('/api/reimbursements/:id/pay', async (req, res) => {
   if (!user || user.scannerScope || (user.role !== 'superadmin' && user.approved !== 1 && user.approved !== true)) return res.status(401).json({ success: false, error: 'Unauthorized' });
   if (user.role !== 'superadmin' && user.role !== 'admin') return res.status(403).json({ success: false, error: 'Admin only' });
   try {
+    await refuseOwnClaims(user, [req.params.id]);
     const ctx = claimPaymentContext(req, user);
     const { plans } = await require('./server/reimbursementSettlement').settleRemaining(db, [req.params.id], ctx, n => FieldValue.increment(n), true);
     const p = plans[0];
@@ -3123,6 +3501,7 @@ app.post('/api/reimbursements/batch-mark', async (req, res) => {
   const { ids } = req.body || {};
   if (!Array.isArray(ids) || !ids.length || ids.length > 50 || ids.some(id => typeof id !== 'string' || !id.trim() || id.includes('/')) || new Set(ids).size !== ids.length) return res.status(400).json({ success: false, error: 'Supply 1–50 unique reimbursement IDs' });
   try {
+    await refuseOwnClaims(user, ids);
     const ctx = claimPaymentContext(req, user);
     const { plans, skipped } = await require('./server/reimbursementSettlement').settleRemaining(db, ids, ctx, n => FieldValue.increment(n));
     let syncWarning = false;
@@ -3247,12 +3626,25 @@ app.delete('/api/liquidations/:id', async (req, res) => {
     if (!doc.exists) return res.status(404).json({ success: false, error: 'Liquidation not found' });
     const liq = doc.data();
     if (!isAdmin && liq.user_id !== user.id) return res.status(403).json({ success: false, error: 'Forbidden' });
+    // Once submitted, a liquidation has moved money (CA balance, a claim, synced
+    // expenses) and may have been reviewed or paid: only an admin may delete it.
+    // Owners fix a submitted form through propose-edit.
+    if (!isAdmin && liq.status === 'submitted') {
+      return res.status(403).json({ success: false, error: 'A submitted liquidation can only be deleted by an admin. Propose an edit instead.' });
+    }
+    if (liq.submit_lock_at && Date.now() - liq.submit_lock_at < LIQ_SUBMIT_LOCK_MS) {
+      return res.status(409).json({ success: false, error: 'This liquidation is being submitted; try again in a moment' });
+    }
     const total = parseFloat(liq.total_amount) || 0;
     const caId = liq.ca_id || null;
     const now = Math.floor(Date.now() / 1000);
     const reimbursementRef = db.collection('reimbursements').doc(id);
     const reimbursementSnap = await reimbursementRef.get();
     const reimbursement = reimbursementSnap.exists ? reimbursementSnap.data() : null;
+    // Checked before anything changes (this used to run after the CA refund).
+    if (reimbursement && reimbursement.status === 'pending' && (Number(reimbursement.paidAmount) || 0) > 0) {
+      return res.status(400).json({ success: false, error: 'This liquidation is partly reimbursed — it cannot be deleted.' });
+    }
     if (liq.status === 'submitted' && caId) {
       // The CA's balance_remaining was decremented by the FULL total at submission.
       // If the reimbursable portion was already paid out, that amount was already
@@ -3268,10 +3660,17 @@ app.delete('/api/liquidations/:id', async (req, res) => {
     // already-paid one stays as the payment record even though its source liquidation
     // is gone, same reasoning as applyLiquidationRevision's paid-amount guard.
     if (reimbursement && reimbursement.status === 'pending') {
-      if ((Number(reimbursement.paidAmount) || 0) > 0) {
-        return res.status(400).json({ success: false, error: 'This liquidation is partly reimbursed — it cannot be deleted.' });
-      }
       await reimbursementRef.delete();
+    }
+    // Expense rows synced from this liquidation go with it, so the same receipts
+    // can't be counted again if the form is filed anew.
+    if (liq.status === 'submitted') {
+      for (const collection of ['project_expenses', 'overhead_expenses']) {
+        const synced = await db.collection(collection).where('sourceLiquidationId', '==', id).get();
+        await Promise.all(synced.docs.map((d) => d.ref.delete()));
+        // A row an admin had marked as an owner's capital has an investment entry: remove that too.
+        await Promise.all(synced.docs.map((d) => syncExpenseFundingInvestment(d.id, collection, {})));
+      }
     }
     await ref.delete();
     res.json({ success: true, message: 'Liquidation deleted' });
@@ -3293,11 +3692,17 @@ app.delete('/api/liquidations/:id', async (req, res) => {
 // too, but it moves money (it is taken off the cash advance balance and any
 // excess becomes a reimbursement claim), so the server recomputes it and
 // refuses a total that is negative or doesn't match the rows.
-function liquidationTotalFromRows(rowsJson, clientTotal) {
+function liquidationTotalFromRows(rowsJson, clientTotal, user) {
+  // Same rule as the form (LiquidationFormPage: Number(r.amount) || 0), so a
+  // half-typed amount on a draft counts as 0 instead of blocking the save.
   let sum = 0;
+  const staff = user && user.role !== 'superadmin' && user.role !== 'admin';
   for (const row of parseLiqRows(rowsJson)) {
     const amount = Number(row && row.amount);
-    if (row && row.amount !== undefined && row.amount !== '' && !Number.isFinite(amount)) return { error: 'Every row amount must be a number' };
+    // Out-of-range numbers (1e308 twice adds up to Infinity) are refused outright.
+    if (Number.isNaN(amount) ? false : Math.abs(amount) > 1e9) return { error: 'A line amount is too large' };
+    // A minus line can quietly offset an inflated one; only admins enter credits.
+    if (staff && Number.isFinite(amount) && amount < 0) return { error: 'Line amounts cannot be negative' };
     sum += Number.isFinite(amount) ? amount : 0;
   }
   const total = Math.round(sum * 100) / 100;
@@ -3357,6 +3762,16 @@ async function applyLiquidationRevision(liqId, liq, revision, approver) {
 
   if (existingReimbursement && existingReimbursement.status === 'pending' && (Number(existingReimbursement.paidAmount) || 0) > 0) {
     throw Object.assign(new Error('This liquidation is partly reimbursed — finish paying it before revising, or resolve the payment discrepancy manually.'), { status: 400 });
+  }
+  // Some paid claims have no reimbursements record (older forms, expenses
+  // promoted to a liquidation): the form itself says it was reimbursed. Treat
+  // that like a paid claim — the amount can't change, and no new claim opens.
+  const reimbursedWithoutRecord = !existingReimbursement && liq.reimbursement_status === 'reimbursed';
+  if (reimbursedWithoutRecord) {
+    const paidBefore = liq.reimbursable_amount != null ? (parseFloat(liq.reimbursable_amount) || 0) : (liq.ca_id ? 0 : oldTotal);
+    if (Math.abs(paidBefore - newReimbursableAmount) > 0.005) {
+      throw Object.assign(new Error('This liquidation was already reimbursed — an edit that changes the reimbursed amount has to be settled by hand first.'), { status: 400 });
+    }
   }
 
   if (caRef && caDelta !== 0) {
@@ -3488,7 +3903,7 @@ async function applyLiquidationRevision(liqId, liq, revision, approver) {
   // amount is unchanged, so re-setting it back to 'pending' would silently
   // reverse a real payment.
   if (newReimbursableAmount > 0) {
-    if (!existingReimbursement || existingReimbursement.status !== 'paid') {
+    if (!reimbursedWithoutRecord && (!existingReimbursement || existingReimbursement.status !== 'paid')) {
       const reimbursementUpdate = {
         liquidationId: liqId,
         formNo: liq.form_no || null,
@@ -3525,7 +3940,7 @@ async function applyLiquidationRevision(liqId, liq, revision, approver) {
   });
 
   const finalReimbursementStatus = newReimbursableAmount > 0
-    ? ((existingReimbursement && existingReimbursement.status === 'paid') ? 'reimbursed' : 'pending')
+    ? (((existingReimbursement && existingReimbursement.status === 'paid') || reimbursedWithoutRecord) ? 'reimbursed' : 'pending')
     : null;
   const update = {
     rows_json: JSON.stringify(newRows),
@@ -3557,6 +3972,9 @@ app.post('/api/liquidations/:id/propose-edit', async (req, res) => {
     const isAdmin = user.role === 'superadmin' || user.role === 'admin';
     if (!isAdmin && liq.user_id !== user.id) return res.status(403).json({ success: false, error: 'Forbidden' });
     if (liq.status !== 'submitted') return res.status(400).json({ success: false, error: 'Only submitted liquidations use the edit-approval flow — edit the draft directly' });
+    if (liq.revision_applying_at && Date.now() - liq.revision_applying_at < LIQ_SUBMIT_LOCK_MS) {
+      return res.status(409).json({ success: false, error: 'An edit to this liquidation is being applied right now; try again in a moment' });
+    }
     if (!isAdmin) {
       const review = await db.collection('liquidation_receipt_reviews').doc(id).get();
       let reviewed = false;
@@ -3572,7 +3990,7 @@ app.post('/api/liquidations/:id/propose-edit', async (req, res) => {
       receipts_json = guarded.receipts;
     }
     if (parseLiqRows(rows_json).length === 0) return res.status(400).json({ success: false, error: 'Revision needs at least one row' });
-    const revisionTotals = liquidationTotalFromRows(rows_json, total_amount);
+    const revisionTotals = liquidationTotalFromRows(rows_json, total_amount, user);
     if (revisionTotals.error) return res.status(400).json({ success: false, error: revisionTotals.error });
     if (liq.pending_revision && liq.pending_revision.proposed_by !== user.id && user.role !== 'superadmin') return res.status(409).json({ success: false, error: 'Another edit is pending approval' });
     const prepared = await require('./server/liquidationItemNumbers').reserveNumberedRows(db, ref, parseLiqRows(rows_json), user);
@@ -3620,14 +4038,34 @@ app.post('/api/liquidations/:id/revision/approve', async (req, res) => {
   if (user.role !== 'superadmin') return res.status(403).json({ success: false, error: 'Superadmin only' });
   const { id } = req.params;
   try {
-    const doc = await db.collection('liquidations').doc(id).get();
-    if (!doc.exists) return res.status(404).json({ success: false, error: 'Liquidation not found' });
-    const liq = doc.data();
-    if (!liq.pending_revision) return res.status(400).json({ success: false, error: 'No pending edit on this liquidation' });
-    await applyLiquidationRevision(id, liq, liq.pending_revision, user);
+    const ref = db.collection('liquidations').doc(id);
+    // Claim the pending edit first, so a double click can't apply it (and its
+    // CA balance change) twice.
+    const liq = await db.runTransaction(async (tx) => {
+      const snap = await tx.get(ref);
+      if (!snap.exists) throw Object.assign(new Error('Liquidation not found'), { status: 404 });
+      const data = snap.data();
+      if (!data.pending_revision) throw Object.assign(new Error('No pending edit on this liquidation'), { status: 400 });
+      if (data.revision_applying_at && Date.now() - data.revision_applying_at < LIQ_SUBMIT_LOCK_MS) {
+        throw Object.assign(new Error('This edit is already being applied'), { status: 409 });
+      }
+      // The approval is for the edit the approver had on screen: the browser
+      // sends that edit's timestamp, and a newer edit has to be reviewed again.
+      const seen = Number((req.body || {}).proposed_at);
+      if (!Number.isFinite(seen) || seen !== Number(data.pending_revision.proposed_at)) {
+        throw Object.assign(new Error('This edit changed after you opened it. Reload the page and review it again.'), { status: 409 });
+      }
+      tx.update(ref, { revision_applying_at: Date.now() });
+      return data;
+    });
+    try {
+      await applyLiquidationRevision(id, liq, liq.pending_revision, user);
+    } finally {
+      await ref.update({ revision_applying_at: FieldValue.delete() }).catch(() => {});
+    }
     res.json({ success: true, message: 'Edit approved and applied' });
   } catch (err) {
-    if (err && err.status === 400) return res.status(400).json({ success: false, error: err.message });
+    if (err && [400, 404, 409].includes(err.status)) return res.status(err.status).json({ success: false, error: err.message });
     console.error('Error approving liquidation revision:', err);
     res.status(500).json({ success: false, error: 'Database error' });
   }
@@ -3641,11 +4079,20 @@ app.post('/api/liquidations/:id/revision/reject', async (req, res) => {
   const { reason } = req.body || {};
   try {
     const ref = db.collection('liquidations').doc(id);
-    const doc = await ref.get();
-    if (!doc.exists) return res.status(404).json({ success: false, error: 'Liquidation not found' });
-    const liq = doc.data();
-    if (!liq.pending_revision) return res.status(400).json({ success: false, error: 'No pending edit on this liquidation' });
     const now = Math.floor(Date.now() / 1000);
+    // Take the pending edit off in a transaction, so a reject can't land on
+    // top of an approval that is being applied.
+    const liq = await db.runTransaction(async (tx) => {
+      const snap = await tx.get(ref);
+      if (!snap.exists) throw Object.assign(new Error('Liquidation not found'), { status: 404 });
+      const data = snap.data();
+      if (!data.pending_revision) throw Object.assign(new Error('No pending edit on this liquidation'), { status: 400 });
+      if (data.revision_applying_at && Date.now() - data.revision_applying_at < LIQ_SUBMIT_LOCK_MS) {
+        throw Object.assign(new Error('This edit is already being applied'), { status: 409 });
+      }
+      tx.update(ref, { pending_revision: FieldValue.delete(), updated_at: now });
+      return data;
+    });
     await db.collection('liquidation_revision_audit').add({
       liquidation_id: id,
       form_no: liq.form_no || null,
@@ -3654,12 +4101,12 @@ app.post('/api/liquidations/:id/revision/reject', async (req, res) => {
       proposed_by: liq.pending_revision.proposed_by || null,
       proposed_by_name: liq.pending_revision.proposed_by_name || null,
       rejected_by: user.id,
-      reason: (reason || '').trim() || null,
+      reason: (typeof reason === 'string' ? reason : '').trim().slice(0, 2000) || null,
       created_at: now,
     });
-    await ref.update({ pending_revision: FieldValue.delete(), updated_at: now });
     res.json({ success: true, message: 'Edit rejected' });
   } catch (err) {
+    if (err && [400, 404, 409].includes(err.status)) return res.status(err.status).json({ success: false, error: err.message });
     console.error('Error rejecting liquidation revision:', err);
     res.status(500).json({ success: false, error: 'Database error' });
   }
@@ -3716,11 +4163,18 @@ app.get('/api/projects/:id/attachments', async (req, res) => {
 });
 
 app.post('/api/projects/:id/attachments', async (req, res) => {
+  const user = await requireActiveUser(req, res);
+  if (!user) return;
   const projectId = req.params.id;
-  const { filename, onedrive_item_id, onedrive_web_url, file_size, uploaded_by } = req.body;
+  const { filename, onedrive_item_id, onedrive_web_url, file_size } = req.body || {};
   if (!filename || !onedrive_item_id) return res.status(400).json({ error: 'filename and onedrive_item_id are required' });
   try {
-    const ref = await db.collection('project_attachments').add({ project_id: projectId, filename, onedrive_item_id, onedrive_web_url: onedrive_web_url || null, file_size: file_size || null, uploaded_by: uploaded_by || null, created_at: new Date().toISOString() });
+    // The uploader is the signed-in user, not a name the client sends.
+    const ref = await db.collection('project_attachments').add({
+      project_id: projectId, filename: String(filename).slice(0, 255), onedrive_item_id: String(onedrive_item_id),
+      onedrive_web_url: onedrive_web_url || null, file_size: Number(file_size) || null,
+      uploaded_by: user.full_name || user.username || null, uploaded_by_id: String(user.id), created_at: new Date().toISOString(),
+    });
     res.status(201).json({ id: ref.id, message: 'Attachment saved' });
   } catch (err) {
     console.error('Error creating attachment:', err);
@@ -3729,11 +4183,16 @@ app.post('/api/projects/:id/attachments', async (req, res) => {
 });
 
 app.delete('/api/projects/:projectId/attachments/:attachmentId', async (req, res) => {
+  const user = await requireActiveUser(req, res);
+  if (!user) return;
   const { projectId, attachmentId } = req.params;
   try {
     const ref = db.collection('project_attachments').doc(attachmentId);
     const doc = await ref.get();
     if (!doc.exists || doc.data().project_id !== projectId) return res.status(404).json({ error: 'Attachment not found' });
+    if (!canManageFiledRecord(user, doc.data().uploaded_by_id)) {
+      return res.status(403).json({ error: 'Only the person who attached this, or an admin, can remove it' });
+    }
     await ref.delete();
     res.json({ message: 'Attachment deleted' });
   } catch (err) {
@@ -3800,35 +4259,31 @@ app.post('/api/suppliers', async (req, res) => {
     if (!isAdmin && removedSupplierIds.size + removedLooseProducts > 1) {
       return res.status(403).json({ error: `This save would remove ${removedSupplierIds.size} supplier(s) and ${removedLooseProducts} product(s). Only an admin can remove more than one at a time.` });
     }
-    // Delete all existing suppliers and products
-    const BATCH_SIZE = 500;
-    for (let i = 0; i < suppSnap.docs.length; i += BATCH_SIZE) {
-      const batch = db.batch();
-      suppSnap.docs.slice(i, i + BATCH_SIZE).forEach(doc => batch.delete(doc.ref));
-      await batch.commit();
+    // Emptying the names is a wipe by another route: the same limit applies.
+    const hadName = new Set(suppSnap.docs.filter((d) => String((d.data() || {}).name || '').trim() && (d.data() || {}).name !== 'Unknown').map((d) => d.id));
+    const blanked = list.filter((s) => hadName.has(s.id) && !String(s.name ?? '').trim()).length;
+    if (!isAdmin && blanked + removedSupplierIds.size > 1) {
+      return res.status(403).json({ error: `This save would blank the name of ${blanked} supplier(s). Only an admin can change that many at once.` });
     }
-    for (let i = 0; i < prodSnap.docs.length; i += BATCH_SIZE) {
-      const batch = db.batch();
-      prodSnap.docs.slice(i, i + BATCH_SIZE).forEach(doc => batch.delete(doc.ref));
-      await batch.commit();
-    }
-    if (list.length === 0) return res.json({ saved: true, count: 0 });
-    // Insert new suppliers
-    for (let i = 0; i < list.length; i += BATCH_SIZE) {
-      const batch = db.batch();
-      list.slice(i, i + BATCH_SIZE).forEach(s => {
-        const ref = db.collection('suppliers').doc(s.id);
-        batch.set(ref, { name: (s.name || '').trim() || 'Unknown', contact_name: (s.contactName || '').trim() || null, email: (s.email || '').trim() || null, phone: (s.phone || '').trim() || null, address: (s.address || '').trim() || null, payment_terms: (s.paymentTerms || '').trim() || null, created_at: s.createdAt || new Date().toISOString() });
-      });
-      await batch.commit();
-    }
-    // Insert new products
-    const products = list.flatMap(s => (s.products || []).map(p => ({ id: p.id, supplier_id: s.id, name: p.name || null, part_no: p.partNo || null, description: p.description || null, brand: p.brand || null, unit: p.unit || 'pcs', unit_price: p.unitPrice != null ? p.unitPrice : null, price_date: p.priceDate || null })));
-    for (let i = 0; i < products.length; i += BATCH_SIZE) {
-      const batch = db.batch();
-      products.slice(i, i + BATCH_SIZE).forEach(p => { const ref = db.collection('supplier_products').doc(p.id); batch.set(ref, p); });
-      await batch.commit();
-    }
+    // Write the new list first, then remove what it no longer contains. A
+    // failure part-way leaves the old entries in place instead of an empty
+    // list (the old order deleted everything first).
+    const BATCH_SIZE = 450;
+    const str = (v) => (v === undefined || v === null ? '' : String(v)).trim();
+    const commitInChunks = async (items, apply) => {
+      for (let i = 0; i < items.length; i += BATCH_SIZE) {
+        const batch = db.batch();
+        items.slice(i, i + BATCH_SIZE).forEach((item) => apply(batch, item));
+        await batch.commit();
+      }
+    };
+    await commitInChunks(list, (batch, s) => {
+      batch.set(db.collection('suppliers').doc(s.id), { name: str(s.name) || 'Unknown', contact_name: str(s.contactName) || null, email: str(s.email) || null, phone: str(s.phone) || null, address: str(s.address) || null, payment_terms: str(s.paymentTerms) || null, created_at: str(s.createdAt) || new Date().toISOString() });
+    });
+    const products = list.flatMap(s => (s.products || []).map(p => ({ id: p.id, supplier_id: s.id, name: str(p.name) || null, part_no: str(p.partNo) || null, description: str(p.description) || null, brand: str(p.brand) || null, unit: str(p.unit) || 'pcs', unit_price: p.unitPrice != null && Number.isFinite(Number(p.unitPrice)) ? Number(p.unitPrice) : null, price_date: str(p.priceDate) || null })));
+    await commitInChunks(products, (batch, p) => batch.set(db.collection('supplier_products').doc(p.id), p));
+    await commitInChunks(prodSnap.docs.filter((d) => !seenProductIds.has(d.id)), (batch, d) => batch.delete(d.ref));
+    await commitInChunks(suppSnap.docs.filter((d) => !seenSupplierIds.has(d.id)), (batch, d) => batch.delete(d.ref));
     res.json({ saved: true, count: list.length });
   } catch (err) {
     console.error('Error saving suppliers:', err);
@@ -4075,7 +4530,40 @@ function isSuperadmin(user) {
 function stripRates(obj) {
   if (!obj) return obj;
   const { dailyRate, monthlyRate, mealAllowance, ...rest } = obj;
+  // A payslip carries a copy of the employee record: hide the rates there too.
+  if (rest.employeeSnapshot && typeof rest.employeeSnapshot === 'object') {
+    const { dailyRate: d, monthlyRate: m, mealAllowance: a, ...snapshot } = rest.employeeSnapshot;
+    rest.employeeSnapshot = snapshot;
+  }
   return rest;
+}
+
+// Payslips are keyed by the payroll-employee record, which links to a login
+// through `userId`. Older runs used the login id directly, so check both.
+async function payslipIdsForUser(userId) {
+  const id = String(userId || '');
+  if (!id) return [];
+  const ids = new Set([id]);
+  const linked = await db.collection('payroll_employees').where('userId', '==', id).get();
+  linked.docs.forEach((d) => ids.add(d.id));
+  return [...ids];
+}
+
+// A payroll write from the client: no id, no dotted paths, and rates only from
+// a superadmin (the only role that can see them).
+function cleanPayrollBody(user, body) {
+  const data = stripDottedKeys({ ...(body || {}) });
+  delete data.id;
+  if (!isSuperadmin(user)) { delete data.dailyRate; delete data.monthlyRate; delete data.mealAllowance; }
+  return data;
+}
+
+// Payslips and DTR in a run that is already approved or paid have flowed into
+// the books; only a superadmin may change them (as with PUT /runs/:id).
+async function payrollRunLockedFor(user, runId) {
+  if (isSuperadmin(user)) return false;
+  const run = await db.collection('payroll_runs').doc(runId).get();
+  return !run.exists || (run.data().status || 'DRAFT') !== 'DRAFT';
 }
 
 // ── Employees ──────────────────────────────────────────────────────────────
@@ -4091,7 +4579,7 @@ app.get('/api/payroll/employees', async (req, res) => {
 app.post('/api/payroll/employees', async (req, res) => {
   const user = await requirePayrollAccess(req, res); if (!user) return;
   try {
-    const data = { ...req.body, createdAt: new Date().toISOString() };
+    const data = { ...cleanPayrollBody(user, req.body), createdAt: new Date().toISOString() };
     const ref = await db.collection('payroll_employees').add(data);
     res.status(201).json({ id: ref.id, ...data });
   } catch (err) { res.status(500).json({ error: 'Failed to create employee' }); }
@@ -4103,7 +4591,9 @@ app.put('/api/payroll/employees/:id', async (req, res) => {
     const ref = db.collection('payroll_employees').doc(req.params.id);
     const doc = await ref.get();
     if (!doc.exists) return res.status(404).json({ error: 'Employee not found' });
-    await ref.update({ ...req.body, updatedAt: new Date().toISOString() });
+    const data = cleanPayrollBody(user, req.body);
+    delete data.createdAt;
+    await ref.update({ ...data, updatedAt: new Date().toISOString() });
     res.json({ success: true });
   } catch (err) { res.status(500).json({ error: 'Failed to update employee' }); }
 });
@@ -4120,7 +4610,9 @@ app.get('/api/payroll/runs', async (req, res) => {
 app.post('/api/payroll/runs', async (req, res) => {
   const user = await requirePayrollAccess(req, res); if (!user) return;
   try {
-    const data = { ...req.body, status: 'DRAFT', createdBy: user.username, createdAt: new Date().toISOString() };
+    const data = { ...stripDottedKeys({ ...(req.body || {}) }), status: 'DRAFT', createdBy: user.username, createdAt: new Date().toISOString() };
+    // A new run is a draft: approval and payment are recorded by their own routes.
+    ['id', 'approvedBy', 'approvedAt', 'paidAt'].forEach((k) => { delete data[k]; });
     const normalizedFunding = normalizeFundingSource(data.fundingSource);
     if (normalizedFunding) data.fundingSource = normalizedFunding; else delete data.fundingSource;
     const ref = await db.collection('payroll_runs').add(data);
@@ -4250,7 +4742,11 @@ app.post('/api/payroll/runs/:id/pay', async (req, res) => {
     const ref = db.collection('payroll_runs').doc(req.params.id);
     const doc = await ref.get();
     if (!doc.exists) return res.status(404).json({ error: 'Run not found' });
-    await ref.update({ status: 'PAID', paidAt: new Date().toISOString() });
+    // Only an approved run is paid (a draft has not been checked, and a paid
+    // run keeps its first payment date).
+    if (doc.data().status === 'PAID') return res.json({ success: true });
+    if (doc.data().status !== 'APPROVED') return res.status(409).json({ error: 'Approve the run before marking it paid' });
+    await ref.update({ status: 'PAID', paidAt: new Date().toISOString(), paidBy: user.username });
     res.json({ success: true });
   } catch (err) { res.status(500).json({ error: 'Failed to mark run as paid' }); }
 });
@@ -4268,6 +4764,7 @@ app.post('/api/payroll/runs/:runId/dtr', async (req, res) => {
   const user = await requirePayrollAccess(req, res); if (!user) return;
   const { entries } = req.body;
   if (!Array.isArray(entries)) return res.status(400).json({ error: 'entries must be an array' });
+  if (await payrollRunLockedFor(user, req.params.runId)) return res.status(409).json({ error: 'This run is approved or paid; only a superadmin can change it' });
   try {
     const col = db.collection('payroll_runs').doc(req.params.runId).collection('dtrEntries');
     const batch = db.batch();
@@ -4285,7 +4782,8 @@ app.get('/api/payroll/runs/:runId/payslips', async (req, res) => {
   const user = await requirePayrollAccess(req, res); if (!user) return;
   try {
     const snap = await db.collection('payroll_runs').doc(req.params.runId).collection('payslips').get();
-    res.json(snap.docs.map(d => ({ id: d.id, ...d.data() })));
+    const slips = snap.docs.map(d => ({ id: d.id, ...d.data() }));
+    res.json(isSuperadmin(user) ? slips : slips.map(stripRates));
   } catch (err) { res.status(500).json({ error: 'Failed to fetch payslips' }); }
 });
 
@@ -4293,12 +4791,13 @@ app.post('/api/payroll/runs/:runId/payslips', async (req, res) => {
   const user = await requirePayrollAccess(req, res); if (!user) return;
   const { payslips } = req.body;
   if (!Array.isArray(payslips)) return res.status(400).json({ error: 'payslips must be an array' });
+  if (await payrollRunLockedFor(user, req.params.runId)) return res.status(409).json({ error: 'This run is approved or paid; only a superadmin can change it' });
   try {
     const col = db.collection('payroll_runs').doc(req.params.runId).collection('payslips');
     const batch = db.batch();
     payslips.forEach(slip => {
-      const ref = slip.employeeId ? col.doc(slip.employeeId) : col.doc();
-      batch.set(ref, slip, { merge: true });
+      const ref = slip.employeeId ? col.doc(String(slip.employeeId)) : col.doc();
+      batch.set(ref, stripDottedKeys({ ...(slip || {}) }), { merge: true });
     });
     await batch.commit();
     res.json({ success: true });
@@ -4326,12 +4825,13 @@ app.get('/api/payroll/my-payslips', async (req, res) => {
   try {
     const runsSnap = await db.collection('payroll_runs').orderBy('payDate', 'desc').get();
     const payslips = [];
+    const slipIds = await payslipIdsForUser(user.id);
     for (const runDoc of runsSnap.docs) {
-      // Payslip doc ID = employeeId
-      const slipDoc = await runDoc.ref.collection('payslips').doc(user.id).get();
-      if (slipDoc.exists) {
+      for (const slipId of slipIds) {
+        const slipDoc = await runDoc.ref.collection('payslips').doc(slipId).get();
+        if (!slipDoc.exists) continue;
         payslips.push({
-          ...slipDoc.data(),
+          ...stripRates(slipDoc.data()),
           id: slipDoc.id,
           payrollRunId: runDoc.id,
           payDate: runDoc.data().payDate,
@@ -4339,6 +4839,7 @@ app.get('/api/payroll/my-payslips', async (req, res) => {
           periodEnd: runDoc.data().periodEnd,
           runStatus: runDoc.data().status,
         });
+        break;
       }
     }
     res.json(payslips);
@@ -4397,7 +4898,15 @@ app.put('/api/payroll/holidays/:id', async (req, res) => {
   try {
     const ref = db.collection('payroll_holidays').doc(req.params.id);
     if (!(await ref.get()).exists) return res.status(404).json({ error: 'Holiday not found' });
-    await ref.update({ ...req.body, updatedBy: user.username });
+    const patch = { updatedBy: user.username };
+    for (const key of ['date', 'name', 'type']) {
+      if (req.body && typeof req.body[key] === 'string' && req.body[key]) patch[key] = req.body[key].slice(0, 200);
+    }
+    if (patch.date) {
+      if (!/^\d{4}-\d{2}-\d{2}$/.test(patch.date)) return res.status(400).json({ error: 'date must be YYYY-MM-DD' });
+      patch.year = parseInt(patch.date.slice(0, 4), 10);
+    }
+    await ref.update(patch);
     res.json({ success: true });
   } catch (err) { res.status(500).json({ error: 'Failed to update holiday' }); }
 });
@@ -4421,7 +4930,8 @@ app.post('/api/payroll/holidays/bulk', async (req, res) => {
     existing.docs.forEach(d => batch.delete(d.ref));
     holidays.forEach(h => {
       const ref = db.collection('payroll_holidays').doc();
-      batch.set(ref, { ...h, year, createdBy: user.username });
+      const row = h && typeof h === 'object' ? h : {};
+      batch.set(ref, { date: String(row.date || '').slice(0, 10), name: String(row.name || '').slice(0, 200), type: String(row.type || '').slice(0, 40), year, createdBy: user.username });
     });
     await batch.commit();
     res.json({ success: true, count: holidays.length });
@@ -5138,7 +5648,9 @@ app.post('/api/calcsheet/projects', async (req, res) => {
     // below would overwrite ref.id with the client's nanoid in the response,
     // leaving the client with an ID that doesn't address the stored document
     // (subsequent PUTs would 500 with "Failed to update project").
-    const { id: _ignored, createdBy: _cb, createdByName: _cbn, ...body } = req.body || {};
+    const { id: _ignored, ...body } = stripDottedKeys(req.body || {});
+    CALCSHEET_SERVER_FIELDS.forEach((k) => { delete body[k]; });
+    Object.keys(body).filter(isMainProjectField).forEach((k) => { delete body[k]; });
     const data = {
       ...body,
       // Who created the opportunity — factual audit fields, always stamped from the
@@ -5167,6 +5679,13 @@ app.put('/api/calcsheet/projects/:id', async (req, res) => {
     // `awarded` (the price lock) is only written by /award and /unaward.
     // stripDottedKeys: `{"awarded.price": …}` would otherwise reach into the lock.
     const { id: _ignored, createdBy: _cb, createdByName: _cbn, awarded: _aw, ...body } = stripDottedKeys(req.body || {});
+    // The client echoes the Project List link back on save; a non-admin may not
+    // point it somewhere else (that's what sync-main / link-existing are for).
+    const mainKeys = Object.keys(body).filter(isMainProjectField);
+    if (mainKeys.length && !isAdminRole(user)) {
+      const current = (await db.collection('calcsheet_projects').doc(req.params.id).get()).data() || {};
+      mainKeys.forEach((k) => { if (String(body[k] ?? '') !== String(current[k] ?? '')) delete body[k]; });
+    }
     const update = { ...body, updatedAt: new Date().toISOString() };
     await db.collection('calcsheet_projects').doc(req.params.id).update(update);
     res.json({ success: true });
@@ -5191,6 +5710,16 @@ app.post('/api/calcsheet/projects/:id/link-existing', async (req, res) => {
     if (!mainDoc.exists) return res.status(404).json({ error: 'Project List record not found' });
     const calcsheet = { id: calcsheetDoc.id, ...calcsheetDoc.data() };
     const mainData = mainDoc.data() || {};
+    // Linking rewrites the Project List record's contract amount. Anyone may
+    // make a first link between two unlinked records; moving an existing link
+    // (either side already points somewhere else) is an admin's call.
+    if (!isAdminRole(user)) {
+      const calcsheetLinkedElsewhere = calcsheet.mainProjectId && String(calcsheet.mainProjectId) !== String(mainDoc.id);
+      const mainLinkedElsewhere = mainData.calcsheet_project_id && String(mainData.calcsheet_project_id) !== String(req.params.id);
+      if (calcsheetLinkedElsewhere || mainLinkedElsewhere) {
+        return res.status(403).json({ error: 'One of these is already linked to another record. Ask an admin to change the link.' });
+      }
+    }
     const qSnap = await db.collection('calcsheet_quotations').where('projectId', '==', req.params.id).get();
     const quotations = qSnap.docs.map((d) => { const { id: _stored, ...data } = d.data(); return { ...data, id: d.id }; });
     const contractSource = pickContractSource(calcsheet, quotations, AWARD_CALC);
@@ -5258,9 +5787,18 @@ app.post('/api/calcsheet/projects/:id/award', async (req, res) => {
     if (String(quotation.projectId) !== String(project.id)) {
       return res.status(400).json({ error: 'That quotation belongs to a different project' });
     }
+    // Awarding sets the price lock. Changing an existing award (re-pricing it,
+    // or moving it to another quotation, which unlocks the old one) is an
+    // admin's call, like /unaward.
+    if (project.awarded && !isAdminRole(user)) {
+      return res.status(409).json({ error: 'This project is already awarded. Ask an admin to change the award.' });
+    }
     const now = new Date().toISOString();
     const previous = project.awarded || null;
-    const awarded = buildAwardSnapshot({ quotation, body: req.body, user, now, calc: AWARD_CALC });
+    // The locked price becomes the contract amount on the Project List, so
+    // only an admin may lock a figure other than the saved quotation's own.
+    const awarded = buildAwardSnapshot({ quotation, body: req.body, user, now, calc: AWARD_CALC, allowOverride: isAdminRole(user) });
+    if (awarded.error) return res.status(409).json({ error: awarded.error });
 
     const batch = db.batch();
     batch.update(projectRef, { awarded, updatedAt: now });
@@ -5328,11 +5866,15 @@ app.post('/api/calcsheet/projects/:id/sync-main', async (req, res) => {
   try {
     const user = await requireActiveUser(req, res);
     if (!user) return;
+    // force remaps the whole Project List row (status and billing defaults
+    // included), so it is an admin's tool; everyone else gets the amount sync.
+    if (req.body?.force && !isAdminRole(user)) return res.status(403).json({ error: 'Only an admin can force a full re-sync' });
     const result = await syncCalcsheetProjectToMainProject(req.params.id, { force: !!req.body?.force });
     res.json({ success: true, ...result });
   } catch (err) {
     const status = err.status || 500;
-    const message = err.message || 'Failed to sync Project List record';
+    // Only messages written for the user (those carry a status) are shown or stored.
+    const message = (err.status && err.message) || 'Failed to sync Project List record';
     try {
       await db.collection('calcsheet_projects').doc(req.params.id).update({
         mainProjectSyncStatus: status === 404 ? 'missing' : 'error',
@@ -5342,7 +5884,7 @@ app.post('/api/calcsheet/projects/:id/sync-main', async (req, res) => {
     } catch (_) {
       // ignore secondary sync-status failure
     }
-    console.error('[calcsheet] sync main project failed:', { id: req.params.id, err: message });
+    console.error('[calcsheet] sync main project failed:', { id: req.params.id, err: err && err.message });
     res.status(status).json({ error: message });
   }
 });
@@ -5351,9 +5893,16 @@ app.delete('/api/calcsheet/projects/:id', async (req, res) => {
   try {
     const user = await requireActiveUser(req, res);
     if (!user) return;
+    // An awarded project (or one holding a price-locked quotation) can only be
+    // removed by an admin, the same rule as deleting a locked quotation.
+    const projectSnap = await db.collection('calcsheet_projects').doc(req.params.id).get();
+    const qsnap = await db.collection('calcsheet_quotations').where('projectId', '==', req.params.id).get();
+    const locked = (projectSnap.exists && projectSnap.data().awarded) || qsnap.docs.some((d) => isAwardLocked(d.data()));
+    if (locked && !isAdminRole(user)) {
+      return res.status(409).json({ error: 'This project was awarded, so only an admin can delete it.' });
+    }
     await db.collection('calcsheet_projects').doc(req.params.id).delete();
     // Also delete all quotations for this project
-    const qsnap = await db.collection('calcsheet_quotations').where('projectId', '==', req.params.id).get();
     await Promise.all(qsnap.docs.map((d) => d.ref.delete()));
     // And their version snapshots
     const vsnap = await db.collection('calcsheet_quotation_versions').where('projectId', '==', req.params.id).get();
@@ -5494,7 +6043,8 @@ app.get('/api/calcsheet/quotations/:id/versions', async (req, res) => {
 
 app.delete('/api/calcsheet/quotations/:id/versions/:versionId', async (req, res) => {
   try {
-    const user = await requireActiveUser(req, res);
+    // Save history is the audit trail for price changes: admins only.
+    const user = await requireAdminUser(req, res);
     if (!user) return;
     const ref = db.collection('calcsheet_quotation_versions').doc(req.params.versionId);
     const doc = await ref.get();
@@ -5575,7 +6125,8 @@ app.put('/api/calcsheet/presets/:id', async (req, res) => {
   try {
     const user = await requireActiveUser(req, res);
     if (!user) return;
-    await db.collection('calcsheet_presets').doc(req.params.id).update(req.body);
+    const { id: _ignored, ...patch } = stripDottedKeys(req.body || {});
+    await db.collection('calcsheet_presets').doc(req.params.id).update(patch);
     res.json({ success: true });
   } catch (err) { res.status(500).json({ error: 'Failed to update preset' }); }
 });
@@ -5630,7 +6181,7 @@ app.put('/api/calcsheet/scope-library/:id', async (req, res) => {
   try {
     const user = await requireActiveUser(req, res);
     if (!user) return;
-    const { id: _ignored, ...patch } = req.body || {};
+    const { id: _ignored, createdBy: _cb, createdByName: _cbn, createdAt: _ca, ...patch } = stripDottedKeys(req.body || {});
     await db.collection('calcsheet_scope_library').doc(req.params.id)
       .update({ ...patch, updatedAt: new Date().toISOString() });
     res.json({ success: true });
@@ -5777,7 +6328,7 @@ app.put('/api/schedule-tasks/:id', async (req, res) => {
   try {
     const user = await requireActiveUser(req, res);
     if (!user) return;
-    const { id: _ignored, ...body } = req.body || {};
+    const { id: _ignored, ...body } = stripDottedKeys({ ...(req.body || {}) });
     const data = stripUndefinedFields({ ...body, updatedAt: new Date().toISOString() });
     const ref = db.collection('calcsheet_schedule_tasks').doc(req.params.id);
     const doc = await ref.get();
@@ -5957,7 +6508,19 @@ app.delete('/api/schedule-versions/:id', async (req, res) => {
   try {
     const user = await requireActiveUser(req, res);
     if (!user) return;
-    await db.collection('calcsheet_schedule_versions').doc(req.params.id).delete();
+    const ref = db.collection('calcsheet_schedule_versions').doc(req.params.id);
+    const doc = await ref.get();
+    if (!doc.exists) return res.json({ success: true });
+    // The baseline is what progress is measured against, and a saved version
+    // is someone's restore point: an admin removes those; staff remove their own.
+    if (!isAdminRole(user)) {
+      const version = doc.data() || {};
+      const mine = version.savedBy && [user.full_name, user.username].filter(Boolean).includes(version.savedBy);
+      if (version.isBaseline || !mine) {
+        return res.status(403).json({ success: false, error: 'Only an admin can delete the baseline or a version someone else saved' });
+      }
+    }
+    await ref.delete();
     res.json({ success: true });
   } catch (err) {
     console.error('Error deleting schedule version:', err);
@@ -5975,9 +6538,9 @@ app.get('/api/calcsheet/settings', async (req, res) => {
 
 app.put('/api/calcsheet/settings', async (req, res) => {
   try {
-    const user = await requireActiveUser(req, res);
+    const user = await requireAdminUser(req, res);
     if (!user) return;
-    await db.collection('calcsheet_meta').doc('settings').set(req.body, { merge: true });
+    await db.collection('calcsheet_meta').doc('settings').set(stripDottedKeys(req.body || {}), { merge: true });
     res.json({ success: true });
   } catch (err) { res.status(500).json({ error: 'Failed to save settings' }); }
 });
@@ -6042,6 +6605,9 @@ app.post('/api/calcsheet/seq/increment', async (req, res) => {
   try {
     const user = await requireActiveUser(req, res);
     if (!user) return;
+    // Each call uses up a project number for good, so a person gets a sensible hourly allowance.
+    const budget = await loginThrottle.hit('counter', String(user.id));
+    if (budget.locked) return res.status(429).json({ error: tooManyAttempts(budget.retryAfterMs) });
     const next = await incrementProjectSeq();
     res.json({ success: true, seq: next });
   } catch (err) {
@@ -6054,10 +6620,27 @@ app.post('/api/calcsheet/seq/increment', async (req, res) => {
 
 app.post('/api/calcsheet/import/legacy', async (req, res) => {
   try {
-    const user = await requireActiveUser(req, res);
+    // Imports create and (with mode=overwrite) replace whole projects: admins only.
+    const user = await requireAdminUser(req, res);
     if (!user) return;
     const mode = (req.query.mode || 'skip').toString(); // 'skip' | 'overwrite'
-    const { project, quotations, client } = req.body || {};
+    const { project: rawProject, quotations: rawQuotations, client } = req.body || {};
+    // Never import the award lock or the Project List link: those are set only
+    // by /award and sync-main, after the import.
+    const project = rawProject && typeof rawProject === 'object' ? stripDottedKeys({ ...rawProject }) : rawProject;
+    if (project && typeof project === 'object') {
+      CALCSHEET_SERVER_FIELDS.forEach((k) => { delete project[k]; });
+      Object.keys(project).filter(isMainProjectField).forEach((k) => { delete project[k]; });
+      delete project.id;
+    }
+    const quotations = Array.isArray(rawQuotations)
+      ? rawQuotations.map((q) => {
+        const clean = stripDottedKeys({ ...(q || {}) });
+        AWARD_LOCK_FIELDS.forEach((k) => { delete clean[k]; });
+        delete clean.id;
+        return clean;
+      })
+      : rawQuotations;
     if (!project || !project.code) {
       return res.status(400).json({ error: 'project.code is required' });
     }
@@ -6119,6 +6702,9 @@ app.post('/api/calcsheet/import/legacy', async (req, res) => {
       // overwrite: delete existing project + its quotations, then recreate
       const oldId = projSnap.docs[0].id;
       const oldQs = await db.collection('calcsheet_quotations').where('projectId', '==', oldId).get();
+      if (projSnap.docs[0].data().awarded || oldQs.docs.some((d) => isAwardLocked(d.data()))) {
+        return res.status(409).json({ error: `Project ${project.code} was awarded; unaward it before re-importing.` });
+      }
       const delBatch = db.batch();
       oldQs.docs.forEach((d) => delBatch.delete(d.ref));
       delBatch.delete(projSnap.docs[0].ref);
@@ -6176,7 +6762,7 @@ app.post('/api/calcsheet/import/legacy', async (req, res) => {
     });
   } catch (err) {
     console.error('Legacy import error:', err);
-    res.status(500).json({ error: 'Failed to import legacy calcsheet: ' + err.message });
+    res.status(500).json({ error: 'Failed to import legacy calcsheet' });
   }
 });
 
@@ -6219,7 +6805,7 @@ app.post('/api/invoices', async (req, res) => {
   try {
     const data = stripUndefinedFields(stripDottedKeys({ ...req.body }));
     delete data.id;
-    data.created_at = new Date().toISOString();
+    data.created_at = filedAt(req.body && req.body.created_at);
     data.updated_at = new Date().toISOString();
     const ref = await db.collection('invoices').add(data);
     res.json({ ...data, id: ref.id });
@@ -6287,9 +6873,12 @@ app.post('/api/service-reports', async (req, res) => {
   const user = await requireActiveUser(req, res);
   if (!user) return;
   try {
-    const data = stripUndefinedFields({ ...req.body });
+    const data = stripUndefinedFields(stripDottedKeys({ ...req.body }));
     delete data.id;
-    data.created_at = data.created_at || new Date().toISOString();
+    // Who filed it and when are stamped here, never taken from the client.
+    data.created_by = String(user.id);
+    data.created_by_name = user.full_name || user.username || null;
+    data.created_at = filedAt(req.body && req.body.created_at);
     data.updated_at = new Date().toISOString();
     const ref = await db.collection('service_reports').add(data);
     res.json({ ...data, id: ref.id });
@@ -6304,12 +6893,16 @@ app.put('/api/service-reports/:id', async (req, res) => {
   if (!user) return;
   const { id } = req.params;
   try {
-    const data = stripUndefinedFields({ ...req.body });
+    const data = stripUndefinedFields(stripDottedKeys({ ...req.body }));
     delete data.id;
+    delete data.created_by; delete data.created_by_name; delete data.created_at;
     data.updated_at = new Date().toISOString();
     const ref = db.collection('service_reports').doc(id);
     const doc = await ref.get();
     if (!doc.exists) return res.status(404).json({ error: 'Service report not found' });
+    if (!canManageFiledRecord(user, doc.data().created_by)) {
+      return res.status(403).json({ error: 'Only the person who filed this, or an admin, can change it' });
+    }
     await ref.update(data);
     res.json({ ...doc.data(), ...data, id: ref.id });
   } catch (err) {
@@ -6326,6 +6919,11 @@ app.delete('/api/service-reports/:id', async (req, res) => {
     const ref = db.collection('service_reports').doc(id);
     const doc = await ref.get();
     if (!doc.exists) return res.status(404).json({ error: 'Service report not found' });
+    // Only whoever filed it (or an admin) may delete it; older records that
+    // predate created_by can be deleted by an admin.
+    if (!canManageFiledRecord(user, doc.data().created_by)) {
+      return res.status(403).json({ error: 'Only the person who filed this, or an admin, can delete it' });
+    }
     await ref.delete();
     res.json({ success: true });
   } catch (err) {
@@ -6362,9 +6960,12 @@ app.post('/api/progress-reports', async (req, res) => {
   const user = await requireActiveUser(req, res);
   if (!user) return;
   try {
-    const data = stripUndefinedFields({ ...req.body });
+    const data = stripUndefinedFields(stripDottedKeys({ ...req.body }));
     delete data.id;
-    data.created_at = data.created_at || new Date().toISOString();
+    // Who filed it and when are stamped here, never taken from the client.
+    data.created_by = String(user.id);
+    data.created_by_name = user.full_name || user.username || null;
+    data.created_at = filedAt(req.body && req.body.created_at);
     data.updated_at = new Date().toISOString();
     const ref = await db.collection('progress_reports').add(data);
     res.json({ ...data, id: ref.id });
@@ -6379,12 +6980,16 @@ app.put('/api/progress-reports/:id', async (req, res) => {
   if (!user) return;
   const { id } = req.params;
   try {
-    const data = stripUndefinedFields({ ...req.body });
+    const data = stripUndefinedFields(stripDottedKeys({ ...req.body }));
     delete data.id;
+    delete data.created_by; delete data.created_by_name; delete data.created_at;
     data.updated_at = new Date().toISOString();
     const ref = db.collection('progress_reports').doc(id);
     const doc = await ref.get();
     if (!doc.exists) return res.status(404).json({ error: 'Progress report not found' });
+    if (!canManageFiledRecord(user, doc.data().created_by)) {
+      return res.status(403).json({ error: 'Only the person who filed this, or an admin, can change it' });
+    }
     await ref.update(data);
     res.json({ ...doc.data(), ...data, id: ref.id });
   } catch (err) {
@@ -6401,6 +7006,11 @@ app.delete('/api/progress-reports/:id', async (req, res) => {
     const ref = db.collection('progress_reports').doc(id);
     const doc = await ref.get();
     if (!doc.exists) return res.status(404).json({ error: 'Progress report not found' });
+    // Only whoever filed it (or an admin) may delete it; older records that
+    // predate created_by can be deleted by an admin.
+    if (!canManageFiledRecord(user, doc.data().created_by)) {
+      return res.status(403).json({ error: 'Only the person who filed this, or an admin, can delete it' });
+    }
     await ref.delete();
     res.json({ success: true });
   } catch (err) {
@@ -6436,9 +7046,12 @@ app.post('/api/completion-certificates', async (req, res) => {
   const user = await requireActiveUser(req, res);
   if (!user) return;
   try {
-    const data = stripUndefinedFields({ ...req.body });
+    const data = stripUndefinedFields(stripDottedKeys({ ...req.body }));
     delete data.id;
-    data.created_at = data.created_at || new Date().toISOString();
+    // Who filed it and when are stamped here, never taken from the client.
+    data.created_by = String(user.id);
+    data.created_by_name = user.full_name || user.username || null;
+    data.created_at = filedAt(req.body && req.body.created_at);
     data.updated_at = new Date().toISOString();
     const ref = await db.collection('completion_certificates').add(data);
     res.json({ ...data, id: ref.id });
@@ -6453,12 +7066,16 @@ app.put('/api/completion-certificates/:id', async (req, res) => {
   if (!user) return;
   const { id } = req.params;
   try {
-    const data = stripUndefinedFields({ ...req.body });
+    const data = stripUndefinedFields(stripDottedKeys({ ...req.body }));
     delete data.id;
+    delete data.created_by; delete data.created_by_name; delete data.created_at;
     data.updated_at = new Date().toISOString();
     const ref = db.collection('completion_certificates').doc(id);
     const doc = await ref.get();
     if (!doc.exists) return res.status(404).json({ error: 'Completion certificate not found' });
+    if (!canManageFiledRecord(user, doc.data().created_by)) {
+      return res.status(403).json({ error: 'Only the person who filed this, or an admin, can change it' });
+    }
     await ref.update(data);
     res.json({ ...doc.data(), ...data, id: ref.id });
   } catch (err) {
@@ -6475,6 +7092,11 @@ app.delete('/api/completion-certificates/:id', async (req, res) => {
     const ref = db.collection('completion_certificates').doc(id);
     const doc = await ref.get();
     if (!doc.exists) return res.status(404).json({ error: 'Completion certificate not found' });
+    // Only whoever filed it (or an admin) may delete it; older records that
+    // predate created_by can be deleted by an admin.
+    if (!canManageFiledRecord(user, doc.data().created_by)) {
+      return res.status(403).json({ error: 'Only the person who filed this, or an admin, can delete it' });
+    }
     await ref.delete();
     res.json({ success: true });
   } catch (err) {
@@ -6597,23 +7219,86 @@ async function isDtrDateLocked(employeeId, entryDate) {
   const date = String(entryDate || '').slice(0, 10);
   if (!employeeId || !date) return false;
   const runs = await db.collection('payroll_runs').where('status', '==', 'PAID').get();
+  let slipIds = null;
   for (const run of runs.docs) {
     const d = run.data();
     const start = String(d.periodStart || '').slice(0, 10);
     const end = String(d.periodEnd || '').slice(0, 10);
     if (!start || !end || date < start || date > end) continue;
     // Confirm this employee was actually included in the paid run.
-    const slip = await run.ref.collection('payslips').doc(String(employeeId)).get();
-    if (slip.exists) return true;
+    slipIds = slipIds || await payslipIdsForUser(employeeId);
+    for (const slipId of slipIds) {
+      const slip = await run.ref.collection('payslips').doc(slipId).get();
+      if (slip.exists) return true;
+    }
   }
   return false;
 }
+
+// DTR numbers feed payroll directly (overtime, holiday and night pay, the
+// tardiness deduction), so the server checks them instead of trusting the
+// form: whole known day types, finite non-negative hours that fit in a day,
+// and — for non-admins — holiday day types only on dates in payroll_holidays.
+const DTR_DAY_TYPES = new Set(['REGULAR', 'REST_DAY', 'SPECIAL_HOLIDAY', 'REGULAR_HOLIDAY', 'DOUBLE_HOLIDAY']);
+const DTR_EDITABLE_FIELDS = ['entryDate', 'timeIn', 'timeOut', 'dayType', 'regularHours', 'overtimeHours', 'nightDiffHours',
+  'isAbsent', 'tardinessMinutes', 'remarks', 'projectId', 'projectName', 'clockInLocation', 'clockOutLocation'];
+async function vetDtrFields(fields, { isAdmin }) {
+  const out = {};
+  for (const key of DTR_EDITABLE_FIELDS) if (key in fields) out[key] = fields[key];
+  if ('entryDate' in out && (typeof out.entryDate !== 'string' || !/^\d{4}-\d{2}-\d{2}$/.test(out.entryDate))) return { error: 'entryDate must be YYYY-MM-DD' };
+  if ('dayType' in out && !DTR_DAY_TYPES.has(out.dayType)) return { error: 'Unknown day type' };
+  if ('projectId' in out) {
+    if (out.projectId === null || out.projectId === undefined || out.projectId === '') out.projectId = null;
+    else if (!/^[A-Za-z0-9_-]{1,120}$/.test(String(out.projectId))) return { error: 'Invalid projectId' };
+    else out.projectId = String(out.projectId);
+  }
+  const limits = { regularHours: 24, overtimeHours: 24, nightDiffHours: 24, tardinessMinutes: 24 * 60 };
+  for (const [key, max] of Object.entries(limits)) {
+    if (!(key in out)) continue;
+    const n = out[key] === '' || out[key] === null || out[key] === undefined ? 0 : Number(out[key]);
+    if (!Number.isFinite(n) || n < 0 || n > max) return { error: `${key} must be between 0 and ${max}` };
+    out[key] = n;
+  }
+  if ((Number(out.regularHours) || 0) + (Number(out.overtimeHours) || 0) > 24) return { error: 'Regular plus overtime hours cannot exceed 24' };
+  for (const key of ['timeIn', 'timeOut', 'remarks', 'projectName']) {
+    if (key in out) out[key] = String(out[key] ?? '').slice(0, key === 'remarks' ? 1000 : 200);
+  }
+  if ('isAbsent' in out) out.isAbsent = !!out.isAbsent;
+  if ('clockInLocation' in out) out.clockInLocation = sanitizeLocation(out.clockInLocation);
+  if ('clockOutLocation' in out) out.clockOutLocation = sanitizeLocation(out.clockOutLocation);
+  return { fields: out, isAdmin };
+}
+// A holiday day type must match the calendar: a regular-holiday claim needs a
+// regular holiday that day, a double holiday needs two entries, and a special
+// holiday needs any entry. Returns an error message or null.
+async function holidayDayTypeProblem(date, dayType) {
+  if (!/HOLIDAY/.test(String(dayType))) return null;
+  const snap = await db.collection('payroll_holidays').where('date', '==', String(date)).get();
+  const types = snap.docs.map((d) => String((d.data() || {}).type || '').toUpperCase());
+  const notInCalendar = `${date} is not in the holiday calendar; ask an admin to add it or use another day type.`;
+  if (!types.length) return notInCalendar;
+  const regular = types.filter((t) => t.startsWith('REGULAR')).length;
+  if (dayType === 'REGULAR_HOLIDAY' && !regular) return `${date} is a special holiday in the calendar, not a regular one.`;
+  if (dayType === 'DOUBLE_HOLIDAY' && types.length < 2 && !types.some((t) => t.includes('DOUBLE'))) {
+    return `${date} is not a double holiday in the calendar.`;
+  }
+  return null;
+}
+// Ids become part of a document id and of equality queries, so they must be
+// plain strings (an array or object would slip past both).
+const isPlainId = (v) => typeof v === 'string' && /^[A-Za-z0-9_-]{1,120}$/.test(v);
 
 app.post('/api/dtr', async (req, res) => {
   const user = await getCurrentUser(req);
   if (!user || !isActiveUser(user)) return res.status(401).json({ error: 'Unauthorized' });
   const { employeeId, entryDate, timeIn, timeOut, dayType, regularHours, overtimeHours, nightDiffHours, isAbsent, tardinessMinutes, remarks, clockInLocation, clockOutLocation, projectId, projectName } = req.body;
   if (!employeeId || !entryDate || !dayType) return res.status(400).json({ error: 'employeeId, entryDate, and dayType are required' });
+  if (!isPlainId(employeeId) || typeof entryDate !== 'string' || typeof dayType !== 'string') {
+    return res.status(400).json({ error: 'employeeId, entryDate and dayType must be plain text' });
+  }
+  if (projectId !== undefined && projectId !== null && projectId !== '' && !isPlainId(String(projectId))) {
+    return res.status(400).json({ error: 'Invalid projectId' });
+  }
   // Non-admin users can only create entries for themselves
   const isAdmin = user.role === 'superadmin' || user.role === 'admin';
   if (!isAdmin && String(employeeId) !== String(user.id)) return res.status(403).json({ error: 'Forbidden' });
@@ -6627,26 +7312,49 @@ app.post('/api/dtr', async (req, res) => {
     .where('entryDate', '==', entryDate)
     .get();
   if (!existing.empty) return res.status(409).json({ error: `DTR entry already exists for ${entryDate}. Load and edit it instead.` });
+  const vetted = await vetDtrFields({ entryDate, timeIn, timeOut, dayType, regularHours, overtimeHours, nightDiffHours, isAbsent, tardinessMinutes, remarks, projectName, clockInLocation, clockOutLocation }, { isAdmin });
+  if (vetted.error) return res.status(400).json({ error: vetted.error });
+  if (!isAdmin) {
+    const holidayProblem = await holidayDayTypeProblem(entryDate, dayType);
+    if (holidayProblem) return res.status(400).json({ error: holidayProblem });
+  }
   try {
+    const v = vetted.fields;
     const entry = {
       employeeId,
       entryDate,
-      timeIn: timeIn || '',
-      timeOut: timeOut || '',
+      timeIn: v.timeIn || '',
+      timeOut: v.timeOut || '',
       dayType,
-      regularHours: Number(regularHours) || 0,
-      overtimeHours: Number(overtimeHours) || 0,
-      nightDiffHours: Number(nightDiffHours) || 0,
+      regularHours: v.regularHours || 0,
+      overtimeHours: v.overtimeHours || 0,
+      nightDiffHours: v.nightDiffHours || 0,
       isAbsent: !!isAbsent,
-      tardinessMinutes: Number(tardinessMinutes) || 0,
-      remarks: remarks || '',
-      projectId: projectId || null,
-      projectName: projectName || null,
-      clockInLocation: sanitizeLocation(clockInLocation),
-      clockOutLocation: sanitizeLocation(clockOutLocation),
+      tardinessMinutes: v.tardinessMinutes || 0,
+      remarks: v.remarks || '',
+      projectId: projectId ? String(projectId) : null,
+      projectName: v.projectName || null,
+      clockInLocation: v.clockInLocation,
+      clockOutLocation: v.clockOutLocation,
       submittedAt: new Date().toISOString(),
     };
-    const ref = await db.collection('dtr_entries').add(entry);
+    // One document per person per day: the id is fixed, so two requests at the
+    // same moment can't both create an entry (the query above covers entries
+    // made before ids were fixed).
+    const ref = db.collection('dtr_entries').doc(`${employeeId}_${entryDate}`);
+    try {
+      await ref.create(entry);
+    } catch (e) {
+      if (!e || (e.code !== 6 && e.code !== 'already-exists')) throw e;
+      // The fixed id is taken. If that entry was since moved to another date
+      // by an edit, this date is free: store under a generated id instead.
+      const holder = await ref.get();
+      if (!holder.exists || (holder.data() || {}).entryDate === entryDate) {
+        return res.status(409).json({ error: `DTR entry already exists for ${entryDate}. Load and edit it instead.` });
+      }
+      const added = await db.collection('dtr_entries').add(entry);
+      return res.status(201).json({ ...entry, id: added.id });
+    }
     res.status(201).json({ ...entry, id: ref.id });
   } catch (e) {
     console.error('POST /api/dtr error:', e);
@@ -6669,10 +7377,26 @@ app.put('/api/dtr/:id', async (req, res) => {
     if (!isAdmin && await isDtrDateLocked(data.employeeId, data.entryDate)) {
       return res.status(409).json({ error: 'This date is in a paid payroll period and is locked.' });
     }
-    const { employeeId, id: _id, ...updates } = req.body;
-    // Normalize location payloads so we never store arbitrary client objects.
-    if ('clockInLocation' in updates) updates.clockInLocation = sanitizeLocation(updates.clockInLocation);
-    if ('clockOutLocation' in updates) updates.clockOutLocation = sanitizeLocation(updates.clockOutLocation);
+    // Only known fields, checked like a new entry (locations are sanitised there too).
+    const vetted = await vetDtrFields(req.body || {}, { isAdmin });
+    if (vetted.error) return res.status(400).json({ error: vetted.error });
+    const updates = vetted.fields;
+    const merged = { ...data, ...updates };
+    if ((Number(merged.regularHours) || 0) + (Number(merged.overtimeHours) || 0) > 24) {
+      return res.status(400).json({ error: 'Regular plus overtime hours cannot exceed 24' });
+    }
+    if ('entryDate' in updates && updates.entryDate !== data.entryDate) {
+      // Moving an entry is a new date: same lock and one-entry-per-day rules as creating one.
+      if (!isAdmin && await isDtrDateLocked(data.employeeId, updates.entryDate)) {
+        return res.status(409).json({ error: 'That date is in a paid payroll period and is locked.' });
+      }
+      const clash = await db.collection('dtr_entries').where('employeeId', '==', data.employeeId).where('entryDate', '==', updates.entryDate).get();
+      if (clash.docs.some((d) => d.id !== id)) return res.status(409).json({ error: `A DTR entry already exists for ${updates.entryDate}.` });
+    }
+    if (!isAdmin && ('dayType' in updates || 'entryDate' in updates)) {
+      const holidayProblem = await holidayDayTypeProblem(merged.entryDate, merged.dayType);
+      if (holidayProblem) return res.status(400).json({ error: holidayProblem });
+    }
     updates.submittedAt = new Date().toISOString();
     await docRef.update(updates);
     const updated = await docRef.get();
@@ -6996,9 +7720,11 @@ app.get('/api/onedrive/health', async (req, res) => {
   try {
     const token = await getGraphAppToken();
     const driveId = await resolveCorporateDriveId(token);
-    res.json({ ok: true, owner: process.env.ONEDRIVE_DRIVE_OWNER, driveId, tokenCached: true });
+    // Which account and drive back the app is admin detail.
+    res.json(isAdminRole(user) ? { ok: true, owner: process.env.ONEDRIVE_DRIVE_OWNER, driveId, tokenCached: true } : { ok: true });
   } catch (err) {
-    res.status(500).json({ ok: false, error: err.message });
+    console.error('[onedrive] health', err.message);
+    res.status(500).json({ ok: false, error: 'OneDrive is not reachable' });
   }
 });
 
@@ -7058,24 +7784,74 @@ const ONEDRIVE_ALLOWED_ROOTS = (() => {
   return list.map((s) => s.trim().toLowerCase()).filter(Boolean);
 })();
 
-function isAllowedDriveRoot(name) {
+function isAllowedDriveRoot(name, user) {
   const root = String(name || '').trim().toLowerCase();
-  return !ONEDRIVE_BLOCKED_ROOTS.includes(root) && ONEDRIVE_ALLOWED_ROOTS.includes(root);
+  return !ONEDRIVE_BLOCKED_ROOTS.includes(root) && ONEDRIVE_ALLOWED_ROOTS.includes(root) && !driveRootRefusedFor(user, root, false);
+}
+
+// Some top-level folders are for some roles only. '00 Finance' holds invoice
+// evidence and BIR forms (admins and the tax filer). Viewers and phone-scanner
+// sessions only file receipts, so they write only into the receipt folders.
+// (The tax filer's only upload, BIR 2307 evidence, is limited in /upload.)
+const ONEDRIVE_FINANCE_ROOTS = ['00 finance'];
+const ONEDRIVE_RECEIPT_ROOTS = (() => {
+  const env = (typeof process !== 'undefined' && process.env) || {};
+  const list = ['00 Overhead Receipts', 'Project Receipts', 'Liquidation Receipts', 'Cash Advance Receipts'];
+  if (env.ONEDRIVE_INBOX_ROOT) list.push(String(env.ONEDRIVE_INBOX_ROOT).replace(/\\/g, '/').split('/').map((s) => s.trim()).filter(Boolean)[0] || '');
+  return list.map((s) => s.trim().toLowerCase()).filter(Boolean);
+})();
+// The proposal archive holds quotations with costs and markup: not for
+// viewers (unless ticked for Project Monitoring), the tax filer or a phone
+// scanner. Viewers also file service reports, whose photos go into the
+// project's execution folder, so that is the one other place they add files.
+const ONEDRIVE_PROPOSAL_ROOTS = ['00 proposal'];
+const ONEDRIVE_EXECUTION_ROOTS = (() => {
+  const env = (typeof process !== 'undefined' && process.env) || {};
+  const list = ['01 Execution'];
+  if (env.ONEDRIVE_EXECUTION_ROOT) list.push(String(env.ONEDRIVE_EXECUTION_ROOT).replace(/\\/g, '/').split('/').map((s) => s.trim()).filter(Boolean)[0] || '');
+  return list.map((s) => s.trim().toLowerCase()).filter(Boolean);
+})();
+function driveRootRefusedFor(user, rootName, write) {
+  if (!user) return false;
+  const root = String(rootName || '').trim().toLowerCase();
+  const role = user.role;
+  if (ONEDRIVE_FINANCE_ROOTS.includes(root) && !['superadmin', 'admin', 'tax_filer'].includes(role)) return true;
+  if (ONEDRIVE_PROPOSAL_ROOTS.includes(root)
+    && (user.scannerScope || role === 'tax_filer' || (role === 'viewer' && !user.project_monitoring))) return true;
+  if (!write) return false;
+  if (user.scannerScope) return !ONEDRIVE_RECEIPT_ROOTS.includes(root);
+  if (role === 'viewer') return !ONEDRIVE_RECEIPT_ROOTS.includes(root) && !ONEDRIVE_EXECUTION_ROOTS.includes(root);
+  return false;
 }
 
 // An empty path is the drive root itself (listing it is filtered separately).
-function isBlockedDrivePath(drivePath) {
+// With a user, also applies that role's folder limits (write: the path is
+// being changed or written into).
+function isBlockedDrivePath(drivePath, user = null, write = false) {
   const segments = String(drivePath || '').replace(/\\/g, '/').split('/').map((s) => s.trim()).filter(Boolean);
   if (segments.some((s) => s === '.' || s === '..')) return true; // URL parsing would resolve these
   if (segments.length === 0) return false;
-  if (isAllowedDriveRoot(segments[0])) return false;
+  if (isAllowedDriveRoot(segments[0]) && !driveRootRefusedFor(user, segments[0], write)) return false;
   console.warn('[onedrive] refused a path outside the allowed folders, under:', segments[0]);
   return true;
 }
 
+// Paths written to (upload, ensure-folder, move destination) must name an
+// allowed top-level folder: an empty path or '/' would write at the drive root.
+function isWritableDrivePath(drivePath, user = null) {
+  const segments = String(drivePath || '').replace(/\\/g, '/').split('/').map((s) => s.trim()).filter(Boolean);
+  return segments.length > 0 && !isBlockedDrivePath(drivePath, user, true);
+}
+
 // Uses parentReference.path when Graph sends it; otherwise walks up parent ids
 // until the drive root, remembering the top-level folder name on the way.
-async function isBlockedDriveItem(token, driveId, itemId) {
+// mode: 'read' (look at an item), 'container' (create inside it: never the
+// drive root itself) or 'modify' (delete/rename/move/overwrite: never the root
+// nor one of the top-level folders, so nobody can remove "01 Execution").
+// 'list' is 'read' except at the drive root, which is listed only by path
+// (that listing hides the folders the app doesn't use).
+async function isBlockedDriveItem(token, driveId, itemId, mode = 'read', user = null) {
+  const write = mode === 'container' || mode === 'modify';
   let id = itemId;
   let topLevelName = null;
   for (let depth = 0; depth < 20; depth++) {
@@ -7086,13 +7862,18 @@ async function isBlockedDriveItem(token, driveId, itemId) {
     if (r.status === 404 && depth === 0) return false; // the real call 404s the same way
     if (!r.ok) throw new Error('item lookup failed ' + r.status);
     const item = await r.json();
-    if (item.root) return depth > 0 && isBlockedDrivePath(topLevelName);
+    if (item.root) {
+      if (depth === 0) return true; // the drive root itself is never handed out by id (it is listed by path only)
+      if (depth === 1 && mode === 'modify') return true;
+      return isBlockedDrivePath(topLevelName, user, write);
+    }
     const parent = item.parentReference || {};
     const at = typeof parent.path === 'string' ? parent.path.indexOf('root:') : -1;
     if (at !== -1) {
       let relative = parent.path.slice(at + 'root:'.length);
       try { relative = decodeURIComponent(relative); } catch (_) { /* keep as-is */ }
-      return isBlockedDrivePath(`${relative}/${item.name || ''}`);
+      if (mode === 'modify' && relative.split('/').filter(Boolean).length === 0) return true; // a top-level folder
+      return isBlockedDrivePath(`${relative}/${item.name || ''}`, user, write);
     }
     if (!parent.id) return true; // can't tell where it lives
     topLevelName = item.name || '';
@@ -7109,16 +7890,158 @@ const ONEDRIVE_BLOCKED_RESPONSE = { error: 'This OneDrive folder is not availabl
 const ONEDRIVE_BLOCKED_UPLOAD_EXTENSIONS = new Set([
   'html', 'htm', 'xhtml', 'shtml', 'mht', 'mhtml', 'svg', 'svgz', 'xml', 'xsl', 'xslt', 'js', 'mjs', 'hta',
   'exe', 'msi', 'bat', 'cmd', 'com', 'ps1', 'psm1', 'vbs', 'vbe', 'wsf', 'scr', 'pif', 'jar', 'lnk', 'reg', 'dll', 'cpl',
+  'xht', 'jse', 'wsh', 'msc', 'msp', 'scf', 'inf', 'chm', 'application', 'appref-ms', 'gadget', 'iso', 'img', 'vhd', 'vhdx',
+  'library-ms', 'search-ms', 'searchconnector-ms', 'settingcontent-ms', 'xbap', 'swf', 'website', 'desktop', 'sh',
+  'xll', 'rdp', 'msix', 'msixbundle', 'appx', 'appxbundle', 'appinstaller', 'sct', 'wsc', 'cab', 'jnlp', 'docm', 'dotm',
 ]);
 const ONEDRIVE_MAX_UPLOAD_BYTES = 30 * 1024 * 1024;
-function uploadProblem(filename, contentBase64) {
-  const name = String(filename || '');
-  if (!name || /[\\/]/.test(name) || name === '.' || name === '..') return 'Invalid file name';
+// Checked on upload and on every rename or move that sets a name, so a
+// stored receipt.jpg can't be renamed into receipt.html. (Project attachments
+// take engineering files of many kinds, so this refuses known-dangerous types
+// rather than allowing a short list.)
+// Windows and OneDrive drop trailing dots and spaces ('a.html. ' is 'a.html'),
+// so every check looks at the name as it will be stored.
+const storedFileName = (filename) => String(filename || '').replace(/[\s.]+$/, '');
+const isShortcutName = (filename) => /\.url$/i.test(storedFileName(filename));
+// allowShortcut: only an upload may create a .url (its content is checked
+// there); a rename or move can never turn a file into one.
+function fileNameProblem(filename, { allowShortcut = false } = {}) {
+  const name = storedFileName(filename);
+  if (!name || /[\\/]/.test(String(filename)) || filename === '.' || filename === '..') return 'Invalid file name';
   const ext = name.includes('.') ? name.toLowerCase().split('.').pop().trim() : '';
-  if (ONEDRIVE_BLOCKED_UPLOAD_EXTENSIONS.has(ext)) return `.${ext} files can't be uploaded`;
+  if (ONEDRIVE_BLOCKED_UPLOAD_EXTENSIONS.has(ext)) return `.${ext} files can't be stored here`;
+  if (ext === 'url' && !allowShortcut) return 'A shortcut can only be created by the app';
+  return null;
+}
+// A .url file is opened by Windows: only a plain shortcut to the company's
+// SharePoint/OneDrive is accepted (an IconFile or a file:// link could leak
+// the opener's Windows credentials or run something).
+// driveHost (the company drive's own web host, once known) narrows the link to
+// the company's tenant: 'acme-my.sharepoint.com' also allows 'acme.sharepoint.com'.
+function shortcutProblem(contentBase64, driveHost = '') {
+  const text = Buffer.from(String(contentBase64 || ''), 'base64').toString('utf8');
+  // A lone CR is a line break to Windows too, so split on it and refuse any
+  // other control character (a hidden second key such as IconFile=).
+  const lines = text.split(/\r\n|\r|\n/).map((l) => l.trim()).filter(Boolean);
+  // eslint-disable-next-line no-control-regex
+  if (/[\u0000-\u0008\u000b\u000c\u000e-\u001f\u0085\u2028\u2029]/.test(text)) return 'A shortcut may only hold a link';
+  if (lines[0] !== '[InternetShortcut]' || lines.length !== 2 || !/^URL=/i.test(lines[1])) return 'A shortcut may only hold a link';
+  let url;
+  try { url = new URL(lines[1].slice(4)); } catch (_) { return 'A shortcut may only hold a link'; }
+  const host = url.hostname.toLowerCase();
+  if (url.protocol !== 'https:' || url.username || url.password) return 'A shortcut may only link to the company OneDrive';
+  const tenantHosts = (process.env.ONEDRIVE_SHORTCUT_HOSTS || '').split(',').map((h) => h.trim().toLowerCase()).filter(Boolean);
+  if (driveHost) tenantHosts.push(driveHost, driveHost.replace(/-my\.sharepoint\.com$/, '.sharepoint.com'));
+  const allowed = tenantHosts.length
+    ? tenantHosts.includes(host)
+    : (host.endsWith('.sharepoint.com') || host === 'onedrive.live.com' || host.endsWith('.onedrive.com'));
+  if (!allowed) return 'A shortcut may only link to the company OneDrive';
+  return null;
+}
+function uploadProblem(filename, contentBase64) {
+  const nameProblem = fileNameProblem(filename, { allowShortcut: true });
+  if (nameProblem) return nameProblem;
   if (typeof contentBase64 !== 'string') return 'contentBase64 must be a string';
   if (Math.floor(contentBase64.length * 3 / 4) > ONEDRIVE_MAX_UPLOAD_BYTES) return 'File is too large (30 MB max)';
+  if (isShortcutName(filename)) return shortcutProblem(contentBase64, corporateDriveHost);
   return null;
+}
+
+// The drive only knows "the app" put a file there, so the app keeps its own
+// note of who did. Best-effort: a failed note never fails the upload.
+const driveUploadRef = (itemId) => db.collection('onedrive_uploads').doc(encodeURIComponent(String(itemId)));
+async function recordDriveUpload(itemId, user) {
+  if (!itemId || !user) return;
+  try {
+    await driveUploadRef(itemId).set({ by: String(user.id), at: new Date().toISOString() });
+  } catch (err) {
+    console.warn('[onedrive] could not note who uploaded an item:', err.message);
+  }
+}
+
+// Graph's upload replaces a file of the same name. A person may replace a
+// file they uploaded themselves (re-exporting a quotation); anyone else's file
+// is left alone and the new one gets its own name ("receipt 1.jpg"). Admins
+// replace, except from a phone-scanner session.
+async function uploadConflictQuery(user, { token, driveId, folderId, filename } = {}) {
+  if (isAdminRole(user) && !user.scannerScope) return '';
+  const keep = '?@microsoft.graph.conflictBehavior=rename';
+  if (!token || !driveId || !folderId || !filename) return keep;
+  try {
+    const r = await fetch(
+      `https://graph.microsoft.com/v1.0/drives/${driveId}/items/${encodeURIComponent(folderId)}:/${encodeURIComponent(filename)}?$select=id,file`,
+      { headers: { Authorization: 'Bearer ' + token } }
+    );
+    if (!r.ok) return keep;
+    const existing = await r.json();
+    if (!existing.id || !existing.file) return keep;
+    const note = await driveUploadRef(existing.id).get();
+    return note.exists && String((note.data() || {}).by) === String(user.id) ? '' : keep;
+  } catch (_) {
+    return keep;
+  }
+}
+
+// Deleting, moving, renaming or overwriting something on the drive. Admins
+// may; anyone else only under these rules (returns the refusal, or null):
+//  - a folder near the top of the drive is structure, not theirs to change
+//    (project folders, which staff move when a project is won, sit below);
+//  - a folder is deleted only when empty;
+//  - a file the app noted an uploader for belongs to that person;
+//  - an older file (no note) can't be a payment proof, nor a receipt filed
+//    under someone else's submitted liquidation.
+const ONEDRIVE_PROOF_ROOTS = ['cash advance proofs', 'reimbursement proofs'];
+const ONEDRIVE_STRUCTURE_DEPTH = (() => {
+  const env = (typeof process !== 'undefined' && process.env) || {};
+  const depth = {};
+  for (const root of [env.ONEDRIVE_PROPOSAL_ROOT || '00 Proposal/IO Proposal', env.ONEDRIVE_EXECUTION_ROOT || '01 Execution']) {
+    const segments = String(root).replace(/\\/g, '/').split('/').map((s) => s.trim()).filter(Boolean);
+    if (segments.length) depth[segments[0].toLowerCase()] = segments.length;
+  }
+  return depth;
+})();
+async function driveModifyRefusal(token, driveId, itemId, user, op) {
+  if (isAdminRole(user) && !user.scannerScope) return null;
+  const r = await fetch(
+    `https://graph.microsoft.com/v1.0/drives/${driveId}/items/${encodeURIComponent(itemId)}?$select=id,name,folder,file,parentReference`,
+    { headers: { Authorization: 'Bearer ' + token } }
+  );
+  if (r.status === 404) return null; // the real call 404s the same way
+  if (!r.ok) throw new Error('item lookup failed ' + r.status);
+  const item = await r.json();
+  const parentPath = String((item.parentReference || {}).path || '');
+  const at = parentPath.indexOf('root:');
+  let relative = at === -1 ? '' : parentPath.slice(at + 'root:'.length);
+  try { relative = decodeURIComponent(relative); } catch (_) { /* keep as-is */ }
+  const segments = relative.split('/').filter(Boolean);
+  const top = String(segments[0] || item.name || '').trim().toLowerCase();
+  if (item.folder) {
+    const depth = at === -1 ? Infinity : segments.length + 1;
+    const structureDepth = ONEDRIVE_STRUCTURE_DEPTH[top] ?? 2;
+    if (depth <= structureDepth) return 'Only an admin can change this folder';
+    if (op === 'delete' && Number(item.folder.childCount) > 0) return 'Only an admin can delete a folder that still has files in it';
+    return null;
+  }
+  const note = await driveUploadRef(item.id || itemId).get();
+  if (note.exists) {
+    return String((note.data() || {}).by) === String(user.id) ? null : 'Only the person who uploaded this file, or an admin, can change it';
+  }
+  if (ONEDRIVE_PROOF_ROOTS.includes(top)) return 'Only an admin can change a payment proof';
+  if (top === 'liquidation receipts' && segments.length) {
+    const filed = await db.collection('liquidations').where('form_no', '==', segments[segments.length - 1]).limit(3).get();
+    if (filed.docs.some((d) => (d.data() || {}).status === 'submitted' && String((d.data() || {}).user_id) !== String(user.id))) {
+      return 'These receipts belong to another person\'s submitted liquidation';
+    }
+  }
+  return null;
+}
+const refuseDriveModify = (res, reason) => res.status(403).json({ error: reason, blocked: true });
+// An image, by its first bytes (JPEG, PNG or WebP): what a rotated receipt is.
+function isImageBytes(buf) {
+  if (!buf || buf.length < 12) return false;
+  if (buf[0] === 0xff && buf[1] === 0xd8 && buf[2] === 0xff) return true;
+  if (buf[0] === 0x89 && buf[1] === 0x50 && buf[2] === 0x4e && buf[3] === 0x47) return true;
+  return buf.toString('latin1', 0, 4) === 'RIFF' && buf.toString('latin1', 8, 12) === 'WEBP';
 }
 
 function contentTypeForFilename(filename) {
@@ -7139,7 +8062,10 @@ app.post('/api/onedrive/upload', async (req, res) => {
   }
   const problem = uploadProblem(filename, contentBase64);
   if (problem) return res.status(400).json({ error: problem });
-  if (isBlockedDrivePath(folderPath)) return res.status(403).json(ONEDRIVE_BLOCKED_RESPONSE);
+  if (!isWritableDrivePath(folderPath, user)) return res.status(403).json(ONEDRIVE_BLOCKED_RESPONSE);
+  // The tax filer uploads only BIR 2307 evidence, and only against an invoice
+  // (which decides the folder); checked again below.
+  if (user.role === 'tax_filer' && (req.body.financeEvidenceType !== 'bir2307' || !req.body.financeInvoiceId)) return res.status(403).json({ error: 'Forbidden' });
   try {
     if (req.body.financeEvidenceType) {
       const { TYPES } = require('./server/financeEvidence');
@@ -7155,9 +8081,16 @@ app.post('/api/onedrive/upload', async (req, res) => {
         db, fetch, token, driveId, invoiceId: req.body.financeInvoiceId, root: folderPath,
       })
       : await ensureFolderByPath(token, driveId, folderPath);
+    // An invoice's evidence folder comes from a stored project field: make
+    // sure it is inside the folders the app may write to.
+    if (req.body.financeEvidenceType && req.body.financeInvoiceId
+      && await isBlockedDriveItem(token, driveId, folder.id, 'container', user)) return res.status(403).json(ONEDRIVE_BLOCKED_RESPONSE);
+    // The drive's host is known by now: re-check a shortcut against it.
+    if (isShortcutName(filename) && shortcutProblem(contentBase64, corporateDriveHost)) return res.status(400).json({ error: shortcutProblem(contentBase64, corporateDriveHost) });
     const buf = Buffer.from(contentBase64, 'base64');
+    const conflict = await uploadConflictQuery(user, { token, driveId, folderId: folder.id, filename });
     const r = await fetch(
-      `https://graph.microsoft.com/v1.0/drives/${driveId}/items/${encodeURIComponent(folder.id)}:/${encodeURIComponent(filename)}:/content`,
+      `https://graph.microsoft.com/v1.0/drives/${driveId}/items/${encodeURIComponent(folder.id)}:/${encodeURIComponent(filename)}:/content${conflict}`,
       { method: 'PUT', headers: { Authorization: 'Bearer ' + token, 'Content-Type': contentTypeForFilename(filename) }, body: buf }
     );
     if (!r.ok) {
@@ -7165,7 +8098,9 @@ app.post('/api/onedrive/upload', async (req, res) => {
       throw new Error(`Upload failed (${r.status}): ${t.slice(0, 300)}`);
     }
     const data = await r.json();
-    res.json({ ok: true, id: data.id, webUrl: data.webUrl, driveId });
+    await recordDriveUpload(data.id, user);
+    // The drive id is only of use to the finance evidence pages.
+    res.json({ ok: true, id: data.id, webUrl: data.webUrl, name: data.name || filename, ...(isAdminRole(user) || user.role === 'tax_filer' ? { driveId } : {}) });
   } catch (err) {
     console.error('[onedrive]', req.method, req.path, err.message); res.status(502).json({ error: 'OneDrive operation failed' });
   }
@@ -7178,7 +8113,9 @@ app.delete('/api/onedrive/item/:id', async (req, res) => {
   try {
     const token = await getGraphAppToken();
     const driveId = await resolveCorporateDriveId(token);
-    if (await isBlockedDriveItem(token, driveId, req.params.id)) return res.status(403).json(ONEDRIVE_BLOCKED_RESPONSE);
+    if (await isBlockedDriveItem(token, driveId, req.params.id, 'modify', user)) return res.status(403).json(ONEDRIVE_BLOCKED_RESPONSE);
+    const refusal = await driveModifyRefusal(token, driveId, req.params.id, user, 'delete');
+    if (refusal) return refuseDriveModify(res, refusal);
     const r = await fetch(
       `https://graph.microsoft.com/v1.0/drives/${driveId}/items/${encodeURIComponent(req.params.id)}`,
       { method: 'DELETE', headers: { Authorization: 'Bearer ' + token } }
@@ -7200,7 +8137,7 @@ app.get('/api/onedrive/item/:id/thumbnail', async (req, res) => {
   try {
     const token = await getGraphAppToken();
     const driveId = await resolveCorporateDriveId(token);
-    if (await isBlockedDriveItem(token, driveId, req.params.id)) return res.status(403).json(ONEDRIVE_BLOCKED_RESPONSE);
+    if (await isBlockedDriveItem(token, driveId, req.params.id, 'read', user)) return res.status(403).json(ONEDRIVE_BLOCKED_RESPONSE);
     const r = await fetch(
       `https://graph.microsoft.com/v1.0/drives/${driveId}/items/${encodeURIComponent(req.params.id)}/thumbnails/0/medium`,
       { headers: { Authorization: 'Bearer ' + token } }
@@ -7222,7 +8159,7 @@ app.get('/api/onedrive/item/:id/content', async (req, res) => {
   try {
     const token = await getGraphAppToken();
     const driveId = await resolveCorporateDriveId(token);
-    if (await isBlockedDriveItem(token, driveId, req.params.id)) return res.status(403).json(ONEDRIVE_BLOCKED_RESPONSE);
+    if (await isBlockedDriveItem(token, driveId, req.params.id, 'read', user)) return res.status(403).json(ONEDRIVE_BLOCKED_RESPONSE);
     const r = await fetch(
       `https://graph.microsoft.com/v1.0/drives/${driveId}/items/${encodeURIComponent(req.params.id)}/content`,
       { headers: { Authorization: 'Bearer ' + token } }
@@ -7232,7 +8169,12 @@ app.get('/api/onedrive/item/:id/content', async (req, res) => {
       throw new Error(`Content fetch failed (${r.status}): ${t.slice(0, 300)}`);
     }
     const ab = await r.arrayBuffer();
+    // The app reads this as a blob; opened directly, it must download, never
+    // render as a page on the API's origin.
     res.set('Content-Type', r.headers.get('content-type') || 'application/octet-stream');
+    res.set('Content-Disposition', 'attachment');
+    res.set('X-Content-Type-Options', 'nosniff');
+    res.set('Content-Security-Policy', "sandbox; default-src 'none'");
     res.send(Buffer.from(ab));
   } catch (err) {
     console.error('[onedrive]', req.method, req.path, err.message); res.status(502).json({ error: 'OneDrive operation failed' });
@@ -7253,8 +8195,19 @@ app.put('/api/onedrive/item/:id/content', async (req, res) => {
   try {
     const token = await getGraphAppToken();
     const driveId = await resolveCorporateDriveId(token);
-    if (await isBlockedDriveItem(token, driveId, req.params.id)) return res.status(403).json(ONEDRIVE_BLOCKED_RESPONSE);
+    if (await isBlockedDriveItem(token, driveId, req.params.id, 'modify', user)) return res.status(403).json(ONEDRIVE_BLOCKED_RESPONSE);
     const buf = Buffer.from(contentBase64, 'base64');
+    // This route exists to save a rotated receipt picture: it only ever puts
+    // an image onto an existing image, never onto a PDF, a shortcut or a folder.
+    const meta = await fetch(`https://graph.microsoft.com/v1.0/drives/${driveId}/items/${encodeURIComponent(req.params.id)}?$select=name,file`, { headers: { Authorization: 'Bearer ' + token } });
+    if (meta.status === 404) return res.status(404).json({ error: 'File not found' });
+    if (!meta.ok) throw new Error('item lookup failed ' + meta.status);
+    const target = await meta.json();
+    if (!target.file || !/\.(jpe?g|png|webp)$/i.test(storedFileName(target.name)) || !isImageBytes(buf)) {
+      return res.status(400).json({ error: 'Only a picture can be replaced, and only with a picture' });
+    }
+    const refusal = await driveModifyRefusal(token, driveId, req.params.id, user, 'overwrite');
+    if (refusal) return refuseDriveModify(res, refusal);
     const r = await fetch(
       `https://graph.microsoft.com/v1.0/drives/${driveId}/items/${encodeURIComponent(req.params.id)}/content`,
       { method: 'PUT', headers: { Authorization: 'Bearer ' + token, 'Content-Type': 'image/jpeg' }, body: buf }
@@ -7276,7 +8229,7 @@ app.post('/api/onedrive/ensure-folder', async (req, res) => {
   if (!user) return res.status(401).json({ error: 'Unauthorized' });
   const { path: folderPath } = req.body || {};
   if (!folderPath) return res.status(400).json({ error: 'path is required' });
-  if (isBlockedDrivePath(folderPath)) return res.status(403).json(ONEDRIVE_BLOCKED_RESPONSE);
+  if (!isWritableDrivePath(folderPath, user)) return res.status(403).json(ONEDRIVE_BLOCKED_RESPONSE);
   try {
     const token = await getGraphAppToken();
     const driveId = await resolveCorporateDriveId(token);
@@ -7293,11 +8246,19 @@ app.post('/api/onedrive/move', async (req, res) => {
   if (!user) return res.status(401).json({ error: 'Unauthorized' });
   const { itemId, destPath, name } = req.body || {};
   if (!itemId || !destPath) return res.status(400).json({ error: 'itemId and destPath are required' });
-  if (isBlockedDrivePath(destPath)) return res.status(403).json(ONEDRIVE_BLOCKED_RESPONSE);
+  if (!isWritableDrivePath(destPath, user)) return res.status(403).json(ONEDRIVE_BLOCKED_RESPONSE);
   try {
     const token = await getGraphAppToken();
     const driveId = await resolveCorporateDriveId(token);
-    if (await isBlockedDriveItem(token, driveId, itemId)) return res.status(403).json(ONEDRIVE_BLOCKED_RESPONSE);
+    if (await isBlockedDriveItem(token, driveId, itemId, 'modify', user)) return res.status(403).json(ONEDRIVE_BLOCKED_RESPONSE);
+    const refusal = await driveModifyRefusal(token, driveId, itemId, user, 'move');
+    if (refusal) return refuseDriveModify(res, refusal);
+    if (name) {
+      const kind = await fetch(`https://graph.microsoft.com/v1.0/drives/${driveId}/items/${encodeURIComponent(itemId)}?$select=folder`, { headers: { Authorization: 'Bearer ' + token } });
+      const isFolder = kind.ok && !!(await kind.json()).folder;
+      const moveNameProblem = isFolder ? null : fileNameProblem(name);
+      if (moveNameProblem) return res.status(400).json({ error: moveNameProblem });
+    }
     const dest = await ensureFolderByPath(token, driveId, destPath);
     const r = await fetch(
       `https://graph.microsoft.com/v1.0/drives/${driveId}/items/${encodeURIComponent(itemId)}`,
@@ -7332,7 +8293,15 @@ app.post('/api/onedrive/rename', async (req, res) => {
   try {
     const token = await getGraphAppToken();
     const driveId = await resolveCorporateDriveId(token);
-    if (await isBlockedDriveItem(token, driveId, itemId)) return res.status(403).json(ONEDRIVE_BLOCKED_RESPONSE);
+    if (await isBlockedDriveItem(token, driveId, itemId, 'modify', user)) return res.status(403).json(ONEDRIVE_BLOCKED_RESPONSE);
+    const refusal = await driveModifyRefusal(token, driveId, itemId, user, 'rename');
+    if (refusal) return refuseDriveModify(res, refusal);
+    // Renaming can't turn a stored file into a type uploads would refuse
+    // (receipt.jpg -> receipt.html). Folders have no such limit.
+    const kind = await fetch(`https://graph.microsoft.com/v1.0/drives/${driveId}/items/${encodeURIComponent(itemId)}?$select=folder`, { headers: { Authorization: 'Bearer ' + token } });
+    const isFolder = kind.ok && !!(await kind.json()).folder;
+    const renameProblem = isFolder ? null : fileNameProblem(safeName);
+    if (renameProblem) return res.status(400).json({ error: renameProblem });
     const r = await fetch(
       `https://graph.microsoft.com/v1.0/drives/${driveId}/items/${encodeURIComponent(itemId)}`,
       {
@@ -7365,15 +8334,18 @@ app.post('/api/onedrive/upload-by-id', async (req, res) => {
   try {
     const token = await getGraphAppToken();
     const driveId = await resolveCorporateDriveId(token);
-    if (await isBlockedDriveItem(token, driveId, folderId)) return res.status(403).json(ONEDRIVE_BLOCKED_RESPONSE);
+    if (await isBlockedDriveItem(token, driveId, folderId, 'container', user)) return res.status(403).json(ONEDRIVE_BLOCKED_RESPONSE);
+    if (isShortcutName(filename) && shortcutProblem(contentBase64, corporateDriveHost)) return res.status(400).json({ error: shortcutProblem(contentBase64, corporateDriveHost) });
     const buf = Buffer.from(contentBase64, 'base64');
+    const conflict = await uploadConflictQuery(user, { token, driveId, folderId, filename });
     const r = await fetch(
-      `https://graph.microsoft.com/v1.0/drives/${driveId}/items/${encodeURIComponent(folderId)}:/${encodeURIComponent(filename)}:/content`,
+      `https://graph.microsoft.com/v1.0/drives/${driveId}/items/${encodeURIComponent(folderId)}:/${encodeURIComponent(filename)}:/content${conflict}`,
       { method: 'PUT', headers: { Authorization: 'Bearer ' + token, 'Content-Type': contentTypeForFilename(filename) }, body: buf }
     );
     if (!r.ok) throw new Error('upload-by-id failed ' + r.status + ' ' + (await r.text()).slice(0, 300));
     const data = await r.json();
-    res.json({ ok: true, id: data.id, webUrl: data.webUrl });
+    await recordDriveUpload(data.id, user);
+    res.json({ ok: true, id: data.id, webUrl: data.webUrl, name: data.name || filename });
   } catch (err) {
     console.error('[onedrive]', req.method, req.path, err.message); res.status(502).json({ error: 'OneDrive operation failed' });
   }
@@ -7386,7 +8358,7 @@ app.get('/api/onedrive/item/:id', async (req, res) => {
   try {
     const token = await getGraphAppToken();
     const driveId = await resolveCorporateDriveId(token);
-    if (await isBlockedDriveItem(token, driveId, req.params.id)) return res.status(403).json(ONEDRIVE_BLOCKED_RESPONSE);
+    if (await isBlockedDriveItem(token, driveId, req.params.id, 'read', user)) return res.status(403).json(ONEDRIVE_BLOCKED_RESPONSE);
     const r = await fetch(
       `https://graph.microsoft.com/v1.0/drives/${driveId}/items/${encodeURIComponent(req.params.id)}?$select=id,webUrl,name`,
       { headers: { Authorization: 'Bearer ' + token } }
@@ -7405,7 +8377,7 @@ app.get('/api/onedrive/by-path', async (req, res) => {
   const user = await getCurrentUser(req);
   if (!user) return res.status(401).json({ error: 'Unauthorized' });
   if (!req.query.path) return res.status(400).json({ error: 'path is required' });
-  if (isBlockedDrivePath(req.query.path)) return res.status(403).json(ONEDRIVE_BLOCKED_RESPONSE);
+  if (isBlockedDrivePath(req.query.path, user)) return res.status(403).json(ONEDRIVE_BLOCKED_RESPONSE);
   try {
     const token = await getGraphAppToken();
     const driveId = await resolveCorporateDriveId(token);
@@ -7432,9 +8404,11 @@ app.get('/api/onedrive/children', async (req, res) => {
     const token = await getGraphAppToken();
     const driveId = await resolveCorporateDriveId(token);
     const id = req.query.id ? String(req.query.id) : '';
-    const path = req.query.path ? String(req.query.path) : '';
+    // '/' or blanks mean the drive root, exactly like no path at all (so the
+    // root listing below is always the filtered one).
+    const path = String(req.query.path || '').replace(/\\/g, '/').split('/').map((s) => s.trim()).filter(Boolean).join('/');
     const prefix = req.query.prefix ? String(req.query.prefix).toLowerCase() : '';
-    if (id ? await isBlockedDriveItem(token, driveId, id) : isBlockedDrivePath(path)) {
+    if (id === 'root' || (id ? await isBlockedDriveItem(token, driveId, id, 'list', user) : isBlockedDrivePath(path, user))) {
       return res.status(403).json(ONEDRIVE_BLOCKED_RESPONSE);
     }
     const enc = path ? path.split('/').map(encodeURIComponent).join('/') : '';
@@ -7449,7 +8423,7 @@ app.get('/api/onedrive/children', async (req, res) => {
     const d = await r.json();
     let items = (d.value || []).map(x => ({ id: x.id, webUrl: x.webUrl, name: x.name, isFolder: !!x.folder }));
     // At the drive root, show only the folders the app is allowed to use.
-    if (!id && !path) items = items.filter(x => isAllowedDriveRoot(x.name));
+    if (!id && !path) items = items.filter(x => isAllowedDriveRoot(x.name, user));
     if (prefix) items = items.filter(x => (x.name || '').toLowerCase().startsWith(prefix));
     res.json({ ok: true, items });
   } catch (err) {
@@ -7466,7 +8440,7 @@ app.post('/api/onedrive/child-folder', async (req, res) => {
   try {
     const token = await getGraphAppToken();
     const driveId = await resolveCorporateDriveId(token);
-    if (await isBlockedDriveItem(token, driveId, parentId)) return res.status(403).json(ONEDRIVE_BLOCKED_RESPONSE);
+    if (await isBlockedDriveItem(token, driveId, parentId, 'container', user)) return res.status(403).json(ONEDRIVE_BLOCKED_RESPONSE);
     const cr = await fetch(
       `https://graph.microsoft.com/v1.0/drives/${driveId}/items/${encodeURIComponent(parentId)}/children`,
       { method: 'POST', headers: { Authorization: 'Bearer ' + token, 'Content-Type': 'application/json' }, body: JSON.stringify({ name, folder: {}, '@microsoft.graph.conflictBehavior': 'fail' }) }
@@ -7509,7 +8483,7 @@ app.post('/api/onedrive/share', async (req, res) => {
     // The app token can resolve links to any drive in the tenant; only answer for
     // items on the corporate drive, inside the folders the app may use.
     const driveId = await resolveCorporateDriveId(token);
-    if (!d.parentReference || d.parentReference.driveId !== driveId || await isBlockedDriveItem(token, driveId, d.id)) {
+    if (!d.parentReference || d.parentReference.driveId !== driveId || await isBlockedDriveItem(token, driveId, d.id, 'read', user)) {
       return res.status(403).json(ONEDRIVE_BLOCKED_RESPONSE);
     }
     res.json({ ok: true, id: d.id, webUrl: d.webUrl, name: d.name, isFolder: !!d.folder });
@@ -7874,7 +8848,9 @@ app.post('/api/receipts/parse', async (req, res) => {
     const budget = await loginThrottle.hit('ai-receipt', String(user.id));
     if (budget.locked) return res.status(429).json({ ok: false, error: tooManyAttempts(budget.retryAfterMs) });
   } catch (e) {
-    console.warn('[receipts] rate-limit check failed, allowing:', e.message);
+    // Each call costs money: if the limit can't be checked, don't make the call.
+    console.warn('[receipts] rate-limit check failed, refusing:', e.message);
+    return res.status(503).json({ ok: false, error: 'Receipt reading is busy; try again in a moment' });
   }
 
   const { imageBase64, mimeType } = req.body || {};
@@ -7895,7 +8871,7 @@ app.post('/api/receipts/parse', async (req, res) => {
       return res.status(500).json({ ok: false, error: err.message });
     }
     console.error('[ReceiptParse Error]', err.message);
-    return res.status(502).json({ ok: false, error: err.message || 'Failed to parse receipt' });
+    return res.status(502).json({ ok: false, error: 'Failed to read the receipt; enter the details by hand' });
   }
 });
 async function detectCropWithGemini(imageBase64, mimeType) {
@@ -7934,7 +8910,9 @@ app.post('/api/receipts/detect-crop', async (req, res) => {
     const budget = await loginThrottle.hit('ai-receipt', String(user.id));
     if (budget.locked) return res.status(429).json({ ok: false, error: tooManyAttempts(budget.retryAfterMs) });
   } catch (e) {
-    console.warn('[receipts] rate-limit check failed, allowing:', e.message);
+    // Each call costs money: if the limit can't be checked, don't make the call.
+    console.warn('[receipts] rate-limit check failed, refusing:', e.message);
+    return res.status(503).json({ ok: false, error: 'Receipt reading is busy; try again in a moment' });
   }
 
   const { imageBase64, mimeType } = req.body || {};
@@ -7942,12 +8920,15 @@ app.post('/api/receipts/detect-crop', async (req, res) => {
     return res.status(400).json({ ok: false, error: 'Missing imageBase64' });
   }
 
+  // Pictures only, and no bigger than an upload may be.
+  const cropMime = typeof mimeType === 'string' && /^image\/(jpeg|png|webp|heic|heif)$/i.test(mimeType) ? mimeType.toLowerCase() : 'image/jpeg';
+  if (Math.floor(imageBase64.length * 3 / 4) > ONEDRIVE_MAX_UPLOAD_BYTES) return res.status(400).json({ ok: false, error: 'Image is too large' });
   try {
-    const quad = await detectCropWithGemini(imageBase64, mimeType || 'image/jpeg');
+    const quad = await detectCropWithGemini(imageBase64, cropMime);
     return res.json({ ok: true, quad });
   } catch (err) {
     console.error('[CropDetect Error]', err.message);
-    return res.status(502).json({ ok: false, error: err.message });
+    return res.status(502).json({ ok: false, error: 'Could not detect the receipt edges' });
   }
 });
 
@@ -8352,9 +9333,18 @@ app.post('/api/overhead-expenses', async (req, res) => {
             .where('sourceLiquidationId', 'in', chunkIds).get();
           snap.docs.forEach(d => { const k = liqKey(d.data()); if (k) existingKeys.add(k); });
         }
+        // A row already filed under a project is recorded too; and the same row
+        // listed twice in this request counts once.
+        for (const liqId of liqIds) {
+          const snap = await db.collection('project_expenses').where('sourceLiquidationId', '==', liqId).get();
+          snap.docs.forEach(d => { const k = liqKey(d.data()); if (k) existingKeys.add(k); });
+        }
         toInsert = toInsert.filter(e => {
           const k = liqKey(e);
-          return !k || !existingKeys.has(k);
+          if (!k) return true;
+          if (existingKeys.has(k)) return false;
+          existingKeys.add(k);
+          return true;
         });
         if (toInsert.length === 0) {
           return res.status(200).json({ success: true, count: 0, expenses: [], message: 'All expenses already synced' });
@@ -8449,9 +9439,8 @@ app.patch('/api/overhead-expenses/:id', async (req, res) => {
     const ref = db.collection('overhead_expenses').doc(req.params.id);
     const snap = await ref.get();
     if (!snap.exists) return res.status(404).json({ success: false, error: 'Not found' });
-    if (!isAdmin && snap.data().createdBy !== user.id) {
-      return res.status(403).json({ success: false, error: 'Forbidden' });
-    }
+    const patchProblem = expensePatchProblem(user, snap.data(), req.body || {});
+    if (patchProblem) return res.status(patchProblem.status).json({ success: false, error: patchProblem.error });
     const allowed = {};
     const { description, remarks, amount, date, category, receiptRef, supplier, invoiceNo, invoiceType, vat, tin, imageHash, deductible, deductibleReason, fundingSource } = req.body;
     if (description !== undefined) allowed.description = String(description);
@@ -8496,6 +9485,9 @@ app.delete('/api/overhead-expenses/:id', async (req, res) => {
     if (!doc.exists) return res.status(404).json({ success: false, error: 'Not found' });
     if (!isAdmin && doc.data().createdBy !== user.id) {
       return res.status(403).json({ success: false, error: 'Forbidden' });
+    }
+    if (!isAdmin && isSyncedExpense(doc.data())) {
+      return res.status(403).json({ success: false, error: 'This expense came from a liquidation or payroll; ask an admin to remove it' });
     }
     await ref.delete();
     await syncExpenseFundingInvestment(req.params.id, 'overhead_expenses', {});

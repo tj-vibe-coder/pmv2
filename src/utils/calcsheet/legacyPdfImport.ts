@@ -6,6 +6,7 @@
 // user has the original PDF on disk for line-item reference.
 
 import type { QuotationKind } from '../../types/Quotation';
+import { loadPdfjs } from './pdfjsLoader';
 
 export interface ParsedLegacyPdf {
   // Header
@@ -47,18 +48,6 @@ export interface ParsedLegacyPdf {
   warnings: string[];
   sourceFile: string;
   rawText: string;                       // for debugging / fallback display
-}
-
-let pdfjsPromise: Promise<any> | null = null;
-async function loadPdfjs(): Promise<any> {
-  if (pdfjsPromise) return pdfjsPromise;
-  pdfjsPromise = (async () => {
-    const pdfjs = await import(/* webpackChunkName: "pdfjs" */ 'pdfjs-dist/legacy/build/pdf.mjs');
-    pdfjs.GlobalWorkerOptions.workerSrc =
-      `https://cdn.jsdelivr.net/npm/pdfjs-dist@${pdfjs.version}/legacy/build/pdf.worker.min.mjs`;
-    return pdfjs;
-  })();
-  return pdfjsPromise;
 }
 
 // ── helpers ───────────────────────────────────────────────────────────────────

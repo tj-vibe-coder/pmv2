@@ -84,7 +84,7 @@ function createSoaRouter(opts) {
       res.json({ success: true, count: matches.length, data: matches });
     } catch (err) {
       console.error('[SOA Router] GET /by-project error:', err);
-      res.status(500).json({ success: false, error: err.message || 'Failed to fetch project SOAs' });
+      res.status(err.status && err.status < 500 ? err.status : 500).json({ success: false, error: err.status && err.status < 500 ? err.message : 'Failed to fetch project SOAs' });
     }
   });
 
@@ -132,7 +132,7 @@ function createSoaRouter(opts) {
       res.json({ success: true, count: records.length, data: records });
     } catch (err) {
       console.error('[SOA Router] GET / error:', err);
-      res.status(500).json({ success: false, error: err.message || 'Failed to fetch SOAs' });
+      res.status(err.status && err.status < 500 ? err.status : 500).json({ success: false, error: err.status && err.status < 500 ? err.message : 'Failed to fetch SOAs' });
     }
   });
 
@@ -146,7 +146,7 @@ function createSoaRouter(opts) {
       res.json({ success: true, data: { id: doc.id, ...doc.data() } });
     } catch (err) {
       console.error('[SOA Router] GET /:id error:', err);
-      res.status(500).json({ success: false, error: err.message || 'Failed to fetch SOA' });
+      res.status(err.status && err.status < 500 ? err.status : 500).json({ success: false, error: err.status && err.status < 500 ? err.message : 'Failed to fetch SOA' });
     }
   });
 
@@ -219,7 +219,7 @@ function createSoaRouter(opts) {
       res.status(201).json({ success: true, id: docRef.id, data: { id: docRef.id, ...record } });
     } catch (err) {
       console.error('[SOA Router] POST / error:', err);
-      res.status(500).json({ success: false, error: err.message || 'Failed to create SOA' });
+      res.status(err.status && err.status < 500 ? err.status : 500).json({ success: false, error: err.status && err.status < 500 ? err.message : 'Failed to create SOA' });
     }
   });
 
@@ -283,7 +283,7 @@ function createSoaRouter(opts) {
       res.json({ success: true, data: { id: updated.id, ...updated.data() } });
     } catch (err) {
       console.error('[SOA Router] PUT /:id error:', err);
-      res.status(500).json({ success: false, error: err.message || 'Failed to update SOA' });
+      res.status(err.status && err.status < 500 ? err.status : 500).json({ success: false, error: err.status && err.status < 500 ? err.message : 'Failed to update SOA' });
     }
   });
 
@@ -320,7 +320,7 @@ function createSoaRouter(opts) {
       res.json({ success: true, data: { id: updated.id, ...updated.data() } });
     } catch (err) {
       console.error('[SOA Router] PATCH /:id/status error:', err);
-      res.status(500).json({ success: false, error: err.message || 'Failed to update status' });
+      res.status(err.status && err.status < 500 ? err.status : 500).json({ success: false, error: err.status && err.status < 500 ? err.message : 'Failed to update status' });
     }
   });
 
@@ -416,7 +416,7 @@ function createSoaRouter(opts) {
       res.json({ success: true, data: { id: updated.id, ...updated.data() } });
     } catch (err) {
       console.error('[SOA Router] PATCH /:id/items/:itemId error:', err);
-      res.status(500).json({ success: false, error: err.message || 'Failed to update item' });
+      res.status(err.status && err.status < 500 ? err.status : 500).json({ success: false, error: err.status && err.status < 500 ? err.message : 'Failed to update item' });
     }
   });
 
@@ -468,7 +468,7 @@ function createSoaRouter(opts) {
       res.json({ success: true, data: { id: updated.id, ...updated.data() } });
     } catch (err) {
       console.error('[SOA Router] POST /:id/payments error:', err);
-      res.status(500).json({ success: false, error: err.message || 'Failed to record payment' });
+      res.status(err.status && err.status < 500 ? err.status : 500).json({ success: false, error: err.status && err.status < 500 ? err.message : 'Failed to record payment' });
     }
   });
 
@@ -527,7 +527,7 @@ function createSoaRouter(opts) {
       });
     } catch (err) {
       console.error('[SOA Router] POST /:id/upload-onedrive error:', err);
-      res.status(500).json({ success: false, error: err.message || 'Failed to upload to OneDrive' });
+      res.status(err.status && err.status < 500 ? err.status : 500).json({ success: false, error: err.status && err.status < 500 ? err.message : 'Failed to upload to OneDrive' });
     }
   });
 
@@ -571,7 +571,7 @@ function createSoaRouter(opts) {
       res.status(201).json({ success: true, id: newDocRef.id, data: { id: newDocRef.id, ...newRecord } });
     } catch (err) {
       console.error('[SOA Router] POST /:id/revise error:', err);
-      res.status(500).json({ success: false, error: err.message || 'Failed to revise SOA' });
+      res.status(err.status && err.status < 500 ? err.status : 500).json({ success: false, error: err.status && err.status < 500 ? err.message : 'Failed to revise SOA' });
     }
   });
 
@@ -587,7 +587,7 @@ function createSoaRouter(opts) {
       res.json({ success: true, message: 'Statement of Account deleted' });
     } catch (err) {
       console.error('[SOA Router] DELETE /:id error:', err);
-      res.status(500).json({ success: false, error: err.message || 'Failed to delete SOA' });
+      res.status(err.status && err.status < 500 ? err.status : 500).json({ success: false, error: err.status && err.status < 500 ? err.message : 'Failed to delete SOA' });
     }
   });
 

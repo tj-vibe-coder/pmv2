@@ -1,4 +1,5 @@
-import { isSafeExternalUrl, safeOpen } from './safeUrl';
+/* eslint-disable no-script-url -- these tests exist to prove script URLs are refused */
+import { isSafeExternalUrl, safeHref, safeOpen } from './safeUrl';
 
 describe('isSafeExternalUrl', () => {
   it('allows absolute http(s) URLs', () => {
@@ -32,6 +33,52 @@ describe('isSafeExternalUrl', () => {
     expect(isSafeExternalUrl(undefined)).toBe(false);
     expect(isSafeExternalUrl(null)).toBe(false);
     expect(isSafeExternalUrl(42)).toBe(false);
+  });
+});
+
+describe('safeHref', () => {
+  it('returns an absolute http(s) URL, trimmed', () => {
+    expect(safeHref('https://iocontroltech-my.sharepoint.com/personal/x/Documents/a.pdf'))
+      .toBe('https://iocontroltech-my.sharepoint.com/personal/x/Documents/a.pdf');
+    expect(safeHref('http://example.com/path?q=1#frag')).toBe('http://example.com/path?q=1#frag');
+    expect(safeHref('  https://example.com/a  ')).toBe('https://example.com/a');
+  });
+
+  it('returns undefined for anything that could run script or leave http(s)', () => {
+    [
+      'javascript:alert(1)',
+      'JAVASCRIPT:alert(1)',
+      ' javascript:alert(1)',
+      'java\tscript:alert(1)',
+      'java\nscript:alert(1)',
+      '\u0001javascript:alert(1)',
+      'data:text/html,<script>alert(1)</script>',
+      'vbscript:msgbox(1)',
+      'blob:https://pmv2-851ae.web.app/abc',
+      'file:///C:/Windows/system32',
+      'odopen://sync?weUrl=x',
+      'mailto:someone@example.com',
+    ].forEach((url) => expect(safeHref(url)).toBeUndefined());
+  });
+
+  it('returns undefined for relative, protocol-relative and malformed links', () => {
+    ['//evil.example/x', '/api/projects', 'folder/file.pdf', 'https:\\\\evil.example', 'https:/evil.example', 'https://', 'example.com']
+      .forEach((url) => expect(safeHref(url)).toBeUndefined());
+  });
+
+  it('returns undefined for empty and non-string values', () => {
+    [undefined, null, '', '   ', 42, {}, ['https://example.com'], true]
+      .forEach((url) => expect(safeHref(url)).toBeUndefined());
+  });
+
+  it('gives an anchor no href at all when the stored link is unsafe', () => {
+    const a = document.createElement('a');
+    const unsafe = safeHref('javascript:alert(1)');
+    if (unsafe) a.href = unsafe;
+    expect(a.hasAttribute('href')).toBe(false);
+    const safe = safeHref('https://example.com/a');
+    if (safe) a.href = safe;
+    expect(a.getAttribute('href')).toBe('https://example.com/a');
   });
 });
 

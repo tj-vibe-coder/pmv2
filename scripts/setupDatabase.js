@@ -5,7 +5,13 @@ const fs = require('fs');
 
 // Paths
 const dbPath = path.join(__dirname, '..', 'database', 'projects.db');
-const excelPath = '/Users/tjc/Downloads/NETPAC_AI_Consolidated_efa.xlsx';
+// The source workbook is given when the script is run:
+//   node scripts/setupDatabase.js "<path to workbook.xlsx>"
+const excelPath = process.argv[2];
+if (!excelPath || !fs.existsSync(excelPath)) {
+    console.error('Usage: node scripts/setupDatabase.js "<path to workbook.xlsx>"');
+    process.exit(1);
+}
 
 // Ensure database directory exists
 const dbDir = path.dirname(dbPath);

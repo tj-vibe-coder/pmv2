@@ -57,11 +57,38 @@ async function lookupAgentKey(db, token, now = Date.now()) {
   if (!snap.exists) return null;
   const data = snap.data() || {};
   if (data.revokedAt) return null;
+  if (data.expiresAt && now > Date.parse(data.expiresAt)) return null;
   const last = Date.parse(data.lastUsedAt || '') || 0;
   if (now - last > LAST_USED_WRITE_INTERVAL_MS) {
     ref.update({ lastUsedAt: new Date(now).toISOString() }).catch(() => {});
+    // About once an hour, also make sure whoever issued the key is still a
+    // superadmin: a key must not outlive its issuer's own access.
+    revokeIfIssuerGone(db, ref, data, now).catch(() => {});
   }
   return agentUserFromKeyDoc(hash, data);
+}
+
+// Resolves to true when the key was revoked. A lookup error revokes nothing.
+async function revokeIfIssuerGone(db, ref, data, now = Date.now()) {
+  let issuers = [];
+  if (data.createdById) {
+    const snap = await db.collection('users').doc(String(data.createdById)).get();
+    issuers = snap.exists ? [snap.data() || {}] : [];
+  } else if (data.createdBy) {
+    // Older keys only recorded a username. No match can mean a rename as much
+    // as a deletion, so that revokes nothing; one match is remembered by id.
+    const snap = await db.collection('users').where('username', '==', String(data.createdBy)).get();
+    if (snap.docs.length === 0) return false;
+    issuers = snap.docs.map((d) => d.data() || {});
+    if (snap.docs.length === 1 && issuers[0].role === 'superadmin') {
+      await ref.update({ createdById: snap.docs[0].id });
+    }
+  } else {
+    return false; // nothing recorded to check against
+  }
+  if (issuers.some((u) => u.role === 'superadmin')) return false;
+  await ref.update({ revokedAt: new Date(now).toISOString(), revokedReason: 'issuer is no longer a superadmin' });
+  return true;
 }
 
 function cleanText(value, max) {
@@ -181,15 +208,22 @@ function createAgentRouter({ db, getCurrentUser, isActiveUser }) {
       if (!name) return res.status(400).json({ success: false, error: 'name is required' });
       const { key, hash } = mintAgentKey();
       const now = new Date().toISOString();
+      // A key lasts a year unless told otherwise (1 to 730 days), so a
+      // forgotten one stops working by itself.
+      const days = req.body && req.body.expires_in_days !== undefined ? Number(req.body.expires_in_days) : 365;
+      if (!Number.isInteger(days) || days < 1 || days > 730) return res.status(400).json({ success: false, error: 'expires_in_days must be 1-730' });
+      const expiresAt = new Date(Date.now() + days * 24 * 60 * 60 * 1000).toISOString();
       await db.collection(KEY_COLLECTION).doc(hash).set({
         name,
         createdAt: now,
         createdBy: user.username || String(user.id),
+        createdById: String(user.id),
+        expiresAt,
         lastUsedAt: null,
         revokedAt: null,
       });
       // The plain key is returned exactly once and never stored.
-      res.status(201).json({ success: true, id: hash.slice(0, 12), name, key });
+      res.status(201).json({ success: true, id: hash.slice(0, 12), name, key, expiresAt });
     } catch (err) {
       console.error('[agent] mint key failed:', err);
       res.status(500).json({ success: false, error: 'Database error' });
@@ -202,7 +236,7 @@ function createAgentRouter({ db, getCurrentUser, isActiveUser }) {
       const snap = await db.collection(KEY_COLLECTION).get();
       const keys = snap.docs.map((d) => {
         const k = d.data() || {};
-        return { id: d.id.slice(0, 12), name: k.name, createdAt: k.createdAt, createdBy: k.createdBy, lastUsedAt: k.lastUsedAt || null, revokedAt: k.revokedAt || null };
+        return { id: d.id.slice(0, 12), name: k.name, createdAt: k.createdAt, createdBy: k.createdBy, lastUsedAt: k.lastUsedAt || null, revokedAt: k.revokedAt || null, expiresAt: k.expiresAt || null };
       }).sort((a, b) => String(b.createdAt || '').localeCompare(String(a.createdAt || '')));
       res.json({ success: true, keys });
     } catch (err) {
@@ -237,6 +271,7 @@ module.exports = {
   mintAgentKey,
   isAgentKey,
   lookupAgentKey,
+  revokeIfIssuerGone,
   agentProjectView,
   createAgentRouter,
 };

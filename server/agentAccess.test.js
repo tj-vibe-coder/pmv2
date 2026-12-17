@@ -68,6 +68,7 @@ function seededDb() {
     'calcsheet_schedule_tasks/t2': { projectId: 'p1', name: 'FAT', order: 2, startDate: '2026-11-10', endDate: '2026-11-11', progressPct: 0 },
     'calcsheet_schedule_tasks/t1': { projectId: 'p1', name: 'Panel fabrication', order: 1, startDate: '2026-11-02', endDate: '2026-11-09', progressPct: 30 },
     'calcsheet_schedule_tasks/t9': { projectId: 'p2', name: 'Other project', order: 1 },
+    'users/u1': { username: 'TJC', role: 'superadmin', approved: 1 },
     'projects/p2': { ovp_number: 'IOCT2512001', project_name: 'Tann SCADA', project_status: 'COMPLETED', actual_site_progress_percent: 100, updated_contract_amount: 161300, contract_billed: 161300 },
   });
   return { db, key, revokedKey: revoked.key };
@@ -227,5 +228,38 @@ test('only a superadmin login session can mint, list and revoke keys', async () 
     assert.ok(list.body.keys.every((k) => k.key === undefined));
     assert.equal((await call('DELETE', `/api/agent-keys/${minted.body.id}`, 'boss')).status, 200);
     assert.equal((await call('GET', '/api/agent/projects', minted.body.key)).status, 401);
+    assert.equal((await call('POST', '/api/agent-keys', 'boss', { name: 'x', expires_in_days: 0 })).status, 400);
+    assert.equal((await call('POST', '/api/agent-keys', 'boss', { name: 'x', expires_in_days: 5000 })).status, 400);
   });
+});
+
+test('a key stops working when it expires or when its issuer is no longer a superadmin', async () => {
+  const { db } = seededDb();
+  const users = { boss: { id: 'u1', username: 'TJC', role: 'superadmin', approved: 1 } };
+  await withApp(db, users, async (call) => {
+    const minted = await call('POST', '/api/agent-keys', 'boss', { name: 'Short', expires_in_days: 30 });
+    assert.equal(minted.status, 201);
+    const ms = Date.parse(minted.body.expiresAt) - Date.now();
+    assert.ok(ms > 29 * 86400000 && ms <= 30 * 86400000);
+    const day = 86400000;
+    assert.ok(await agentAccess.lookupAgentKey(db, minted.body.key, Date.now() + 29 * day));
+    assert.equal(await agentAccess.lookupAgentKey(db, minted.body.key, Date.now() + 31 * day), null);
+  });
+  // Issuer check: by id for new keys, by username for older ones.
+  const hash = [...db.store.keys()].find((k) => k.startsWith('agent_keys/') && db.store.get(k).name === 'Short');
+  const ref = db.collection('agent_keys').doc(hash.split('/')[1]);
+  assert.equal(await agentAccess.revokeIfIssuerGone(db, ref, db.store.get(hash)), false);
+  db.store.set('users/u1', { username: 'TJC', role: 'admin', approved: 1 });
+  assert.equal(await agentAccess.revokeIfIssuerGone(db, ref, db.store.get(hash)), true);
+  assert.ok(db.store.get(hash).revokedAt);
+  // An older key: a renamed issuer (no username match) revokes nothing; a demoted one does.
+  const old = db.collection('agent_keys').doc('legacy');
+  await old.set({ name: 'Old key', createdBy: 'RENAMED', revokedAt: null });
+  assert.equal(await agentAccess.revokeIfIssuerGone(db, old, db.store.get('agent_keys/legacy')), false);
+  await old.set({ name: 'Old key', createdBy: 'TJC', revokedAt: null });
+  assert.equal(await agentAccess.revokeIfIssuerGone(db, old, db.store.get('agent_keys/legacy')), true);
+  db.store.set('users/u1', { username: 'TJC', role: 'superadmin', approved: 1 });
+  await old.set({ name: 'Old key', createdBy: 'TJC', revokedAt: null });
+  assert.equal(await agentAccess.revokeIfIssuerGone(db, old, db.store.get('agent_keys/legacy')), false);
+  assert.equal(db.store.get('agent_keys/legacy').createdById, 'u1', 'remembered by id, so a later rename is safe');
 });

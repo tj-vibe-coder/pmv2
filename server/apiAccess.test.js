@@ -5,7 +5,7 @@ const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const path = require('node:path');
 const express = require('express');
-const { createApiAccessGate, PUBLIC_ROUTES } = require('./apiAccess');
+const { createApiAccessGate, PUBLIC_ROUTES, roleReadBlock, roleWriteBlock } = require('./apiAccess');
 
 const USERS = {
   'Bearer staff': { id: 'u1', role: 'user', approved: 1 },
@@ -13,6 +13,9 @@ const USERS = {
   'Bearer boss': { id: 'u3', role: 'superadmin', approved: 0 },
   'Bearer phone': { id: 'u1', role: 'user', approved: 1, scannerScope: true },
   'Bearer viewer': { id: 'u4', role: 'viewer', approved: 1 },
+  'Bearer bookkeeper': { id: 'u5', role: 'tax_filer', approved: 1 },
+  'Bearer admin': { id: 'u6', role: 'admin', approved: 1 },
+  'Bearer monitor': { id: 'u7', role: 'viewer', approved: 1, project_monitoring: true },
 };
 
 async function withServer(fn) {
@@ -32,6 +35,15 @@ async function withServer(fn) {
     app.get(p, (_req, res) => res.json({ reached: true }));
   }
   app.delete('/api/projects', (_req, res) => res.json({ reached: true }));
+  for (const p of ['/api/invoices', '/api/soa/s1/status', '/api/service-reports', '/api/whiteboard']) {
+    app.post(p, (_req, res) => res.json({ reached: true }));
+  }
+  app.patch('/api/soa/:id/status', (_req, res) => res.json({ reached: true }));
+  app.delete('/api/clients/:id', (_req, res) => res.json({ reached: true }));
+  app.put('/api/clients/:id', (_req, res) => res.json({ reached: true }));
+  app.patch('/api/project-expenses/:id', (_req, res) => res.json({ reached: true }));
+  app.post('/api/finance-evidence/links', (_req, res) => res.json({ reached: true }));
+  app.get('/api/invoices', (_req, res) => res.json({ reached: true }));
   app.put('/api/projects/:id', (_req, res) => res.json({ reached: true }));
   app.delete('/api/onedrive/item/:id', (_req, res) => res.json({ reached: true }));
   app.put('/api/onedrive/item/:id/content', (_req, res) => res.json({ reached: true }));
@@ -107,8 +119,9 @@ test('phone scanner sessions reach only the scanner routes, with 403 so the phon
 test('viewer accounts can read and file their own forms, but cannot change company records', async () => {
   await withServer(async (call) => {
     for (const [method, url] of [
-      ['GET', '/api/projects'], ['GET', '/api/calcsheet/quotations'], ['GET', '/api/onedrive/children'],
+      ['GET', '/api/projects'], ['GET', '/api/onedrive/children'],
       ['POST', '/api/liquidations'], ['POST', '/api/project-expenses'], ['POST', '/api/onedrive/upload'],
+      ['POST', '/api/service-reports'],
     ]) {
       assert.equal(await call(method, url, 'viewer'), 200, `${method} ${url}`);
     }
@@ -122,6 +135,37 @@ test('viewer accounts can read and file their own forms, but cannot change compa
     // A regular staff account is not affected by the viewer rule.
     assert.equal(await call('PUT', '/api/projects/p1', 'staff'), 200);
   });
+});
+
+test('costs and receivables are not readable by viewers or the tax filer', async () => {
+  await withServer(async (call) => {
+    // Viewers work in the Employee Portal: no quotations (costs, markup) or invoices.
+    assert.equal(await call('GET', '/api/calcsheet/quotations', 'viewer'), 403);
+    assert.equal(await call('GET', '/api/invoices', 'viewer'), 403);
+    assert.equal(await call('GET', '/API/Calcsheet/Quotations/', 'viewer'), 403, 'case and trailing slash');
+    // ...unless a superadmin ticked Project Monitoring for them (project pages show both).
+    assert.equal(await call('GET', '/api/calcsheet/quotations', 'monitor'), 200);
+    assert.equal(await call('GET', '/api/invoices', 'monitor'), 200);
+    assert.equal(await call('POST', '/api/calcsheet/projects', 'monitor'), 403, 'the tick lifts reads only');
+    // The tax filer reads the finance ledger, not the price book.
+    assert.equal(await call('GET', '/api/calcsheet/quotations', 'bookkeeper'), 403);
+    assert.equal(await call('GET', '/api/projects', 'bookkeeper'), 200);
+    for (const who of ['staff', 'admin', 'boss']) {
+      assert.equal(await call('GET', '/api/calcsheet/quotations', who), 200, who);
+    }
+    assert.equal(roleReadBlock({ role: 'viewer' }, 'GET', '/api/pricelists'), 'Viewer accounts cannot open this');
+    assert.equal(roleReadBlock({ role: 'viewer' }, 'POST', '/api/pricelists'), null, 'writes are the write rules\' job');
+    assert.equal(roleReadBlock({ role: 'user' }, 'GET', '/api/suppliers'), null);
+  });
+});
+
+test('staff cannot post billing or payments through the agent routes', async () => {
+  // An agent key is not a role: the agent routes check it themselves.
+  assert.equal(roleWriteBlock({ role: 'user' }, 'POST', '/api/agent/projects/p1/billing'), 'Only an admin can change this');
+  assert.equal(roleWriteBlock({ role: 'user' }, 'POST', '/api/agent/projects/p1/payments'), 'Only an admin can change this');
+  assert.equal(roleWriteBlock({ role: 'admin' }, 'POST', '/api/agent/projects/p1/billing'), null);
+  assert.equal(roleWriteBlock({ role: 'agent', agentScope: true }, 'POST', '/api/agent/projects/p1/billing'), null);
+  assert.equal(roleWriteBlock({ role: 'user' }, 'POST', '/api/agent/projects/p1/updates'), null);
 });
 
 test('non-API paths are left alone', async () => {
@@ -149,4 +193,31 @@ test('server.js mounts the gate before declaring any route or router', () => {
   const firstRoute = lines.findIndex((l, i) => /^\s*app\.(get|post|put|patch|delete|all)\(/.test(l)
     || (/^\s*app\.use\(/.test(l) && /['"`]\/api/.test(l + (lines[i + 1] || ''))));
   assert.ok(firstRoute > gateLine, `a route is declared on line ${firstRoute + 1}, before the gate on line ${gateLine + 1}`);
+});
+
+test('invoices, SOAs and client deletes are admin-only; tax filers only write their own tools', async () => {
+  await withServer(async (call) => {
+    for (const who of ['staff', 'viewer', 'bookkeeper']) {
+      assert.equal(await call('POST', '/api/invoices', who), 403, `${who} invoice`);
+      assert.equal(await call('PATCH', '/api/soa/s1/status', who), 403, `${who} soa`);
+      assert.equal(await call('DELETE', '/api/clients/c1', who), 403, `${who} client delete`);
+    }
+    assert.equal(await call('GET', '/api/invoices', 'staff'), 200, 'staff can still read invoices');
+    assert.equal(await call('GET', '/api/invoices', 'bookkeeper'), 200, 'the tax filer reads invoices for 2307 evidence');
+    for (const who of ['admin', 'boss']) {
+      assert.equal(await call('POST', '/api/invoices', who), 200, who);
+      assert.equal(await call('DELETE', '/api/clients/c1', who), 200, who);
+    }
+    assert.equal(await call('PUT', '/api/clients/c1', 'staff'), 200, 'staff still edit clients');
+    assert.equal(await call('POST', '/api/service-reports', 'staff'), 200);
+    // tax filer: own tools only
+    for (const [method, url] of [['PATCH', '/api/project-expenses/e1'], ['POST', '/api/finance-evidence/links'],
+      ['POST', '/api/onedrive/upload'], ['POST', '/api/auth/logout']]) {
+      assert.equal(await call(method, url, 'bookkeeper'), 200, `${method} ${url}`);
+    }
+    for (const [method, url] of [['PUT', '/api/projects/p1'], ['POST', '/api/calcsheet/projects'], ['POST', '/api/whiteboard'],
+      ['POST', '/api/liquidations'], ['POST', '/api/project-expenses'], ['POST', '/api/suppliers']]) {
+      assert.equal(await call(method, url, 'bookkeeper'), 403, `${method} ${url}`);
+    }
+  });
 });

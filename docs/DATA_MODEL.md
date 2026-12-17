@@ -66,6 +66,15 @@ from `hashPassword()`), or temporarily register and promote via a one-off admin 
 **Login attempt limits** (`server/loginThrottle.js`, collection `login_throttle`): 5 failed
 logins per account or 30 per client address in 15 minutes lock for 15 minutes; register and
 forgot-password allow 5 per address per hour. Locked attempts get `429 { success: false, error }`.
+A browser that has signed in to an account before sends a `device_token` and gets its own
+budget (`login_devices`, doc id = SHA-256 of the token: `{ username, user_id, created_at }`), so
+wrong guesses made elsewhere don't lock out the owner's own devices. The token is not a credential.
+
+**Bookkeeping collections added 2026-12-17** (written only by the server):
+- `onedrive_uploads/{itemId}`: `{ by, at }` — who uploaded a OneDrive file through the app. The
+  drive itself only knows "the app", so this decides who may replace, rename, move or delete it.
+- `liquidation_submit_claims/{userId}_{hash}`: a short-lived claim that stops the same new
+  liquidation being submitted twice at once.
 
 ### 2.2 `projects`
 

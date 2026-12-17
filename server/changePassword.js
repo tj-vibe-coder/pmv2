@@ -29,12 +29,13 @@ function createChangePasswordHandler({
     try {
       // Wrong current passwords share the login lockout, so this form can't be
       // used to guess a password that the login form would refuse.
-      const lock = await loginThrottle.check('login', user.username);
-      if (lock.locked) return res.status(429).json({ success: false, error: tooManyAttempts(lock.retryAfterMs) });
+      // The attempt is counted before the check, so parallel requests can't
+      // all get a guess in (see loginThrottle.reserve).
+      const budget = await loginThrottle.reserve('login', user.username);
+      if (!budget.allowed) return res.status(429).json({ success: false, error: tooManyAttempts(budget.retryAfterMs) });
       const { ok } = await verifyPassword(currentPassword, user.password_hash);
       if (!ok) {
-        const hit = await loginThrottle.hit('login', user.username);
-        if (hit.locked) return res.status(429).json({ success: false, error: tooManyAttempts(hit.retryAfterMs) });
+        if (budget.locked) return res.status(429).json({ success: false, error: tooManyAttempts(budget.retryAfterMs) });
         return res.status(400).json({ success: false, error: 'Current password is incorrect' });
       }
       await db.collection('users').doc(String(user.id)).update({

@@ -66,7 +66,7 @@ import { ensureExecutionFolder, resolveSharingUrl } from '../services/onedriveFo
 import { getSoasByProject } from '../services/soaService';
 import { listBillingStatements } from '../services/billingStatementService';
 import type { BillingStatement } from '../types/BillingStatement';
-import { safeOpen } from '../utils/safeUrl';
+import { safeOpen, safeHref } from '../utils/safeUrl';
 
 const PROJECT_EXPENSES_KEY = 'projectExpenses';
 const MATERIAL_REQUESTS_KEY = 'materialRequests';
@@ -831,7 +831,12 @@ const ProjectDetails: React.FC<ProjectDetailsProps> = ({ project, onBack, onProj
   };
 
   // Invoice creation from milestone
+  // Invoices can only be created by admins and superadmins (the server refuses
+  // everyone else), so the milestone "Invoice" action is offered to them only.
+  const canCreateInvoice = currentUser?.role === 'admin' || currentUser?.role === 'superadmin';
+
   const openCreateInvoice = (milestone: BillingMilestone) => {
+    if (!canCreateInvoice) return;
     const contract = project.updated_contract_amount || project.contract_amount || 0;
     const suggestedAmount = contract > 0 ? Math.round((milestone.billing_pct / 100) * contract * 100) / 100 : 0;
     const today = new Date().toISOString().slice(0, 10);
@@ -851,7 +856,7 @@ const ProjectDetails: React.FC<ProjectDetailsProps> = ({ project, onBack, onProj
   };
 
   const saveMilestoneInvoice = async () => {
-    if (!createInvoiceForMilestone) return;
+    if (!createInvoiceForMilestone || !canCreateInvoice) return;
     if (!milestoneInvoiceForm.invoice_no.trim()) { setMilestoneInvoiceErr('Invoice number is required.'); return; }
     const amount = parseFloat(milestoneInvoiceForm.amount);
     if (!amount || amount <= 0) { setMilestoneInvoiceErr('Enter a valid amount.'); return; }
@@ -1818,7 +1823,7 @@ const ProjectDetails: React.FC<ProjectDetailsProps> = ({ project, onBack, onProj
                                       <OpenInNewIcon fontSize="small" />
                                     </IconButton>
                                   </Tooltip>
-                                ) : isEligible ? (
+                                ) : isEligible && canCreateInvoice ? (
                                   <Tooltip title={`Create invoice for ${m.pb_number}`}>
                                     <Button
                                       size="small"
@@ -1980,7 +1985,7 @@ const ProjectDetails: React.FC<ProjectDetailsProps> = ({ project, onBack, onProj
                             </Typography>
                           </Box>
                           {b.file?.onedrive_web_url ? (
-                            <Button size="small" endIcon={<OpenInNewIcon fontSize="small" />} href={b.file.onedrive_web_url} target="_blank" rel="noopener noreferrer">
+                            <Button size="small" endIcon={<OpenInNewIcon fontSize="small" />} component="a" href={safeHref(b.file.onedrive_web_url)} disabled={!safeHref(b.file.onedrive_web_url)} target="_blank" rel="noopener noreferrer">
                               Open in OneDrive
                             </Button>
                           ) : (

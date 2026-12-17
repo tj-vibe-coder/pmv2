@@ -45,6 +45,21 @@ test('award snapshot keeps client-computed figures and fills gaps from the serve
   assert.equal(bad.budget, 70);
 });
 
+test('a staff award must agree with the saved quotation; an admin may still override', () => {
+  const q = { id: 'i1', kind: 'IOCT', revision: '01', total: 120000, cost: 80000 };
+  const award = (body, allowOverride) => buildAwardSnapshot({ quotation: q, body, user: { id: 'u1', username: 'RPP' }, now: 'x', calc, allowOverride });
+  // Staff: made-up figures would lock a wrong contract amount and budget onto the project.
+  assert.match(award({ price: 5, grandTotal: 5, budget: 1 }, false).error, /do not match/);
+  assert.match(award({ budget: 1 }, false).error, /do not match/);
+  // Rounding in the browser is fine (within 0.5% or one peso).
+  assert.equal(award({ price: 120000.4, grandTotal: 120100, budget: 80000 }, false).price, 120000.4);
+  assert.equal(award({}, false).price, 120000);
+  assert.equal(award({ price: 'abc' }, false).price, 120000, 'junk is ignored, not trusted');
+  // Admins keep the override (a negotiated price that differs from the sheet).
+  assert.equal(award({ price: 99000, budget: 70000 }, true).price, 99000);
+  assert.equal(award({ price: 99000 }).price, 99000, 'the default stays permissive for other callers');
+});
+
 test('budget follows the award only when unset or untouched since the last award', () => {
   assert.equal(budgetFollowsAward(0, null), true);
   assert.equal(budgetFollowsAward(500, { budget: 500 }), true);

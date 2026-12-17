@@ -501,19 +501,6 @@ const IDGeneratorPage: React.FC = () => {
         let sigImg: string | null = null;
         if (rec.form.signatureDataUrl) {
           try { sigImg = await resizeImage(rec.form.signatureDataUrl, 300, false); } catch { /* skip */ }
-        } else if ((rec.form.fullName || '').trim().toLowerCase() === 'tyrone james caballero') {
-          try {
-            const url = `${process.env.PUBLIC_URL || ''}/signature-tyrone-james-caballero.png`;
-            const resp = await fetch(url);
-            const blob = await resp.blob();
-            const dataUrl = await new Promise<string>((res, rej) => {
-              const r = new FileReader();
-              r.onload = () => res(r.result as string);
-              r.onerror = rej;
-              r.readAsDataURL(blob);
-            });
-            sigImg = await resizeImage(dataUrl, 300, false);
-          } catch { /* skip */ }
         }
 
         const safeName = (rec.form.fullName || 'Unnamed').replace(/\s+/g, '_');
@@ -555,24 +542,9 @@ const IDGeneratorPage: React.FC = () => {
     let signatureImg: string | null = null;
     if (form.signatureDataUrl) {
       try { signatureImg = await resizeImage(form.signatureDataUrl, 300, false); } catch { /* no sig */ }
-    } else if (
-      (form.fullName || '').trim().toLowerCase() === 'tyrone james caballero'
-    ) {
-      try {
-        const url = `${process.env.PUBLIC_URL || ''}/signature-tyrone-james-caballero.png`;
-        const resp = await fetch(url);
-        const blob = await resp.blob();
-        const dataUrl = await new Promise<string>((res, rej) => {
-          const r = new FileReader();
-          r.onload = () => res(r.result as string);
-          r.onerror = rej;
-          r.readAsDataURL(blob);
-        });
-        signatureImg = await resizeImage(dataUrl, 300, false);
-      } catch { /* ignore */ }
     }
     return { logoDataUrl, photoImg, signatureImg };
-  }, [form.photoDataUrl, form.signatureDataUrl, form.fullName, selectedCompany]);
+  }, [form.photoDataUrl, form.signatureDataUrl, selectedCompany]);
 
   /* ── Handlers ── */
   const handlePreview = async () => {

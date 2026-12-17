@@ -22,6 +22,7 @@ import { Search as SearchIcon } from '@mui/icons-material';
 import { API_BASE } from '../../config/api';
 import { financeFocusUrl } from '../../utils/financeTraceFocus';
 import { liquidationRowOrigin } from '../../utils/financeModuleOrigins';
+import { safeHref } from '../../utils/safeUrl';
 
 const NET_PACIFIC_COLORS = {
   primary: '#2c5aa0',
@@ -217,8 +218,8 @@ const ReceiptSearchPage: React.FC = () => {
                     </TableCell>
                     <TableCell sx={{ ...cell, whiteSpace: 'nowrap' }}>
                       {hit.receipts.length
-                        ? hit.receipts.map((r, i) => (r.webUrl
-                          ? <Link key={i} href={r.webUrl} target="_blank" rel="noopener noreferrer" sx={{ display: 'block', fontSize: '0.8rem' }}>View{hit.receipts.length > 1 ? ` ${i + 1}` : ''}</Link>
+                        ? hit.receipts.map((r, i) => (safeHref(r.webUrl)
+                          ? <Link key={i} href={safeHref(r.webUrl)} target="_blank" rel="noopener noreferrer" sx={{ display: 'block', fontSize: '0.8rem' }}>View{hit.receipts.length > 1 ? ` ${i + 1}` : ''}</Link>
                           : <span key={i}>Attached</span>))
                         : <Typography component="span" sx={{ fontSize: '0.8rem', color: NET_PACIFIC_COLORS.error }}>None</Typography>}
                     </TableCell>

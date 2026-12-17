@@ -46,3 +46,13 @@ test('the guard rejects unsafe links on API writes only', () => {
   assert.equal(run('POST', '/not-api', bad).nextCalled, true);
   assert.equal(run('POST', '/api/whiteboard', { link: 'https://ok' }).nextCalled, true);
 });
+
+test('links inside arrays, JSON-string fields and over-deep bodies are checked too', () => {
+  assert.equal(findUnsafeUrl({ links: ['https://a.example', 'javascript:alert(1)'] }), 'links.1');
+  assert.equal(findUnsafeUrl({ receipts_json: JSON.stringify([{ webUrl: 'javascript:alert(1)' }]) }), 'receipts_json.0.webUrl');
+  assert.equal(findUnsafeUrl({ rows_json: '[{"note":"javascript: is text here"}]' }), null);
+  assert.equal(findUnsafeUrl({ tags: ['javascript:not-a-link-field'] }), null);
+  let deep = {}; const root = deep;
+  for (let i = 0; i < 40; i++) { deep.child = {}; deep = deep.child; }
+  assert.notEqual(findUnsafeUrl(root), null);
+});

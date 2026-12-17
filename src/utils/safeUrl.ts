@@ -22,6 +22,20 @@ export function isSafeExternalUrl(url: unknown): url is string {
   return !!parsed.hostname;
 }
 
+/**
+ * A stored URL made safe for an `href`: the URL itself when it is an absolute
+ * http(s) link, otherwise `undefined` (so the element renders with no link at
+ * all). Use it wherever a link target comes from the API or from storage —
+ * React does not block a `javascript:` URL in `href`, and a click on one would
+ * run script in this origin.
+ *
+ * Links built this way should also carry
+ * `target="_blank" rel="noopener noreferrer"`.
+ */
+export function safeHref(url: unknown): string | undefined {
+  return isSafeExternalUrl(url) ? url.trim() : undefined;
+}
+
 /** Opens a stored URL in a new tab, or does nothing if it is not plain http(s). */
 export function safeOpen(url: unknown): void {
   if (!isSafeExternalUrl(url)) {

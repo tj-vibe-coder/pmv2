@@ -136,7 +136,7 @@ const WorkSitesManager: React.FC = () => {
                     </Stack>
                   </TableCell>
                   <TableCell>
-                    <Link href={`https://www.google.com/maps?q=${s.lat},${s.lng}`} target="_blank" rel="noopener" sx={{ fontFamily: 'monospace', fontSize: '0.8rem' }}>
+                    <Link href={`https://www.google.com/maps?q=${encodeURIComponent(String(s.lat))},${encodeURIComponent(String(s.lng))}`} target="_blank" rel="noopener noreferrer" sx={{ fontFamily: 'monospace', fontSize: '0.8rem' }}>
                       {s.lat.toFixed(5)}, {s.lng.toFixed(5)}
                     </Link>
                   </TableCell>

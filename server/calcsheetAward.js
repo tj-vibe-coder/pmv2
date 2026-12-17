@@ -49,11 +49,26 @@ function pickContractSource(project, quotations, calc) {
   };
 }
 
-/** Validates an award request against the quotation and builds the snapshot. */
-function buildAwardSnapshot({ quotation, body, user, now, calc }) {
+// The browser sends the amounts its calc engine shows. They may stand in for
+// the server's own figure only when they agree with it (rounding aside); a
+// different figure is an override, which is an admin's to make.
+const agrees = (sent, computed) => Math.abs(sent - computed) <= Math.max(1, Math.abs(computed) * 0.005);
+
+/**
+ * Validates an award request against the quotation and builds the snapshot.
+ * With allowOverride false, returns { error } when a sent amount doesn't match
+ * what the server computes from the saved quotation.
+ */
+function buildAwardSnapshot({ quotation, body, user, now, calc, allowOverride = true }) {
   const price = finiteOrNull(body && body.price);
   const grandTotal = finiteOrNull(body && body.grandTotal);
   const budget = finiteOrNull(body && body.budget);
+  if (!allowOverride) {
+    const checks = [[price, calc.salesAmount(quotation)], [grandTotal, calc.grandTotal(quotation)], [budget, calc.costBasis(quotation)]];
+    if (checks.some(([sent, computed]) => sent != null && !agrees(sent, Number(computed) || 0))) {
+      return { error: 'The amounts sent do not match the saved quotation. Save the quotation and try again, or ask an admin to award it.' };
+    }
+  }
   return {
     quotationId: quotation.id,
     kind: quotation.kind || '',

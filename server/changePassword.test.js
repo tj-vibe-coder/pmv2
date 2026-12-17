@@ -17,6 +17,11 @@ function harness({ user, locked = false } = {}) {
     loginThrottle: {
       check: async () => ({ locked, retryAfterMs: locked ? 60_000 : 0 }),
       hit: async () => { calls.hits++; return { locked: calls.hits >= 3, retryAfterMs: 60_000 }; },
+      reserve: async () => {
+        if (locked) return { allowed: false, locked: true, retryAfterMs: 60_000 };
+        calls.hits++;
+        return { allowed: true, locked: calls.hits >= 3, retryAfterMs: 60_000 };
+      },
       clear: async () => { calls.cleared++; },
     },
     tooManyAttempts: (ms) => `wait ${ms}`,

@@ -21,6 +21,7 @@ import {
   reimbursementOrigin,
   reimbursementSummaryFromTrace,
 } from '../utils/financeModuleOrigins';
+import { safeHref } from '../utils/safeUrl';
 
 const NET_PACIFIC_COLORS = {
   primary: '#2c5aa0', secondary: '#1e4a72', accent1: '#4f7bc8', accent2: '#3c6ba5',
@@ -1118,8 +1119,8 @@ const ReimbursementDashboard: React.FC = () => {
                 <Typography key={pm.id} variant="body2" color="text.secondary">
                   {formatDate(pm.paidAt)} · {formatPHP(pm.amount)} · {pm.kind === 'lines' ? `${pm.rowIds?.length || 0} line(s)` : pm.kind === 'partial' ? 'partial payment' : 'remaining balance'}{pm.note ? ` · note: ${pm.note}` : ''}
                   {pm.paymentException ? ` · urgent early payment: ${pm.paymentException.reason}` : ''}{pm.reference ? ` · ref ${pm.reference}` : ''}{pm.overrideReason ? ` · override: ${pm.overrideReason}` : ''}
-                  {pm.proofRef?.webUrl && (
-                    <> · <a href={pm.proofRef.webUrl} target="_blank" rel="noreferrer">proof</a></>
+                  {safeHref(pm.proofRef?.webUrl) && (
+                    <> · <a href={safeHref(pm.proofRef?.webUrl)} target="_blank" rel="noopener noreferrer">proof</a></>
                   )}
                 </Typography>
               ))}

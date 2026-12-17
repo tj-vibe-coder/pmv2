@@ -42,6 +42,7 @@ import { downloadSoaPdf, generateSoaPdfBlob } from '../../../utils/soa/soaPdfExp
 import SoaPdfPreviewDialog from './SoaPdfPreviewDialog';
 import SoaEditorDialog from './SoaEditorDialog';
 import RetroactivePoDialog from './RetroactivePoDialog';
+import { safeHref } from '../../../utils/safeUrl';
 
 const NET_PACIFIC_COLORS = {
   primary: '#2c5aa0',
@@ -292,14 +293,14 @@ export default function SoaDetailView() {
           >
             {archiving ? 'Archiving...' : 'Save to OneDrive'}
           </Button>
-          {activeSoa.onedrive_web_url && (
+          {safeHref(activeSoa.onedrive_web_url) && (
             <Tooltip title="Open PDF in OneDrive">
               <IconButton
                 size="small"
                 component="a"
-                href={activeSoa.onedrive_web_url}
+                href={safeHref(activeSoa.onedrive_web_url)}
                 target="_blank"
-                rel="noreferrer"
+                rel="noopener noreferrer"
                 sx={{ color: NET_PACIFIC_COLORS.primary }}
               >
                 <OpenInNewIcon fontSize="small" />

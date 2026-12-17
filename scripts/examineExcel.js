@@ -1,8 +1,13 @@
 const XLSX = require('xlsx');
 const path = require('path');
 
-// Path to the Excel file
-const excelPath = '/Users/tjc/Downloads/NETPAC_AI_Consolidated_efa.xlsx';
+// Path to the Excel file, given when the script is run:
+//   node scripts/examineExcel.js "<path to workbook.xlsx>"
+const excelPath = process.argv[2];
+if (!excelPath) {
+    console.error('Usage: node scripts/examineExcel.js "<path to workbook.xlsx>"');
+    process.exit(1);
+}
 
 try {
     // Read the Excel file

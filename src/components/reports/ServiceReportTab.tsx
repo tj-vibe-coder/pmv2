@@ -61,6 +61,7 @@ import { buildServiceReportXlsxBlob } from '../../utils/reports/serviceReportXls
 import { buildServiceReportPdf, type ServiceReportPhoto as PdfPhoto } from '../../utils/reports/serviceReportPdf';
 import { REPORT_ISSUERS } from '../../utils/reports/reportPdfKit';
 import { loadReportLogo } from '../../utils/reports/reportLogo';
+import { safeHref } from '../../utils/safeUrl';
 
 const NET_PACIFIC_COLORS = { primary: '#2c5aa0', secondary: '#1e4a72' };
 
@@ -1137,13 +1138,13 @@ const ServiceReportTab: React.FC<ServiceReportTabProps> = ({
                   Add photos
                 </Button>
               )}
-              {photosFolderUrl && (
+              {safeHref(photosFolderUrl) && (
                 <Button
                   size="small"
                   variant="text"
                   endIcon={<OpenInNewIcon sx={{ fontSize: 14 }} />}
                   component="a"
-                  href={photosFolderUrl}
+                  href={safeHref(photosFolderUrl)}
                   target="_blank"
                   rel="noopener noreferrer"
                   sx={{ textTransform: 'none', color: 'text.secondary', fontSize: '0.75rem' }}
@@ -1174,8 +1175,8 @@ const ServiceReportTab: React.FC<ServiceReportTabProps> = ({
                           <CircularProgress size={20} />
                         </Box>
                       )}
-                      {p.uploadStatus === 'done' && p.webUrl && (
-                        <IconButton size="small" component="a" href={p.webUrl} target="_blank" rel="noopener noreferrer"
+                      {p.uploadStatus === 'done' && safeHref(p.webUrl) && (
+                        <IconButton size="small" component="a" href={safeHref(p.webUrl)} target="_blank" rel="noopener noreferrer"
                           sx={{ position: 'absolute', bottom: 2, right: 20, bgcolor: 'rgba(0,0,0,0.45)', color: '#fff', p: 0.25, '&:hover': { bgcolor: 'rgba(0,0,0,0.7)' } }}>
                           <OpenInNewIcon sx={{ fontSize: 11 }} />
                         </IconButton>

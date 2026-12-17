@@ -57,7 +57,7 @@ import DeleteOutlineIcon from '@mui/icons-material/DeleteOutline';
 import DescriptionIcon from '@mui/icons-material/Description';
 import DuplicateQuotationDialog from './DuplicateQuotationDialog';
 import type { CustomerPO } from '../../types/Quotation';
-import { safeOpen } from '../../utils/safeUrl';
+import { safeOpen, safeHref } from '../../utils/safeUrl';
 
 export default function ProjectDetail() {
   const { id = '' } = useParams();
@@ -545,7 +545,15 @@ export default function ProjectDetail() {
   };
 
   const openFolderInApp = (folderUrl: string) => {
-    const url = `odopen://sync?userEmail=${encodeURIComponent(onedriveConfig.driveOwner)}&weUrl=${encodeURIComponent(folderUrl)}`;
+    // The stored folder link is handed to the OneDrive desktop app. Only a
+    // plain http(s) link may go there: anything else (a `javascript:` or
+    // `file:` value saved on the project) is refused, same as safeOpen.
+    const safeFolderUrl = safeHref(folderUrl);
+    if (!safeFolderUrl) {
+      setOneDriveErr('This folder link is not a valid web address, so it was not opened. Re-link the folder from OneDrive.');
+      return;
+    }
+    const url = `odopen://sync?userEmail=${encodeURIComponent(onedriveConfig.driveOwner)}&weUrl=${encodeURIComponent(safeFolderUrl)}`;
     window.location.href = url;
   };
 
@@ -1548,11 +1556,11 @@ export default function ProjectDetail() {
                   <Box sx={{ flex: 1, minWidth: 0 }}>
                     <Typography
                       variant="body2"
-                      component={po.webUrl ? 'a' : 'span'}
-                      href={po.webUrl || undefined}
-                      target={po.webUrl ? '_blank' : undefined}
-                      rel={po.webUrl ? 'noopener' : undefined}
-                      sx={{ fontWeight: 500, textDecoration: po.webUrl ? 'underline' : 'none', color: po.webUrl ? 'primary.main' : 'text.primary' }}
+                      component={safeHref(po.webUrl) ? 'a' : 'span'}
+                      href={safeHref(po.webUrl)}
+                      target={safeHref(po.webUrl) ? '_blank' : undefined}
+                      rel={safeHref(po.webUrl) ? 'noopener noreferrer' : undefined}
+                      sx={{ fontWeight: 500, textDecoration: safeHref(po.webUrl) ? 'underline' : 'none', color: safeHref(po.webUrl) ? 'primary.main' : 'text.primary' }}
                     >
                       {po.fileName}
                     </Typography>
@@ -1661,11 +1669,11 @@ export default function ProjectDetail() {
                   <DescriptionIcon fontSize="small" color="action" />
                   <Typography
                     variant="body2"
-                    component={f.url ? 'a' : 'span'}
-                    href={f.url || undefined}
-                    target={f.url ? '_blank' : undefined}
-                    rel={f.url ? 'noopener' : undefined}
-                    sx={{ textDecoration: f.url ? 'underline' : 'none', color: f.url ? 'primary.main' : 'text.primary' }}
+                    component={safeHref(f.url) ? 'a' : 'span'}
+                    href={safeHref(f.url)}
+                    target={safeHref(f.url) ? '_blank' : undefined}
+                    rel={safeHref(f.url) ? 'noopener noreferrer' : undefined}
+                    sx={{ textDecoration: safeHref(f.url) ? 'underline' : 'none', color: safeHref(f.url) ? 'primary.main' : 'text.primary' }}
                   >
                     {f.name}
                   </Typography>
@@ -1770,10 +1778,10 @@ export default function ProjectDetail() {
                           ) : (
                             <Typography
                               variant="body2"
-                              component="a"
-                              href={item.webUrl || undefined}
-                              target="_blank"
-                              rel="noopener"
+                              component={safeHref(item.webUrl) ? 'a' : 'span'}
+                              href={safeHref(item.webUrl)}
+                              target={safeHref(item.webUrl) ? '_blank' : undefined}
+                              rel={safeHref(item.webUrl) ? 'noopener noreferrer' : undefined}
                               sx={{
                                 flex: 1,
                                 minWidth: 0,
@@ -1793,10 +1801,10 @@ export default function ProjectDetail() {
                               <IconButton
                                 size="small"
                                 component="a"
-                                href={item.webUrl || undefined}
+                                href={safeHref(item.webUrl)}
                                 target="_blank"
-                                rel="noopener"
-                                disabled={!item.webUrl}
+                                rel="noopener noreferrer"
+                                disabled={!safeHref(item.webUrl)}
                               >
                                 <OpenInNewIcon fontSize="small" />
                               </IconButton>
