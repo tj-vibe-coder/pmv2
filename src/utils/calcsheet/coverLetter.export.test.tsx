@@ -3,7 +3,7 @@
  * salutation, letter text, optional budgetary paragraph and signatures — with the quotation after it.
  */
 import { render } from '@testing-library/react';
-import { exportQuotationPdf } from './pdfExport';
+import { coverSalutationName, exportQuotationPdf } from './pdfExport';
 import type { Client, Project, Quotation, SalesContact } from '../../types/Quotation';
 import { coverLetterParagraphs, coverLetterValidUntil, defaultCoverLetterSubject, BUDGETARY_PARAGRAPH } from './coverLetter';
 
@@ -66,7 +66,7 @@ it('prints the cover letter in front of the quotation', async () => {
   expect(text).toContain('Attn. Juan Santos');
   expect(text).toContain('Valid until13 January 2027');
   expect(text).toContain('Proposal for Demo line PLC upgrade');
-  expect(text).toContain('Dear Mr. Santos,');
+  expect(text).toContain('Dear Sir Juan,');
   // No tagline on the letter (TJ, 2026-12-16).
   expect(text).not.toContain('Empowering industries');
   expect(text).toContain('Valid until13 January 2027Proposal for Demo line PLC upgrade');
@@ -102,7 +102,7 @@ it('prints an ACTI letter on the ACTI letterhead, without the IOCT tagline', asy
   const text = await pdfText(quotation({ kind: 'ACTI', coverLetter: { enabled: true } }));
   const letter = text.slice(0, text.indexOf('Yours sincerely,'));
   expect(letter).toContain('Advance Controle Technologie Inc.');
-  expect(letter).toContain('Dear Mr. Santos,');
+  expect(letter).toContain('Dear Sir Juan,');
   expect(letter).toContain('(ii)Scope of Work, Terms and Conditions');
   expect(text).toContain('For Advance Controle Technologie Inc.');
   expect(text).not.toContain('Empowering industries');
@@ -200,7 +200,8 @@ it('prints ACTI quotations in the same format as IOCT, apart from the letterhead
 describe('proposal layout', () => {
   it('with a letter: no second greeting on the quotation, and no extra section titles', async () => {
     const text = await pdfText(quotation({ coverLetter: { enabled: true } }));
-    expect(text).not.toContain('Dear Sir');
+    // The letter greets the reader once; the quotation page adds no second greeting.
+    expect(text.split('Dear Sir Juan,').length - 1).toBe(1);
     expect(text).not.toContain('We greatly appreciate your inquiry');
     expect(text).toContain('Demo line PLC upgradeEngineering Services');
     expect(text).toContain('Terms and ConditionsTax Status•');
@@ -314,4 +315,14 @@ it('leaves Deliverables at Handover out when it is switched off, keeping the res
   expect(text).not.toContain('Deliverables at Handover');
   expect(text).not.toContain('As-built drawings only');
   expect(text).toContain('After-Sales Support');
+});
+
+describe('cover letter greeting', () => {
+  it('uses Sir or Ma\'am with the first name only', () => {
+    expect(coverSalutationName('Juan Dela Cruz', 'M')).toBe('Sir Juan');
+    expect(coverSalutationName('Maria Reyes', 'F')).toBe("Ma'am Maria");
+    expect(coverSalutationName('  Ana   Lopez ', '')).toBe("Sir/Ma'am Ana");
+    expect(coverSalutationName('', 'M')).toBe('Sir');
+    expect(coverSalutationName(undefined, undefined)).toBe("Sir/Ma'am");
+  });
 });

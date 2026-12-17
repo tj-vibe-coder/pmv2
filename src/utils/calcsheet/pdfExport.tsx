@@ -562,15 +562,12 @@ const coverStyles = StyleSheet.create({
   footerName: { fontWeight: 700 },
 });
 
-// "Mr. Santos" / "Ms. Reyes" from the contact's gender and last name; the
-// full name when gender isn't set.
-function coverSalutationName(name: string | undefined, gender: string | undefined): string {
-  const parts = (name || '').trim().split(/\s+/).filter(Boolean);
-  if (!parts.length) return 'Sir/Madam';
-  const last = parts[parts.length - 1];
-  if (gender === 'M') return `Mr. ${last}`;
-  if (gender === 'F') return `Ms. ${last}`;
-  return parts.join(' ');
+// "Sir Juan" / "Ma'am Maria" from the contact's gender and first name, the
+// same greeting the quotation page uses; "Sir/Ma'am Juan" when gender isn't
+// set, and "Sir/Ma'am" alone when there is no contact name.
+export function coverSalutationName(name: string | undefined, gender: string | undefined): string {
+  const first = firstName(name);
+  return first ? `${honorific(gender)} ${first}` : honorific(gender);
 }
 
 // Letter lines like "(i) Price Schedule" print as an indented list.
