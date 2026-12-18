@@ -1451,3 +1451,8 @@ Fixes for the third audit (2 high, 13 medium, 10 regressions from the second rou
 - **Defaults:** 5% duty is a working figure. Real duty depends on each item's tariff code and origin (often 0% from ASEAN), so adjust it per quotation. 12% is Philippine import VAT. IOCT is non-VAT, so import VAT is a real cost to it; for ACTI (VAT-registered) it may be creditable, so set Import Tax % to 0 there if so.
 - **Also:** a line picked from a historical price in a foreign currency starts ticked Imported. Agents can send `imported` and `importDutyPct` / `importTaxPct` (`server/agentCalcsheet.js`). `server.js` `quotationGrandTotal` / `quotationCostBasis` mirror the formula.
 - **Verified:** `importDuty.test.ts`, new parity fixtures, agent calcsheet test, `tsc --noEmit`, eslint. Not checked in the app or against real quotations.
+
+## 2026-12-18 Deliverables at Handover off by default
+
+- **Why:** TJ: "Print Deliverables at Handover should be normally off". The section no longer prints unless the switch in the Terms accordion is turned on (`termsOverrides.hideHandover: false`). A quotation that never touched the switch but already has its own handover text keeps printing it. Rule in `handoverPrinted` (`defaultTerms.ts`), used by the PDF and the editor. After-Sales Support is unchanged.
+- **Verified:** `defaultTerms.test.ts`, `coverLetter.export.test.tsx`, `tsc --noEmit`, eslint. Not checked in the app.

@@ -38,7 +38,7 @@ import ArrowDownwardIcon from '@mui/icons-material/ArrowDownward';
 import OpenInNewIcon from '@mui/icons-material/OpenInNew';
 import { amountBeforeVat, vatThresholdPatch, VAT_IN_THRESHOLD } from '../../utils/calcsheet/vatThreshold';
 import { generalReqBase, syncAutoGeneralReqts } from '../../utils/calcsheet/generalReqAuto';
-import { ISSUER_NAMES, DEFAULT_SCOPE_OF_WORK, DEFAULT_EXCLUSIONS, defaultBasisOfProposal, defaultDeliveryText, defaultTaxStatusTerm, DEFAULT_WARRANTY_EXCLUSION, deliveryLeadSentence, deliveryLeadTimeMissing, deliveryTextWithInstallation, hasEngineeringServices, installationLeadTimeMissing, defaultAfterSalesText, defaultHandoverText } from '../../utils/calcsheet/defaultTerms';
+import { ISSUER_NAMES, DEFAULT_SCOPE_OF_WORK, DEFAULT_EXCLUSIONS, defaultBasisOfProposal, defaultDeliveryText, defaultTaxStatusTerm, DEFAULT_WARRANTY_EXCLUSION, deliveryLeadSentence, deliveryLeadTimeMissing, deliveryTextWithInstallation, hasEngineeringServices, installationLeadTimeMissing, defaultAfterSalesText, defaultHandoverText, handoverPrinted } from '../../utils/calcsheet/defaultTerms';
 import { quotationRefNo } from '../../utils/calcsheet/codes';
 import { sanitizeNumericText, parseLenientFloat, parseLenientInt } from '../../utils/calcsheet/numberInput';
 import { FloatingTotalsWidget } from './FloatingTotalsWidget';
@@ -1620,7 +1620,7 @@ export default function QuotationEditor() {
     (!!to.deliveryLines && to.deliveryLines !== defaultDeliveryText(quotation.deliveryTerms)) ||
     (!!to.warrantyExclusion && to.warrantyExclusion !== DEFAULT_WARRANTY_EXCLUSION) ||
     (to.handover !== undefined && to.handover !== defaultHandoverText(quotation)) ||
-    !!to.hideHandover ||
+    handoverPrinted(to) ||
     (to.afterSales !== undefined && to.afterSales !== defaultAfterSalesText(quotation)) ||
     (!!to.taxStatus && to.taxStatus !== defaultTaxStatusTerm(ISSUER_NAMES[quotation.kind]))
   );
@@ -2172,22 +2172,23 @@ export default function QuotationEditor() {
                 helperText="Printed right after Scope of Work, each line on its own row (start with '- '). Edit to suit the project; clear it to leave Exclusions out."
               />
 
-              {/* On/off switch; the text is kept while it's off (TJ, 2026-12-16). */}
+              {/* On/off switch, off by default; the text is kept while it's
+                  off (TJ, 2026-12-16 and 2026-12-18). See handoverPrinted. */}
               <Box>
                 <FormControlLabel
                   control={(
                     <Switch
-                      checked={!quotation.termsOverrides?.hideHandover}
+                      checked={handoverPrinted(quotation.termsOverrides)}
                       disabled={inputsLocked}
                       onChange={(e) => setDraft((d) => d ? {
                         ...d,
-                        termsOverrides: { ...(d.termsOverrides ?? {}), hideHandover: e.target.checked ? undefined : true },
+                        termsOverrides: { ...(d.termsOverrides ?? {}), hideHandover: !e.target.checked },
                       } : d)}
                     />
                   )}
                   label="Print Deliverables at Handover"
                 />
-                {!quotation.termsOverrides?.hideHandover && (
+                {handoverPrinted(quotation.termsOverrides) && (
                   <TextField
                     label="Deliverables at handover"
                     multiline

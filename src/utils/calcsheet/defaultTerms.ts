@@ -123,6 +123,17 @@ export function defaultHandoverText(q: HandoverInputs): string {
   ].join('\n');
 }
 
+/** Whether "Deliverables at Handover" prints. It is off unless switched on
+ * (TJ, 2026-12-18: "should be normally off"). `hideHandover: false` is the
+ * switch turned on, `true` turned off. A quotation that never touched the
+ * switch but has its own handover text (written while the section printed by
+ * default, 2026-12-16 to 12-18) keeps printing it. */
+export function handoverPrinted(to: { handover?: string; hideHandover?: boolean } | undefined): boolean {
+  if (to?.hideHandover === true) return false;
+  if (to?.hideHandover === false) return true;
+  return !!to?.handover;
+}
+
 /** Response times during warranty, and how support continues after it. */
 export function defaultAfterSalesText(q: HandoverInputs): string {
   if (!hasEngineeringServices(q)) {

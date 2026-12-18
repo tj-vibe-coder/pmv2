@@ -10,7 +10,7 @@ import {
   computeTotals, lineGeneralTotal, componentLineTotal, componentSellingUnit, importRatesOf, serviceLineAmount, PHP, NUM,
   formatDiscountPct,
 } from './calc';
-import { DEFAULT_EXCLUSIONS, DEFAULT_SCOPE_OF_WORK, defaultAfterSalesText, defaultHandoverText, defaultBasisOfProposal, defaultTaxStatusTerm, DEFAULT_WARRANTY_EXCLUSION, deliveryTextWithInstallation, hasEngineeringServices } from './defaultTerms';
+import { DEFAULT_EXCLUSIONS, DEFAULT_SCOPE_OF_WORK, defaultAfterSalesText, defaultHandoverText, handoverPrinted, defaultBasisOfProposal, defaultTaxStatusTerm, DEFAULT_WARRANTY_EXCLUSION, deliveryTextWithInstallation, hasEngineeringServices } from './defaultTerms';
 import { quotationExportRefNo } from './codes';
 import { quotationPdfScale, COMPACT_FIT_SCALES, type QuotationPdfLayout } from './quotationPdfLayout';
 import { subheaderBefore } from './subheaders';
@@ -840,7 +840,7 @@ function QuotationDoc({ quotation, project, recipient, salesContacts, layout, sc
   const to0 = quotation.termsOverrides ?? {};
   const termsCharCount = [
     to0.scopeOfWork, to0.exclusions, to0.basisOfProposal, to0.deliveryLines, to0.warrantyExclusion,
-    to0.hideHandover ? '' : (to0.handover ?? defaultHandoverText(quotation)), to0.afterSales ?? defaultAfterSalesText(quotation),
+    handoverPrinted(to0) ? (to0.handover ?? defaultHandoverText(quotation)) : '', to0.afterSales ?? defaultAfterSalesText(quotation),
     nonVat ? (to0.taxStatus || defaultTaxStatusTerm(ISSUER_INFO[quotation.kind].name)) : undefined,
   ].reduce((sum, t) => sum + (t?.length || 0), 0);
   const scale = scaleOverride ?? quotationPdfScale({ totalRows, termsCharCount, layout });
@@ -970,7 +970,7 @@ function QuotationDoc({ quotation, project, recipient, salesContacts, layout, sc
   const recipFirst = firstName(recipContact?.name);
   const letterOn = hasCoverLetter(quotation);
   const exclusions = to.exclusions ?? DEFAULT_EXCLUSIONS;
-  const handover = to.hideHandover ? '' : (to.handover ?? defaultHandoverText(quotation));
+  const handover = handoverPrinted(to) ? (to.handover ?? defaultHandoverText(quotation)) : '';
   const afterSales = to.afterSales ?? defaultAfterSalesText(quotation);
 
   return (

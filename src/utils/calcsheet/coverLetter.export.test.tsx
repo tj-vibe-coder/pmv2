@@ -281,8 +281,14 @@ describe('installation lead time', () => {
 describe('deliverables at handover and after-sales support', () => {
   const component = { id: 'c1', code: 'B1', description: 'PLC CPU', qty: 1, uom: 'pc', unitCost: 1000, forex: 1, contingencyPct: 0, discountPct: 0 };
 
-  it('lists documents, programs and support response times for an engineering quotation', async () => {
+  it('leaves Deliverables at Handover out by default, but prints After-Sales Support', async () => {
     const text = await pdfText(quotation({}));
+    expect(text).not.toContain('Deliverables at Handover');
+    expect(text).toContain('After-Sales Support');
+  });
+
+  it('lists documents, programs and support response times for an engineering quotation', async () => {
+    const text = await pdfText(quotation({ termsOverrides: { hideHandover: false } }));
     expect(text).toContain('Deliverables at Handover');
     expect(text).toContain('Backup copies of the final PLC, HMI and SCADA programs');
     expect(text).not.toContain('Manufacturer datasheets'); // no components supplied
@@ -293,7 +299,7 @@ describe('deliverables at handover and after-sales support', () => {
   });
 
   it('a supply-only quotation lists product documents and phone/e-mail support', async () => {
-    const text = await pdfText(quotation({ services: [], components: [component] } as Partial<Quotation>));
+    const text = await pdfText(quotation({ services: [], components: [component], termsOverrides: { hideHandover: false } } as Partial<Quotation>));
     expect(text).toContain('Deliverables at Handover•Manufacturer datasheets, manuals and warranty certificates of the supplied components');
     expect(text).toContain('Technical support by phone and e-mail within 24 hours');
     expect(text).not.toContain('engineer on site');
@@ -303,7 +309,7 @@ describe('deliverables at handover and after-sales support', () => {
     const own = await pdfText(quotation({ termsOverrides: { handover: '- As-built drawings only', afterSales: '- Support by phone, office hours' } }));
     expect(own).toContain('Deliverables at Handover•As-built drawings only');
     expect(own).toContain('After-Sales Support•Support by phone, office hours');
-    const cleared = await pdfText(quotation({ termsOverrides: { handover: '', afterSales: '' } }));
+    const cleared = await pdfText(quotation({ termsOverrides: { handover: '', afterSales: '', hideHandover: false } }));
     expect(cleared).not.toContain('Deliverables at Handover');
     expect(cleared).not.toContain('After-Sales Support');
   });

@@ -408,7 +408,7 @@ export interface Quotation {
     warrantyExclusion?: string;   // replaces the hardcoded warranty-exclusion sentence
     taxStatus?: string;           // replaces the TAX STATUS clause printed first in the terms when `nonVat` is on
     handover?: string;            // "Deliverables at Handover" bullets. Undefined → defaultHandoverText (defaultTerms.ts); '' → section left out
-    hideHandover?: boolean;       // true → Deliverables at Handover is switched off in the editor and not printed (the text is kept)
+    hideHandover?: boolean;       // Deliverables at Handover switch: false → on (printed), true → off (text kept). Absent → off unless `handover` holds the quotation's own text. See handoverPrinted (defaultTerms.ts)
     afterSales?: string;          // "After-Sales Support" bullets. Undefined → defaultAfterSalesText (defaultTerms.ts); '' → section left out
   };
   notes?: string;

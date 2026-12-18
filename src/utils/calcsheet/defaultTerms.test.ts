@@ -1,4 +1,4 @@
-import { defaultDeliveryText, deliveryLeadSentence, deliveryLeadTimeMissing } from './defaultTerms';
+import { defaultDeliveryText, deliveryLeadSentence, deliveryLeadTimeMissing, handoverPrinted } from './defaultTerms';
 
 describe('deliveryLeadTimeMissing', () => {
   it('is missing when neither the first Delivery line nor a Delivery override is set', () => {
@@ -26,5 +26,16 @@ describe('deliveryLeadSentence', () => {
   it('feeds the default Delivery block', () => {
     expect(defaultDeliveryText(deliveryLeadSentence('8 weeks')).split('\n')[0])
       .toBe('- Delivery is 8 weeks, upon receipt of a technically and commercially clarified purchase order.');
+  });
+});
+
+describe('handoverPrinted', () => {
+  it('is off unless switched on or the quotation has its own handover text', () => {
+    expect(handoverPrinted(undefined)).toBe(false);
+    expect(handoverPrinted({})).toBe(false);
+    expect(handoverPrinted({ handover: '' })).toBe(false);
+    expect(handoverPrinted({ hideHandover: false })).toBe(true);
+    expect(handoverPrinted({ handover: '- As-built drawings' })).toBe(true);
+    expect(handoverPrinted({ handover: '- As-built drawings', hideHandover: true })).toBe(false);
   });
 });
