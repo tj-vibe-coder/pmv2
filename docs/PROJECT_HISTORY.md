@@ -1444,3 +1444,10 @@ Fixes for the third audit (2 high, 13 medium, 10 regressions from the second rou
   - `npx tsc --noEmit`: clean.
   - Client tests: 886 of 887; the one failure is the known `WhiteboardDialog.test.tsx` 5-second timeout, which passes when the file runs alone.
   - `CI=false` build compiles with warnings. Not run against real data or the emulator.
+
+## 2026-12-18 Import duty and tax on imported components (branch `feat/import-duty`)
+
+- **Why:** imported components were priced at supplier price × forex only, so quotations missed customs duty and import VAT, and margin looked higher than it is. A component line can now be ticked **Imported** (new column in the components table). Its cost then carries **Import Duty %** and **Import Tax %** (new quotation fields beside EWT %, defaults 5% and 12%), tax charged on cost plus duty. Contingency, markup and EWT apply on top; the PDF and Excel print only the higher selling price. Local lines and older quotations are unchanged.
+- **Defaults:** 5% duty is a working figure. Real duty depends on each item's tariff code and origin (often 0% from ASEAN), so adjust it per quotation. 12% is Philippine import VAT. IOCT is non-VAT, so import VAT is a real cost to it; for ACTI (VAT-registered) it may be creditable, so set Import Tax % to 0 there if so.
+- **Also:** a line picked from a historical price in a foreign currency starts ticked Imported. Agents can send `imported` and `importDutyPct` / `importTaxPct` (`server/agentCalcsheet.js`). `server.js` `quotationGrandTotal` / `quotationCostBasis` mirror the formula.
+- **Verified:** `importDuty.test.ts`, new parity fixtures, agent calcsheet test, `tsc --noEmit`, eslint. Not checked in the app or against real quotations.

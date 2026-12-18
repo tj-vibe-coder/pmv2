@@ -4,7 +4,7 @@ import { format } from 'date-fns';
 import type { Client, Project, Quotation } from '../../types/Quotation';
 import { PROJECT_STATUSES } from '../../types/Quotation';
 import {
-  computeTotals, lineGeneralTotal, componentLineTotal, componentSellingUnit, serviceLineAmount, manpowerCost,
+  computeTotals, lineGeneralTotal, componentLineTotal, componentSellingUnit, importRatesOf, serviceLineAmount, manpowerCost,
   formatDiscountPct,
 } from './calc';
 import { quotationExportRefNo } from './codes';
@@ -189,7 +189,7 @@ export async function exportQuotationXlsx(
         // as one combined amount on the middle row (no per-unit price shown).
         const itemized = quotation.componentGroupDisplay?.[l.group] === 'itemized';
         const groupTotal = isMid
-          ? members.reduce((s, m) => s + componentLineTotal(m, quotation.productMarkupPct, ewtPct), 0)
+          ? members.reduce((s, m) => s + componentLineTotal(m, quotation.productMarkupPct, ewtPct, importRatesOf(quotation)), 0)
           : 0;
         if (itemized) {
           // Group price shows in both Unit Price and Total on the middle row,
@@ -207,7 +207,7 @@ export async function exportQuotationXlsx(
           ws.getRow(r).values = [l.code, desc, '', '', '', ''];
         }
       } else {
-        ws.getRow(r).values = [l.code, desc, l.qty, l.uom, componentSellingUnit(l, quotation.productMarkupPct, ewtPct), componentLineTotal(l, quotation.productMarkupPct, ewtPct)];
+        ws.getRow(r).values = [l.code, desc, l.qty, l.uom, componentSellingUnit(l, quotation.productMarkupPct, ewtPct, importRatesOf(quotation)), componentLineTotal(l, quotation.productMarkupPct, ewtPct, importRatesOf(quotation))];
         ws.getCell(r, 5).numFmt = PHP_FMT;
         ws.getCell(r, 6).numFmt = PHP_FMT;
       }
@@ -343,7 +343,7 @@ export async function exportQuotationXlsx(
       if (subheader) inlineSubheader(subheader);
       const compSub = [l.brand, l.partNo].filter(Boolean).join(', ');
       const desc = compSub ? `${l.description}\n${compSub}` : l.description;
-      ws.getRow(r).values = [l.code, desc, l.qty, l.uom, componentSellingUnit(l, quotation.productMarkupPct, ewtPct), componentLineTotal(l, quotation.productMarkupPct, ewtPct)];
+      ws.getRow(r).values = [l.code, desc, l.qty, l.uom, componentSellingUnit(l, quotation.productMarkupPct, ewtPct, importRatesOf(quotation)), componentLineTotal(l, quotation.productMarkupPct, ewtPct, importRatesOf(quotation))];
       if (compSub) ws.getCell(r, 2).alignment = { wrapText: true, vertical: 'top' };
       ws.getCell(r, 5).numFmt = PHP_FMT;
       ws.getCell(r, 6).numFmt = PHP_FMT;

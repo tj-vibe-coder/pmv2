@@ -5058,6 +5058,10 @@ function quotationGrandTotal(q) {
   // calc.ts. Optional and header component lines never count toward the contract.
   const ewtPct = num(q.ewtPct);
   const ewtMul = 1 + ewtPct / 100;
+  // Imported component lines carry duty, then import tax on cost plus duty,
+  // as part of their cost (calc.ts importRatesOf: defaults 5 and 12 percent).
+  const importMul = (1 + num(q.importDutyPct != null ? q.importDutyPct : 5) / 100)
+    * (1 + num(q.importTaxPct != null ? q.importTaxPct : 12) / 100);
   const generalReqtsQty = q.exportGeneralReqtsAsLot ? Math.max(1, num(q.generalReqtsExportQty) || 1) : 1;
   const hasPerLineGenMarkup = generalReqts.some((l) => l.markupPct != null);
   const generalReqtsSubtotal = (hasPerLineGenMarkup
@@ -5068,7 +5072,7 @@ function quotationGrandTotal(q) {
     : generalReqts.reduce((s, l) => s + lineGeneralTotal(l), 0) * generalReqtsQty * (1 + num(q.generalReqMarkupPct) / 100)) * ewtMul;
   const contractComponents = components.filter((l) => !l.optional && !l.isHeader && !l.isChildHeader);
   const componentsSubtotal = contractComponents.reduce((s, l) => {
-    const costUnit = num(l.unitCost) * (num(l.forex) || 1) * (1 - num(l.discountPct) / 100);
+    const costUnit = num(l.unitCost) * (num(l.forex) || 1) * (1 - num(l.discountPct) / 100) * (l.imported ? importMul : 1);
     const adjusted = costUnit * (1 + num(l.contingencyPct) / 100);
     const markup = l.markupPct != null ? num(l.markupPct) : num(q.productMarkupPct);
     const ewt = l.ewtPct != null ? num(l.ewtPct) : ewtPct;
@@ -5198,6 +5202,10 @@ function quotationCostBasis(q) {
 
   const ewtPct = num(q.ewtPct);
   const ewtMul = 1 + ewtPct / 100;
+  // Imported component lines carry duty, then import tax on cost plus duty,
+  // as part of their cost (calc.ts importRatesOf: defaults 5 and 12 percent).
+  const importMul = (1 + num(q.importDutyPct != null ? q.importDutyPct : 5) / 100)
+    * (1 + num(q.importTaxPct != null ? q.importTaxPct : 12) / 100);
   const generalReqtsQty = q.exportGeneralReqtsAsLot ? Math.max(1, num(q.generalReqtsExportQty) || 1) : 1;
   const engineeringServicesQty = q.servicesFromManpower ? Math.max(1, num(q.engineeringServicesQty) || 1) : 1;
   const generalReqtsCost = generalReqts.reduce((s, l) => s + lineGeneralTotal(l), 0) * generalReqtsQty;
@@ -5210,11 +5218,11 @@ function quotationCostBasis(q) {
     : generalReqtsCost * (1 + num(q.generalReqMarkupPct) / 100)) * ewtMul;
   const contractComponents = components.filter((l) => !l.optional && !l.isHeader && !l.isChildHeader);
   const componentsCost = contractComponents.reduce((s, l) => {
-    const costUnit = num(l.unitCost) * (num(l.forex) || 1) * (1 - num(l.discountPct) / 100);
+    const costUnit = num(l.unitCost) * (num(l.forex) || 1) * (1 - num(l.discountPct) / 100) * (l.imported ? importMul : 1);
     return s + costUnit * num(l.qty);
   }, 0);
   const componentsSubtotal = contractComponents.reduce((s, l) => {
-    const costUnit = num(l.unitCost) * (num(l.forex) || 1) * (1 - num(l.discountPct) / 100);
+    const costUnit = num(l.unitCost) * (num(l.forex) || 1) * (1 - num(l.discountPct) / 100) * (l.imported ? importMul : 1);
     const adjusted = costUnit * (1 + num(l.contingencyPct) / 100);
     const markup = l.markupPct != null ? num(l.markupPct) : num(q.productMarkupPct);
     const ewt = l.ewtPct != null ? num(l.ewtPct) : ewtPct;

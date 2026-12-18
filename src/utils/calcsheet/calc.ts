@@ -32,34 +32,64 @@ export function serviceLineAmount(l: ServiceLine, ewtPct: number | undefined): n
   return (l.amount || 0) * (1 + (ewtPct || 0) / 100);
 }
 
+// ─── Import duty and tax ─────────────────────────────────────────────────────
+// Imported component lines (ComponentLine.imported) cost more than their
+// supplier price: customs duty on the price, then import tax (VAT) on price
+// plus duty. Both are part of the line's cost, so contingency, markup and EWT
+// apply on top and margin/budget see them as cost. Local lines are untouched.
+// Duty depends on each item's tariff code; 5% is a working default to adjust
+// per quotation. Import VAT is 12% in the Philippines.
+export const DEFAULT_IMPORT_DUTY_PCT = 5;
+export const DEFAULT_IMPORT_TAX_PCT = 12;
+
+export interface ImportRates {
+  dutyPct: number;
+  taxPct: number;
+}
+
+export function importRatesOf(q: Pick<Quotation, 'importDutyPct' | 'importTaxPct'>): ImportRates {
+  return {
+    dutyPct: q.importDutyPct ?? DEFAULT_IMPORT_DUTY_PCT,
+    taxPct: q.importTaxPct ?? DEFAULT_IMPORT_TAX_PCT,
+  };
+}
+
+/** Cost multiplier for duty and tax: 1 for local lines or when no rates are given. */
+export function importFactor(l: ComponentLine, rates?: ImportRates): number {
+  if (!l.imported || !rates) return 1;
+  return (1 + (rates.dutyPct || 0) / 100) * (1 + (rates.taxPct || 0) / 100);
+}
+
 // `ewtPct` (the quotation-wide default) is overridden by the line's own
-// l.ewtPct when set — same resolution pattern as markup.
-export function componentSellingUnit(l: ComponentLine, productMarkupPct: number, ewtPct: number = 0): number {
-  const adjusted = componentCostUnit(l) * (1 + (l.contingencyPct || 0) / 100);
+// l.ewtPct when set — same resolution pattern as markup. Pass `rates`
+// (importRatesOf(quotation)) so imported lines carry duty and tax.
+export function componentSellingUnit(l: ComponentLine, productMarkupPct: number, ewtPct: number = 0, rates?: ImportRates): number {
+  const adjusted = componentCostUnit(l, rates) * (1 + (l.contingencyPct || 0) / 100);
   const markup = l.markupPct != null ? l.markupPct : productMarkupPct;
   const ewt = l.ewtPct != null ? l.ewtPct : ewtPct;
   return adjusted * (1 + (markup || 0) / 100) * (1 + (ewt || 0) / 100);
 }
 
-export function componentCostUnit(l: ComponentLine): number {
+/** Landed unit cost: supplier price × forex, less discount, plus duty and tax when imported. */
+export function componentCostUnit(l: ComponentLine, rates?: ImportRates): number {
   const base = (l.unitCost || 0) * (l.forex || 1);
-  return base * (1 - (l.discountPct || 0) / 100);
+  return base * (1 - (l.discountPct || 0) / 100) * importFactor(l, rates);
 }
 
-export function componentWithContingencyUnit(l: ComponentLine): number {
-  return componentCostUnit(l) * (1 + (l.contingencyPct || 0) / 100);
+export function componentWithContingencyUnit(l: ComponentLine, rates?: ImportRates): number {
+  return componentCostUnit(l, rates) * (1 + (l.contingencyPct || 0) / 100);
 }
 
-export function componentLineTotal(l: ComponentLine, productMarkupPct: number, ewtPct: number = 0): number {
-  return componentSellingUnit(l, productMarkupPct, ewtPct) * (l.qty || 0);
+export function componentLineTotal(l: ComponentLine, productMarkupPct: number, ewtPct: number = 0, rates?: ImportRates): number {
+  return componentSellingUnit(l, productMarkupPct, ewtPct, rates) * (l.qty || 0);
 }
 
-export function componentLineCost(l: ComponentLine): number {
-  return componentCostUnit(l) * (l.qty || 0);
+export function componentLineCost(l: ComponentLine, rates?: ImportRates): number {
+  return componentCostUnit(l, rates) * (l.qty || 0);
 }
 
-export function componentLineWithContingency(l: ComponentLine): number {
-  return componentWithContingencyUnit(l) * (l.qty || 0);
+export function componentLineWithContingency(l: ComponentLine, rates?: ImportRates): number {
+  return componentWithContingencyUnit(l, rates) * (l.qty || 0);
 }
 
 export function manpowerCost(m: ManpowerEntry): number {
@@ -103,6 +133,8 @@ export function computeTotals(q: Quotation): QuotationTotals {
   // never its own line. See Quotation.ewtPct and the `withEwt`/
   // `serviceLineAmount` helpers above.
   const ewtPct = q.ewtPct || 0;
+  // Duty and tax on imported component lines (see importRatesOf).
+  const importRates = importRatesOf(q);
 
   // General Requirements: cost → per-line or global markup. EWT rides on top
   // of the whole subtotal — General Requirements already prices markup only
@@ -133,16 +165,16 @@ export function computeTotals(q: Quotation): QuotationTotals {
   const contractComponents = q.components.filter((l) => !l.optional && !l.isHeader && !l.isChildHeader);
   const optionalComponents = q.components.filter((l) => l.optional && !l.isHeader && !l.isChildHeader);
   const componentsSubtotal = contractComponents.reduce(
-    (s, l) => s + componentLineTotal(l, q.productMarkupPct, ewtPct),
+    (s, l) => s + componentLineTotal(l, q.productMarkupPct, ewtPct, importRates),
     0,
   );
-  const componentsCost = contractComponents.reduce((s, l) => s + componentLineCost(l), 0);
+  const componentsCost = contractComponents.reduce((s, l) => s + componentLineCost(l, importRates), 0);
   const componentsWithContingency = contractComponents.reduce(
-    (s, l) => s + componentLineWithContingency(l),
+    (s, l) => s + componentLineWithContingency(l, importRates),
     0,
   );
   const componentsOptionalSubtotal = optionalComponents.reduce(
-    (s, l) => s + componentLineTotal(l, q.productMarkupPct, ewtPct),
+    (s, l) => s + componentLineTotal(l, q.productMarkupPct, ewtPct, importRates),
     0,
   );
 

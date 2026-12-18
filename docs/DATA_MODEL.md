@@ -425,12 +425,15 @@ interface HistoricalPriceSource {
 interface Quotation {
   dateSent?: string;                 // YYYY-MM-DD
   expectedPurchaseDate?: string;     // YYYY-MM-DD, must be >= dateSent
+  importDutyPct?: number;            // Duty on imported lines; absent = 5
+  importTaxPct?: number;             // Import VAT on cost + duty; absent = 12
 }
 
 interface ComponentLine {
   expectedPurchaseDate?: string;     // Optional per-line override
   historicalPriceSource?: HistoricalPriceSource;
   internalNote?: string;             // Team-only free text — never printed
+  imported?: boolean;                // Bought abroad: duty + import tax on cost
 }
 
 interface ServiceLine {
@@ -439,6 +442,8 @@ interface ServiceLine {
 ```
 
 `historicalPriceSource` is internal provenance stored with the component line. It is not included in quotation PDF/XLSX exports.
+
+`imported` (2026-12-18) marks a component bought abroad. Its unit cost becomes price × forex × (1 − discount) × (1 + `importDutyPct`) × (1 + `importTaxPct`): import VAT is charged on price plus duty. Contingency, markup and EWT apply on top, and the duty and tax count as cost, so margin and budget include them. Nothing is printed as its own line. Absent = local, so older quotations are unchanged. The formula lives in `calc.ts` (`importRatesOf`, `componentCostUnit`) and is mirrored in `server.js` `quotationGrandTotal` / `quotationCostBasis` (parity test `serverGrandTotal.parity.test.ts`). Legacy-formula quotations ignore it.
 
 `internalNote` (on both `ComponentLine` and `ServiceLine`, added 2026-10-23) is free text for the team only — price source, "budgetary", pricelist name, who quoted it. The PDF and Excel exporters print explicit public fields and never serialize it (guarded by `src/utils/calcsheet/internalNote.export.test.tsx`). It belongs here, **not** in `description`/`subheader`/`brand`/`partNo`/`group`, which all print. The editor shows it as a small note icon in the line's description cell; before a PDF/Excel export, `findInternalLookingText()` warns about printed fields that contain `[bracket tags]` or words like "budgetary" / "for supplier quote" / "pricelist". Duplicating a quotation copies the notes.
 

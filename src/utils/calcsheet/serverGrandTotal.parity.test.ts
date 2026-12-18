@@ -219,6 +219,29 @@ const FIXTURES: Array<[string, Quotation]> = [
       manpower,
     }),
   ],
+  [
+    'imported and local components with default duty and tax',
+    q({
+      components: [
+        { id: 'c1', description: 'PLC', unitCost: 1000, forex: 58, qty: 2, contingencyPct: 5, discountPct: 10, imported: true },
+        { id: 'c2', description: 'Cable', unitCost: 20000, forex: 1, qty: 1, contingencyPct: 0, discountPct: 0 },
+      ],
+      productMarkupPct: 20,
+      ewtPct: 5,
+    }),
+  ],
+  [
+    'imported components with custom duty and tax, and an imported optional line',
+    q({
+      importDutyPct: 3,
+      importTaxPct: 0,
+      components: [
+        { id: 'c1', description: 'Drive', unitCost: 50000, forex: 1, qty: 1, contingencyPct: 0, discountPct: 0, imported: true, markupPct: 15 },
+        { id: 'c2', description: 'Spare', unitCost: 9000, forex: 1, qty: 1, contingencyPct: 0, discountPct: 0, imported: true, optional: true },
+      ],
+      productMarkupPct: 25,
+    }),
+  ],
 ];
 
 describe('server.js quotationGrandTotal parity with calc.ts computeTotals', () => {

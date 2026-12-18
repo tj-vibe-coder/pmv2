@@ -133,6 +133,8 @@ function normalizeComponents(lines) {
     const note = cleanText(l.internalNote, 500);
     if (note) line.internalNote = note;
     if (l.optional === true) line.optional = true;
+    // Bought abroad: duty and import tax are added to the line's cost.
+    if (l.imported === true) line.imported = true;
     return line;
   });
 }
@@ -186,6 +188,8 @@ function quotationSettings(body) {
   ['productMarkupPct', 'laborMarkupPct', 'generalReqMarkupPct', 'productContingencyPct', 'globalContingencyPct', 'ewtPct'].forEach((k) => pct(k));
   pct('discountPct', 100);
   pct('vatPct', 100);
+  pct('importDutyPct', 100);
+  pct('importTaxPct', 100);
   const validity = numberField(body.validityDays, 'validityDays', { max: 365 });
   if (validity !== undefined) out.validityDays = validity;
   const warranty = numberField(body.warrantyMonths, 'warrantyMonths', { max: 120 });

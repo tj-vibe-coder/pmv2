@@ -7,7 +7,7 @@ import fontkit from '@pdf-lib/fontkit';
 import type { Client, ComponentLine, Project, QuotationAnnex, QuotationKind, Quotation, SalesContact } from '../../types/Quotation';
 import { resolveContact } from '../../types/Client';
 import {
-  computeTotals, lineGeneralTotal, componentLineTotal, componentSellingUnit, serviceLineAmount, PHP, NUM,
+  computeTotals, lineGeneralTotal, componentLineTotal, componentSellingUnit, importRatesOf, serviceLineAmount, PHP, NUM,
   formatDiscountPct,
 } from './calc';
 import { DEFAULT_EXCLUSIONS, DEFAULT_SCOPE_OF_WORK, defaultAfterSalesText, defaultHandoverText, defaultBasisOfProposal, defaultTaxStatusTerm, DEFAULT_WARRANTY_EXCLUSION, deliveryTextWithInstallation, hasEngineeringServices } from './defaultTerms';
@@ -1160,7 +1160,7 @@ function QuotationDoc({ quotation, project, recipient, salesContacts, layout, sc
                     const isFirst = members[0].id === l.id;
                     const isLast = members[members.length - 1].id === l.id;
                     const groupTotal = isMid
-                      ? members.reduce((s, m) => s + componentLineTotal(m, quotation.productMarkupPct, ewtPct), 0)
+                      ? members.reduce((s, m) => s + componentLineTotal(m, quotation.productMarkupPct, ewtPct, importRatesOf(quotation)), 0)
                       : 0;
                     // 'itemized' shows each member's own qty + UOM; the group is
                     // still priced as one combined amount on the middle row, so
@@ -1187,8 +1187,8 @@ function QuotationDoc({ quotation, project, recipient, salesContacts, layout, sc
                       <ComponentDesc l={l} styles={styles} hidePartNumbers={!!quotation.hidePartNumbersInPdf} />
                       <Text style={styles.cQty}>{NUM(l.qty)}</Text>
                       <Text style={styles.cUom}>{(l.uom ?? '').toUpperCase()}</Text>
-                      <Text style={styles.cUnit}>{NUM(componentSellingUnit(l, quotation.productMarkupPct, ewtPct))}</Text>
-                      <Text style={styles.cTotal}>{NUM(componentLineTotal(l, quotation.productMarkupPct, ewtPct))}</Text>
+                      <Text style={styles.cUnit}>{NUM(componentSellingUnit(l, quotation.productMarkupPct, ewtPct, importRatesOf(quotation)))}</Text>
+                      <Text style={styles.cTotal}>{NUM(componentLineTotal(l, quotation.productMarkupPct, ewtPct, importRatesOf(quotation)))}</Text>
                     </View>
                   </View>;
                 })}
@@ -1491,8 +1491,8 @@ function QuotationDoc({ quotation, project, recipient, salesContacts, layout, sc
                 <ComponentDesc l={l} styles={styles} hidePartNumbers={!!quotation.hidePartNumbersInPdf} />
                 <Text style={styles.cQty}>{NUM(l.qty)}</Text>
                 <Text style={styles.cUom}>{(l.uom ?? '').toUpperCase()}</Text>
-                <Text style={styles.cUnit}>{NUM(componentSellingUnit(l, quotation.productMarkupPct, ewtPct))}</Text>
-                <Text style={styles.cTotal}>{NUM(componentLineTotal(l, quotation.productMarkupPct, ewtPct))}</Text>
+                <Text style={styles.cUnit}>{NUM(componentSellingUnit(l, quotation.productMarkupPct, ewtPct, importRatesOf(quotation)))}</Text>
+                <Text style={styles.cTotal}>{NUM(componentLineTotal(l, quotation.productMarkupPct, ewtPct, importRatesOf(quotation)))}</Text>
               </View>
               </View>
             ))}

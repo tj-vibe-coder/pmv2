@@ -110,6 +110,29 @@ test('quotations get app defaults plus the agent lines, and updates keep a versi
   });
 });
 
+test('agents can mark component lines imported and set duty and import tax', async () => {
+  await run(async (call) => {
+    const p = (await call('POST', '/api/agent/calcsheet/projects', { name: 'Job', customerId: 'c1' })).body.project;
+    const r = await call('POST', `/api/agent/calcsheet/projects/${p.id}/quotations`, {
+      kind: 'IOCT',
+      importDutyPct: 3,
+      importTaxPct: 12,
+      components: [
+        { description: 'Drive', qty: 1, unitCost: 1000, imported: true },
+        { description: 'Cable', qty: 1, unitCost: 500, imported: 'yes' },
+      ],
+    });
+    assert.equal(r.status, 201);
+    const q = r.body.quotation;
+    assert.equal(q.importDutyPct, 3);
+    assert.equal(q.importTaxPct, 12);
+    assert.equal(q.components[0].imported, true);
+    assert.equal(q.components[1].imported, undefined);
+    const bad = await call('POST', `/api/agent/calcsheet/projects/${p.id}/quotations`, { kind: 'IOCT', importDutyPct: 150 });
+    assert.equal(bad.status, 400);
+  });
+});
+
 test('agents cannot touch won proposals or awarded quotations, and bad lines are rejected', async () => {
   await run(async (call) => {
     assert.equal((await call('POST', '/api/agent/calcsheet/projects/won1/quotations', { kind: 'IOCT' })).status, 409);

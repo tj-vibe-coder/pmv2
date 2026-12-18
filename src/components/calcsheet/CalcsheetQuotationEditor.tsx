@@ -25,7 +25,7 @@ import PushPinIcon from '@mui/icons-material/PushPin';
 import PushPinOutlinedIcon from '@mui/icons-material/PushPinOutlined';
 import { useQuotationStore } from '../../store/quotationStore';
 import {
-  PHP, computeTotals, componentLineTotal,
+  PHP, computeTotals, componentLineTotal, importRatesOf, DEFAULT_IMPORT_DUTY_PCT, DEFAULT_IMPORT_TAX_PCT,
   componentSellingUnit, lineGeneralTotal, manpowerCost, manpowerTotalCost, manpowerDailyRate,
   formatDiscountPct, discountPctFromAmount, discountPctFromTargetNet,
 } from '../../utils/calcsheet/calc';
@@ -136,6 +136,9 @@ export const createHistoricalComponentLine = (
     uom: item.uom || 'pc',
     unitCost: item.sourceUnitCost,
     forex: item.sourceForex || 1,
+    // A price in a foreign currency was bought abroad: start it as imported
+    // (duty and tax on). The user can untick it.
+    ...((item.sourceForex || 1) !== 1 ? { imported: true } : {}),
     discountPct: item.sourceDiscountPct || 0,
     ...(selection.expectedPurchaseDateOverride
       ? { expectedPurchaseDate: selection.expectedPurchaseDateOverride }
@@ -989,6 +992,8 @@ export default function QuotationEditor() {
   // rangeSelectHandler above) — bound once per render so every row's
   // checkbox shares the same anchor.
   const compSelectClick = rangeSelectHandler(quotation.components, selectedCompIds, compSelectAnchor, setSelectedCompIds);
+  // Duty and tax for lines ticked Imported (see importRatesOf in calc.ts).
+  const importRates = importRatesOf(quotation);
   const compCols: Column<ComponentLine>[] = [
     { key: '_select', label: selectAllHeaderCheckbox(quotation.components, selectedCompIds, compSelectAnchor, setSelectedCompIds), width: 36, render: (r, idx) => (
       <Checkbox size="small" sx={{ p: 0 }}
@@ -1068,12 +1073,20 @@ export default function QuotationEditor() {
         title="Optional item — priced for reference, not included in the contract total"
       />
     ) },
+    { key: 'imported', label: 'Imported', width: 75, align: 'center', render: (r, idx) => (
+      <Checkbox size="small" sx={{ p: 0 }}
+        checked={!!r.imported}
+        disabled={componentsLocked}
+        onChange={(e) => updateRow('components', idx, 'imported', e.target.checked)}
+        title={`Imported item: adds ${importRates.dutyPct}% duty and ${importRates.taxPct}% import tax to its cost`}
+      />
+    ) },
     { key: 'sellPrice', label: 'Selling/u', width: 110, align: 'right',
-      render: (r) => <Box sx={{ fontFamily: 'monospace', fontSize: '0.75rem', color: r.optional ? 'text.disabled' : undefined }}>{PHP(componentSellingUnit(r, quotation.productMarkupPct, quotation.ewtPct))}</Box> },
+      render: (r) => <Box sx={{ fontFamily: 'monospace', fontSize: '0.75rem', color: r.optional ? 'text.disabled' : undefined }}>{PHP(componentSellingUnit(r, quotation.productMarkupPct, quotation.ewtPct, importRates))}</Box> },
     { key: 'total', card: 'total', label: 'Total', width: 130, align: 'right',
       render: (r) => (
         <Box sx={{ fontFamily: 'monospace', fontWeight: 500, color: r.optional ? 'text.disabled' : undefined, fontStyle: r.optional ? 'italic' : undefined }}>
-          {PHP(componentLineTotal(r, quotation.productMarkupPct, quotation.ewtPct))}{r.optional ? ' *' : ''}
+          {PHP(componentLineTotal(r, quotation.productMarkupPct, quotation.ewtPct, importRates))}{r.optional ? ' *' : ''}
         </Box>
       ) },
   ];
@@ -2381,6 +2394,22 @@ export default function QuotationEditor() {
               }}
               helperText="IOCT-only gross-up, folded into markup — never printed on the PDF/Excel"
               disabled={inputsLocked}
+              sx={{ width: '100%' }}
+            />
+            <NumField
+              label="Import Duty %"
+              value={quotation.importDutyPct ?? DEFAULT_IMPORT_DUTY_PCT}
+              onChange={(v) => setField('importDutyPct', v)}
+              helperText="Customs duty on items ticked Imported, added to their cost"
+              disabled={componentsLocked}
+              sx={{ width: '100%' }}
+            />
+            <NumField
+              label="Import Tax %"
+              value={quotation.importTaxPct ?? DEFAULT_IMPORT_TAX_PCT}
+              onChange={(v) => setField('importTaxPct', v)}
+              helperText="Import VAT on cost plus duty, for items ticked Imported"
+              disabled={componentsLocked}
               sx={{ width: '100%' }}
             />
             <TextField

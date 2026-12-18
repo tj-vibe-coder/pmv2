@@ -228,6 +228,10 @@ export interface ComponentLine {
    * no qty/cost, excluded-from-totals behavior as `isHeader`, just rendered
    * indented one level. */
   isChildHeader?: boolean;
+  /** Bought from abroad: the line's cost carries import duty and import tax
+   * (Quotation.importDutyPct / importTaxPct) before contingency, markup and
+   * EWT. Absent/false = a local item, priced as before. Never printed. */
+  imported?: boolean;
 }
 
 export interface ServiceLine {
@@ -356,6 +360,14 @@ export interface Quotation {
    * and quotations created before this field existed read as 0 (unaffected)
    * unless set explicitly. */
   ewtPct?: number;
+  /** Customs duty on imported component lines (ComponentLine.imported), as a
+   * percent of the line's cost. Absent reads as DEFAULT_IMPORT_DUTY_PCT
+   * (calc.ts). Part of cost, so it counts in margin and budget; never printed
+   * as its own line. */
+  importDutyPct?: number;
+  /** Import tax (Philippine import VAT) on imported component lines, charged
+   * on cost plus duty. Absent reads as DEFAULT_IMPORT_TAX_PCT (calc.ts). */
+  importTaxPct?: number;
   globalContingencyPct: number;
   discountPct: number;
   vatPct: number;
