@@ -1456,3 +1456,8 @@ Fixes for the third audit (2 high, 13 medium, 10 regressions from the second rou
 
 - **Why:** TJ: "Print Deliverables at Handover should be normally off". The section no longer prints unless the switch in the Terms accordion is turned on (`termsOverrides.hideHandover: false`). A quotation that never touched the switch but already has its own handover text keeps printing it. Rule in `handoverPrinted` (`defaultTerms.ts`), used by the PDF and the editor. After-Sales Support is unchanged.
 - **Verified:** `defaultTerms.test.ts`, `coverLetter.export.test.tsx`, `tsc --noEmit`, eslint. Not checked in the app.
+
+## 2026-12-20 Project page expense breakdown reads from Finance (branch `rj/dev`)
+
+- **Bug:** "Project Expense Breakdown" (and the expense entries in the project timeline) on the project page always showed nothing: `ProjectDetails.tsx` still read `localStorage['projectExpenses']`, which nothing writes since expenses moved to Firestore.
+- **Fix:** both now load `GET /api/project-expenses?projectId=<id>`. Categories are grouped with `normalizeExpenseCategory`, and a failed load says so instead of "No expenses recorded". Non-admins see the rows the API allows them (their own plus synced ones), so their breakdown can be lower than the "Spent so far" card, which is a company-wide total.

@@ -67,8 +67,9 @@ import { getSoasByProject } from '../services/soaService';
 import { listBillingStatements } from '../services/billingStatementService';
 import type { BillingStatement } from '../types/BillingStatement';
 import { safeOpen, safeHref } from '../utils/safeUrl';
+import { API_BASE } from '../config/api';
+import { normalizeExpenseCategory } from '../data/financeCategories';
 
-const PROJECT_EXPENSES_KEY = 'projectExpenses';
 const MATERIAL_REQUESTS_KEY = 'materialRequests';
 const WBS_STORAGE_KEY = 'projectWBS';
 export const REPORT_COMPANY_KEY = 'reportCompany';
@@ -501,19 +502,10 @@ export async function deleteCompletionCertificate(id: string): Promise<void> {
 }
 
 interface ProjectExpenseRow {
-  projectId: number;
   amount: number;
-  category: string;
+  category?: string;
   date?: string;
   description?: string;
-}
-
-function loadProjectExpenses(): ProjectExpenseRow[] {
-  try {
-    const raw = localStorage.getItem(PROJECT_EXPENSES_KEY);
-    if (raw) return JSON.parse(raw);
-  } catch (_) {}
-  return [];
 }
 
 function loadOrders(): { id: string; orderNo: string; projectId: number | null; orderDate: string; expectedDelivery?: string }[] {
@@ -712,6 +704,28 @@ const ProjectDetails: React.FC<ProjectDetailsProps> = ({ project, onBack, onProj
         if (!cancelled) setHasSchedule(Array.isArray(res?.tasks) && res.tasks.length > 0);
       })
       .catch(() => {});
+    return () => { cancelled = true; };
+  }, [project.id]);
+
+  // This project's Finance expenses (breakdown chart and timeline).
+  const [projectExpenses, setProjectExpenses] = useState<ProjectExpenseRow[]>([]);
+  const [expensesState, setExpensesState] = useState<'loading' | 'ready' | 'error'>('loading');
+  useEffect(() => {
+    let cancelled = false;
+    setProjectExpenses([]);
+    setExpensesState('loading');
+    const token = localStorage.getItem('netpacific_token');
+    fetch(`${API_BASE}/api/project-expenses?projectId=${encodeURIComponent(String(project.id))}`, {
+      headers: token ? { Authorization: `Bearer ${token}` } : {},
+    })
+      .then(async (r) => {
+        const data = await r.json().catch(() => ({}));
+        if (!r.ok || !data?.success) throw new Error(data?.error || `Request failed (${r.status})`);
+        if (cancelled) return;
+        setProjectExpenses(data.expenses || []);
+        setExpensesState('ready');
+      })
+      .catch(() => { if (!cancelled) setExpensesState('error'); });
     return () => { cancelled = true; };
   }, [project.id]);
 
@@ -915,14 +929,13 @@ const ProjectDetails: React.FC<ProjectDetailsProps> = ({ project, onBack, onProj
   const backlogsAmount = dataService.getUnbilled(project);
 
   const expenseBreakdownData = useMemo(() => {
-    const expenses = loadProjectExpenses().filter((e) => e.projectId === project.id);
     const byCategory: Record<string, number> = {};
-    expenses.forEach((e) => {
-      const cat = e.category?.trim() || 'Others';
-      byCategory[cat] = (byCategory[cat] || 0) + e.amount;
+    projectExpenses.forEach((e) => {
+      const cat = normalizeExpenseCategory(e.category || '') || 'Others';
+      byCategory[cat] = (byCategory[cat] || 0) + (Number(e.amount) || 0);
     });
     return Object.entries(byCategory).map(([name, value]) => ({ name, value }));
-  }, [project.id]);
+  }, [projectExpenses]);
 
 
 
@@ -941,10 +954,9 @@ const ProjectDetails: React.FC<ProjectDetailsProps> = ({ project, onBack, onProj
     mrfs.forEach((m) => {
       events.push({ date: m.requestDate, sortKey: m.requestDate + 'M', type: 'mrf', label: `MRF: ${m.requestNo}`, color: 'warning.main' });
     });
-    const expenses = loadProjectExpenses().filter((e) => e.projectId === project.id && e.date);
-    expenses.forEach((e) => {
+    projectExpenses.filter((e) => e.date).forEach((e) => {
       const desc = (e.description || 'Expense').slice(0, 40);
-      const amt = dataService.formatCurrency(e.amount);
+      const amt = dataService.formatCurrency(Number(e.amount) || 0);
       events.push({ date: e.date!, sortKey: e.date! + 'E', type: 'expense', label: `Expense: ${desc}`, detail: amt, color: 'primary.main' });
     });
     projectUpdates.forEach((u) => {
@@ -962,7 +974,7 @@ const ProjectDetails: React.FC<ProjectDetailsProps> = ({ project, onBack, onProj
     }
     events.sort((a, b) => a.sortKey.localeCompare(b.sortKey));
     return events;
-  }, [project.id, project.po_date, project.start_date, project.completion_date, projectUpdates]);
+  }, [project.id, project.po_date, project.start_date, project.completion_date, projectUpdates, projectExpenses]);
 
   return (
     <Container maxWidth="xl" sx={{ py: { xs: 1, sm: 4 }, px: { xs: 0.5, sm: 2, md: 3 } }}>
@@ -2110,7 +2122,11 @@ const ProjectDetails: React.FC<ProjectDetailsProps> = ({ project, onBack, onProj
             </Typography>
             {expenseBreakdownData.length === 0 ? (
               <Typography variant="body2" color="text.secondary" sx={{ py: 4 }}>
-                No expenses recorded for this project yet. Add expenses in Expense Monitoring.
+                {expensesState === 'loading'
+                  ? 'Loading expenses…'
+                  : expensesState === 'error'
+                    ? 'Could not load expenses from Finance. Reload the page to try again.'
+                    : 'No expenses recorded for this project yet. Add expenses in Expense Monitoring.'}
               </Typography>
             ) : (
             <ResponsiveContainer width="100%" height={400}>
