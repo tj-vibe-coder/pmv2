@@ -70,6 +70,7 @@ import { useNavigate } from 'react-router-dom';
 import UntaggedExpensesPanel from './UntaggedExpensesPanel';
 import type { ProjectSpend, ProjectSpendMonitor } from '../types/ProjectSpendMonitor';
 import { csvCell, csvUnguard } from '../utils/csv';
+import { formatCompact } from '../utils/compactPeso';
 
 // Legacy fallback only: spend now lives in Firestore `project_expenses`
 // (GET /api/project-expenses). Used when that request fails.
@@ -109,13 +110,6 @@ function toMs(ts: number | null | undefined): number | null {
   return ms >= MIN_REAL_DATE_MS ? ms : null;
 }
 
-const compactPeso = new Intl.NumberFormat('en-PH', {
-  style: 'currency',
-  currency: 'PHP',
-  notation: 'compact',
-  maximumFractionDigits: 2,
-});
-const formatCompact = (n: number) => compactPeso.format(n || 0);
 
 type FlagSeverity = 'error' | 'warning' | 'info';
 interface ProjectFlag {

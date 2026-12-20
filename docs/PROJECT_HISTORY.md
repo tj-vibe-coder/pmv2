@@ -1461,3 +1461,4 @@ Fixes for the third audit (2 high, 13 medium, 10 regressions from the second rou
 
 - **Bug:** "Project Expense Breakdown" (and the expense entries in the project timeline) on the project page always showed nothing: `ProjectDetails.tsx` still read `localStorage['projectExpenses']`, which nothing writes since expenses moved to Firestore.
 - **Fix:** both now load `GET /api/project-expenses?projectId=<id>`. Categories are grouped with `normalizeExpenseCategory`, and a failed load says so instead of "No expenses recorded". Non-admins see the rows the API allows them (their own plus synced ones), so their breakdown can be lower than the "Spent so far" card, which is a company-wide total.
+- **Follow-up:** the chart's Y axis was formatted in millions, so small projects read ₱0.0M on every tick. It now uses the dashboard's short format (`src/utils/compactPeso.ts`).

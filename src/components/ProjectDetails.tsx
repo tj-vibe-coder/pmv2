@@ -69,6 +69,7 @@ import type { BillingStatement } from '../types/BillingStatement';
 import { safeOpen, safeHref } from '../utils/safeUrl';
 import { API_BASE } from '../config/api';
 import { normalizeExpenseCategory } from '../data/financeCategories';
+import { formatCompact } from '../utils/compactPeso';
 
 const MATERIAL_REQUESTS_KEY = 'materialRequests';
 const WBS_STORAGE_KEY = 'projectWBS';
@@ -2153,7 +2154,7 @@ const ProjectDetails: React.FC<ProjectDetailsProps> = ({ project, onBack, onProj
                   tick={{ fontSize: 11, fill: '#64748b' }}
                 />
                 <YAxis 
-                  tickFormatter={(value) => `₱${(value / 1000000).toFixed(1)}M`}
+                  tickFormatter={formatCompact}
                   axisLine={false}
                   tickLine={false}
                   tick={{ fontSize: 10, fill: '#64748b' }}
